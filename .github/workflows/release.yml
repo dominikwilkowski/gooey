@@ -1,0 +1,210 @@
+name: Release
+
+# Pushing a tag such as v1.2.3 builds, signs and notarizes Gooey.app and
+# publishes it as a GitHub release, which only people with access to this
+# private repository can see. The tag has to match the version in Cargo.toml.
+#
+# Nothing is released unless the tests (testing.yml) have passed for the same
+# commit. If they ran on main, their result counts, otherwise they run here.
+#
+# Everything this workflow runs is pinned:
+#   runner images   macos-26 (Apple Silicon) and ubuntu-26.04, not -latest
+#   Xcode           DEVELOPER_DIR below
+#   Rust            rust-toolchain.toml
+#   crates          Cargo.lock, enforced with --locked
+#   actions         full commit hashes, with the release they belong to
+# GitHub offers no way to pin the exact build of a hosted runner image, the
+# major version is as far as it goes.
+#
+# The release build has no cache. GitHub hides what one tag has cached from
+# every other tag, and the cache of main holds a debug build.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Nothing is allowed unless a job asks for it.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  tested:
+    name: Check the tag and look for finished tests
+    # Waiting on Linux costs a tenth of what testing again on macOS does.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 130
+    permissions:
+      contents: read
+      # Reading the result of the tests on main.
+      actions: read
+    outputs:
+      passed: ${{ steps.main.outputs.passed }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Wait for the tests of this commit on main
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The tag and its commit are often pushed together, and the run on
+          # main needs a moment to show up. After three minutes without one
+          # there is none, such as for a commit that only changes notes.
+          misses=0
+          while [ "$misses" -lt 6 ]; do
+            sleep 30
+            result=$(gh run list --workflow testing.yml --event push --branch main \
+              --commit "$GITHUB_SHA" --limit 1 --json status,conclusion \
+              --jq '.[0] | if . == null then "none" elif .status == "completed" then .conclusion else "running" end')
+            echo "Tests on main: $result"
+            case "$result" in
+              none) misses=$((misses + 1)) ;;
+              running) ;;
+              *) break ;;
+            esac
+          done
+          if [ "$result" = "success" ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  tests:
+    name: Tests
+    # The same checks that run on every push, in testing.yml.
+    needs: tested
+    if: needs.tested.outputs.passed != 'true'
+    uses: ./.github/workflows/testing.yml
+    permissions:
+      contents: read
+
+  release:
+    name: Build, sign, notarize and publish
+    # Nothing is built, signed or published unless the tests pass.
+    needs: [tested, tests]
+    if: ${{ !cancelled() && (needs.tested.outputs.passed == 'true' || needs.tests.result == 'success') }}
+    runs-on: macos-26
+    # A run that hangs must not use up the minutes of the month.
+    timeout-minutes: 60
+    permissions:
+      # Creating the release and attaching the app to it.
+      contents: write
+    env:
+      APP: target/Gooey.app
+      ARCHIVE: Gooey.zip
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Install the Metal toolchain
+        # GPUI compiles its shaders while it is built. Xcode comes without the
+        # compiler for them since version 26, and not every runner has it.
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build the app
+        run: |
+          # The script builds offline, so the crates are fetched first.
+          cargo fetch --locked
+          ./scripts/bundle.sh release
+
+      - name: Put the signing certificate into a temporary keychain
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          MACOS_CI_KEYCHAIN_PWD: ${{ secrets.PROD_MACOS_CI_KEYCHAIN_PWD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$certificate"
+
+          security create-keychain -p "$MACOS_CI_KEYCHAIN_PWD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$MACOS_CI_KEYCHAIN_PWD" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CI_KEYCHAIN_PWD" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          rm "$certificate"
+
+      - name: Sign the app
+        env:
+          MACOS_CERTIFICATE_NAME: ${{ secrets.PROD_MACOS_CERTIFICATE_NAME }}
+        run: |
+          /usr/bin/codesign --force --options runtime --timestamp \
+            --keychain "$RUNNER_TEMP/signing.keychain-db" \
+            --sign "$MACOS_CERTIFICATE_NAME" "$APP"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Notarize the app and staple the ticket to it
+        env:
+          APPLE_ID: ${{ secrets.PROD_MACOS_NOTARIZATION_APPLE_ID }}
+          TEAM_ID: ${{ secrets.PROD_MACOS_NOTARIZATION_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.PROD_MACOS_NOTARIZATION_PWD }}
+        run: |
+          upload="$RUNNER_TEMP/notarize.zip"
+          result="$RUNNER_TEMP/notarization.json"
+          credentials=(--apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD")
+          ditto -c -k --keepParent "$APP" "$upload"
+
+          # Judge by the reported status, and show Apple's log when it is not
+          # an acceptance, instead of trusting the exit code alone.
+          xcrun notarytool submit "$upload" "${credentials[@]}" --wait --timeout 30m --output-format json > "$result" || true
+          outcome=$(jq -r '.status // "none"' "$result" || true)
+          if [ "$outcome" != "Accepted" ]; then
+            echo "::error::Notarization ended with status: $outcome"
+            cat "$result"
+            submission=$(jq -r '.id // empty' "$result" || true)
+            if [ -n "$submission" ]; then
+              xcrun notarytool log "$submission" "${credentials[@]}" || true
+            fi
+            exit 1
+          fi
+
+          xcrun stapler staple "$APP"
+
+      - name: Check that the finished app counts as notarized
+        run: /usr/bin/codesign --verify --deep --strict -R="notarized" --check-notarization "$APP"
+
+      - name: Pack the app
+        run: ditto -c -k --keepParent "$APP" "$ARCHIVE"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A release that was already made by hand for this tag gets the
+          # app attached instead of stopping the run.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" \
+              --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          fi
+
+      - name: Remove the temporary keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true

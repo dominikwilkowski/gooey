@@ -1,0 +1,50 @@
+[package]
+name = "gooey"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "A native macOS Git app, pronounced like GUI"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# the types of the window selection, which gpui-component does not re-export
+gpui-base = { version = "=1.1.0", default-features = false }
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+jiff = "1"
+# lets a program that the app starts hear signals again, which the threads of macos keep from it
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+notify = { version = "=9.0.1", default-features = false, features = ["macos_fsevent"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+smol = "2"
+# colors for code, with the syntaxes that bat uses and without c code
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "=0.4.5", default-features = false, features = ["syntect-fancy"] }
+# where a letter of several signs ends, the crate that gpui finds it with itself
+unicode-segmentation = "=1.14.0"
+
+[dev-dependencies]
+# names that a platform of gpui needs and gpui does not hand on, for the end-to-end tests, which bring their own
+futures-channel = "=0.3.34"
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+raw-window-handle = "=0.6.2"
+# the clock of a single thread, which measures the code and not how busy the mac is
+rustix = { version = "1", features = ["time"] }
+
+# it starts the app hundreds of times, so it only runs when it is asked for, with cargo test --test journeys
+[[test]]
+name = "journeys"
+harness = false
+test = false
+
+# the test of every rule of every language builds more than 20,000 of them, which takes over a minute without this
+[profile.dev.package]
+aho-corasick = { opt-level = 2 }
+fancy-regex = { opt-level = 2 }
+regex-automata = { opt-level = 2 }
+regex-syntax = { opt-level = 2 }

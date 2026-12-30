@@ -1,0 +1,319 @@
+use {
+	super::{
+		branch_menu::BranchMenu, history::When, question::Question, remote_questions::RemoteTask, session::Session,
+		worktree_sheet::WorktreeSheet,
+	},
+	crate::git::{Action, Commit},
+	gpui::{App, ClipboardItem, Entity, WeakEntity, Window},
+	gpui_component::menu::{PopupMenu, PopupMenuItem},
+	jiff::tz::TimeZone,
+	std::ffi::OsString,
+};
+
+/// what the menu of a commit offers, in this order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitMenu {
+	CopyHash,
+	CopyInfo,
+	CheckOut,
+	Reset,
+	Revert,
+	CherryPick,
+	CreateBranch,
+	CreateTag,
+}
+
+/// what an entry of a menu leads to
+#[derive(Debug)]
+pub enum Chosen {
+	Copy(String),
+	Act(Action),
+	/// nothing changes before the dialog was answered
+	Ask(Box<Question>),
+	/// asks before some branches of mine go
+	Delete(Vec<OsString>),
+	/// asks for a worktree that has to do with a branch
+	Worktree(OsString),
+	/// asks about the remote or the remote branch of this name, after a look at what goes with it
+	AboutRemote(RemoteTask, OsString),
+	/// the same as the button of the toolbar or the item in the menu bar
+	Same(Box<dyn gpui::Action>),
+}
+
+impl Chosen {
+	pub fn follow(self, session: &WeakEntity<Session>, window: &mut Window, cx: &mut App) {
+		match self {
+			Self::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+			Self::Act(action) => Session::begin(session, action, window, cx),
+			Self::Ask(question) => Session::ask(session, *question, window, cx),
+			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
+			Self::Worktree(branch) => WorktreeSheet::ask(session, branch, window, cx),
+			Self::AboutRemote(task, name) => Session::ask_about_remote(session, task, name, window, cx),
+			Self::Same(action) => window.dispatch_action(action, cx),
+		}
+	}
+}
+
+impl CommitMenu {
+	/// the entries that stand together, with a line between one group and the next
+	const GROUPS: [&'static [Self]; 4] = [
+		&[Self::CopyHash, Self::CopyInfo],
+		&[Self::CheckOut],
+		&[Self::Reset, Self::Revert, Self::CherryPick],
+		&[Self::CreateBranch, Self::CreateTag],
+	];
+
+	/// an entry that asks something first ends in three dots, as on a mac, and `head` is what is checked out
+	fn label(self, commit: &Commit, head: &str) -> String {
+		let named = |words: &str| format!("{words} \u{201c}{}\u{201d}", Commit::short(&commit.hash));
+		match self {
+			Self::CopyHash => String::from("Copy Commit Hash"),
+			Self::CopyInfo => String::from("Copy Commit Details"),
+			Self::CheckOut => named("Check Out"),
+			Self::Reset => format!("{}\u{2026}", named(&format!("Reset {} to", BranchMenu::shortened(head)))),
+			Self::Revert => format!("{}\u{2026}", named("Revert")),
+			Self::CherryPick => format!("{}\u{2026}", named("Cherry-Pick")),
+			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
+			Self::CreateTag => format!("{}\u{2026}", named("Create New Tag from")),
+		}
+	}
+
+	/// every action names the commit by its whole hash, which no branch, tag or file can stand in for
+	fn chosen(self, commit: &Commit, zone: &TimeZone) -> Chosen {
+		match self {
+			Self::CopyHash => Chosen::Copy(commit.hash.clone()),
+			Self::CopyInfo => Chosen::Copy(Self::info(commit, zone)),
+			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash))),
+			Self::Reset => Chosen::Ask(Box::new(Question::reset(&commit.hash))),
+			Self::Revert => Chosen::Ask(Box::new(Question::revert(&commit.hash))),
+			Self::CherryPick => Chosen::Ask(Box::new(Question::cherry_pick(&commit.hash))),
+			Self::CreateBranch => Chosen::Ask(Box::new(Question::create_branch(&commit.hash))),
+			Self::CreateTag => Chosen::Ask(Box::new(Question::create_tag(&commit.hash))),
+		}
+	}
+
+	/// what the list shows of a commit, as text to paste somewhere
+	fn info(commit: &Commit, zone: &TimeZone) -> String {
+		format!(
+			"{}\n{} <{}>\n{}\n\n{}\n",
+			commit.hash,
+			commit.author.to_string_lossy(),
+			commit.email.to_string_lossy(),
+			When::exact(commit.authored, zone),
+			commit.subject.to_string_lossy()
+		)
+	}
+
+	/// the menu of one commit, where everything that changes the repository goes through its session
+	/// the reset waits for a switch, because it would move the branch that the switch brings
+	pub fn filled(menu: PopupMenu, commit: &Commit, session: &Entity<Session>, cx: &App) -> PopupMenu {
+		let mut menu = menu;
+		let moves_head = session.read(cx).moves_head();
+		let session = session.downgrade();
+		let head = Session::head_in_words(&session, cx);
+		for (number, group) in Self::GROUPS.into_iter().enumerate() {
+			if number > 0 {
+				menu = menu.separator();
+			}
+			for entry in group {
+				let (commit, session) = (commit.clone(), session.clone());
+				let item = PopupMenuItem::new(entry.label(&commit, &head)).disabled(*entry == Self::Reset && moves_head);
+				menu = menu.item(
+					item.on_click(move |_, window, cx| entry.chosen(&commit, &TimeZone::system()).follow(&session, window, cx)),
+				);
+			}
+		}
+		menu
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use {
+		super::{Chosen, CommitMenu},
+		crate::{
+			command::{Effect, Invocation},
+			git::{Action, Commit, Done},
+			sandbox::Sandbox,
+			ui::question::Field,
+		},
+		jiff::tz::TimeZone,
+		std::{ffi::OsString, os::unix::ffi::OsStringExt},
+	};
+
+	impl CommitMenu {
+		/// a commit whose every part would be something else if a command took it for a word of its own
+		fn odd() -> Commit {
+			Commit {
+				hash: "0123456789abcdef".repeat(4),
+				parents: Vec::new(),
+				author: OsString::from("--author main"),
+				email: OsString::from("a b@example.org"),
+				subject: OsString::from("-rf HEAD~1 \u{201c}quoted\u{201d}"),
+				authored: Some(0),
+			}
+		}
+	}
+
+	#[test]
+	fn label_test_entries_in_their_order_with_dots_only_where_something_is_asked() {
+		let labels = CommitMenu::GROUPS.map(|group| {
+			let labels = group.iter().map(|entry| entry.label(&CommitMenu::odd(), "\u{201c}main\u{201d}"));
+			labels.collect::<Vec<_>>()
+		});
+		assert_eq!(
+			labels,
+			[
+				vec![String::from("Copy Commit Hash"), String::from("Copy Commit Details")],
+				vec![String::from("Check Out \u{201c}01234567\u{201d}")],
+				vec![
+					String::from("Reset \u{201c}main\u{201d} to \u{201c}01234567\u{201d}\u{2026}"),
+					String::from("Revert \u{201c}01234567\u{201d}\u{2026}"),
+					String::from("Cherry-Pick \u{201c}01234567\u{201d}\u{2026}")
+				],
+				vec![
+					String::from("Create New Branch from \u{201c}01234567\u{201d}\u{2026}"),
+					String::from("Create New Tag from \u{201c}01234567\u{201d}\u{2026}")
+				],
+			]
+		);
+	}
+
+	#[test]
+	fn label_test_reset_of_a_long_branch_still_says_to_which_commit() {
+		let head = format!("\u{201c}{}end\u{201d}", "x".repeat(200));
+		let reset = CommitMenu::Reset.label(&CommitMenu::odd(), &head);
+		assert!(reset.chars().count() <= 50, "{reset}");
+		assert!(reset.ends_with("end\u{201d} to \u{201c}01234567\u{201d}\u{2026}"), "{reset}");
+	}
+
+	#[test]
+	fn chosen_test_every_action_names_the_whole_hash_and_nothing_else_of_the_commit() {
+		let commit = CommitMenu::odd();
+		let chosen = |entry: CommitMenu| entry.chosen(&commit, &TimeZone::UTC);
+		// a hash of a sha-256 repository is copied whole
+		assert!(matches!(chosen(CommitMenu::CopyHash), Chosen::Copy(text) if text == commit.hash && text.len() == 64));
+		assert!(matches!(
+			chosen(CommitMenu::CheckOut),
+			Chosen::Act(Action::CheckOut(hash)) if hash == commit.hash.as_str()
+		));
+		// none of these may change anything before its dialog was answered
+		for entry in
+			[CommitMenu::Reset, CommitMenu::Revert, CommitMenu::CherryPick, CommitMenu::CreateBranch, CommitMenu::CreateTag]
+		{
+			let Chosen::Ask(question) = chosen(entry) else {
+				panic!("{entry:?} asks nothing");
+			};
+			let hash = match &question.action {
+				Action::Revert(hash, _) => hash,
+				Action::Reset { to, .. } => {
+					assert_eq!(question.fields, [(Field::Revision, commit.hash.clone())]);
+					to
+				}
+				Action::CherryPick(hashes, _) if hashes.len() == 1 => &hashes[0],
+				Action::CreateBranch(branch) => {
+					assert_eq!(question.fields[1], (Field::StartingPoint, commit.hash.clone()));
+					&branch.start
+				}
+				Action::CreateTag(tag) => {
+					assert_eq!(question.fields[1], (Field::Revision, commit.hash.clone()));
+					&tag.revision
+				}
+				other => panic!("{entry:?} asks about {other:?}"),
+			};
+			assert_eq!(*hash, commit.hash.as_str(), "{entry:?}");
+		}
+	}
+
+	#[test]
+	fn chosen_test_reverted_commit_is_picked_again_from_the_history_it_is_still_in() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("again", &[("base", b"1\n")]);
+		sandbox.commit(&folder, "file", "wanted\n");
+		let listed = smol::block_on(sandbox.open(&folder).history(0, 1)).expect("a list");
+		for (entry, is_there) in [(CommitMenu::Revert, false), (CommitMenu::CherryPick, true)] {
+			let Chosen::Ask(question) = entry.chosen(&listed[0], &TimeZone::UTC) else {
+				panic!("{entry:?} asks nothing");
+			};
+			let action = question.answered(&[true], &[]).expect("no name is needed");
+			let done = sandbox.apply(&folder, action);
+			assert!(matches!(done, Ok(Done::Picked(_) | Done::Reverted(_))), "{done:?}");
+			assert_eq!(folder.join("file").exists(), is_there, "{entry:?}");
+		}
+	}
+
+	#[test]
+	fn info_test_text_of_a_commit_with_odd_parts_and_without_a_date() {
+		let mut commit = CommitMenu::odd();
+		let hash = commit.hash.clone();
+		assert_eq!(
+			CommitMenu::info(&commit, &TimeZone::UTC),
+			format!(
+				"{hash}\n--author main <a b@example.org>\n1 January 1970 at 12:00:00 AM UTC\n\n-rf HEAD~1 \u{201c}quoted\u{201d}\n"
+			)
+		);
+		// a commit without a readable date, and a name that is no valid text
+		commit.authored = None;
+		commit.author = OsString::from_vec(b"caf\xE9".to_vec());
+		assert_eq!(
+			CommitMenu::info(&commit, &TimeZone::UTC),
+			format!("{hash}\ncaf\u{FFFD} <a b@example.org>\n\n\n-rf HEAD~1 \u{201c}quoted\u{201d}\n")
+		);
+	}
+
+	#[test]
+	fn chosen_test_branch_named_like_the_whole_hash_does_not_take_the_place_of_the_commit() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.repository("impostor");
+		sandbox.commit(&folder, "file", "one\n");
+		sandbox.commit(&folder, "file", "two\n");
+		let listed = smol::block_on(sandbox.open(&folder).history(0, 10)).expect("a list");
+		let (newest, oldest) = (&listed[0], &listed[1]);
+		// a repository from elsewhere can hold any name
+		let impostor = Invocation::git(Effect::Writes, &folder, &["update-ref"])
+			.operand(format!("refs/heads/{}", oldest.hash))
+			.and_then(|impostor| impostor.operand(&newest.hash));
+		assert!(sandbox.run(impostor.expect("names")).succeeded());
+		let shown = smol::block_on(sandbox.open(&folder).details(oldest.hash.as_ref()));
+		assert_eq!(shown.expect("details").hash, oldest.hash);
+		let Chosen::Act(action) = CommitMenu::CheckOut.chosen(oldest, &TimeZone::UTC) else {
+			panic!("a check out asks nothing");
+		};
+		let checked_out = sandbox.apply(&folder, action);
+		assert!(matches!(checked_out, Ok(Done::CheckedOut(_))), "{checked_out:?}");
+		assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD"]), oldest.hash);
+		sandbox.git(&folder, &["checkout", "--quiet", "main"]);
+		let Chosen::Ask(question) = CommitMenu::CreateBranch.chosen(oldest, &TimeZone::UTC) else {
+			panic!("a new branch needs a name");
+		};
+		let branch = question.answered(&[false, false], &["topic", &oldest.hash]).expect("a name");
+		let created = sandbox.apply(&folder, branch);
+		assert!(created.is_ok(), "{created:?}");
+		assert_eq!(sandbox.text(&folder, &["rev-parse", "refs/heads/topic"]), oldest.hash);
+	}
+
+	#[test]
+	fn chosen_test_revert_and_pick_of_a_merge_that_is_refused_changes_nothing() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_other_branch("merge");
+		sandbox.git(&folder, &["merge", "--quiet", "--no-ff", "--message=merge", "other"]);
+		let listed = smol::block_on(sandbox.open(&folder).history(0, 1)).expect("a list");
+		assert_eq!(listed[0].parents.len(), 2);
+		let start = sandbox.snapshot(&folder);
+		let ways = [CommitMenu::Revert, CommitMenu::CherryPick];
+		for (entry, commits) in ways.into_iter().flat_map(|way| [(way, true), (way, false)]) {
+			let Chosen::Ask(question) = entry.chosen(&listed[0], &TimeZone::UTC) else {
+				panic!("{entry:?} asks nothing");
+			};
+			let action = question.answered(&[commits], &[]).expect("no name is needed");
+			let name = format!("{action:?}");
+			let refused = sandbox.apply(&folder, action);
+			assert!(refused.is_err(), "{name}: {refused:?}");
+			assert_eq!(sandbox.snapshot(&folder), start, "{name}");
+			assert_eq!(sandbox.undoable(&folder), Ok(None), "{name}");
+			for mark in ["REVERT_HEAD", "CHERRY_PICK_HEAD", "sequencer"] {
+				assert!(!folder.join(".git").join(mark).exists(), "{name}: {mark}");
+			}
+		}
+	}
+}

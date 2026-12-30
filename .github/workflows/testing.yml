@@ -1,0 +1,108 @@
+name: Tests
+
+# Checks formatting, lints with clippy and runs the tests. Runs on every push
+# to main and on pull requests against it, and the release workflow calls it
+# for a commit that hasn't passed on main. The user journeys take another
+# half hour and more, so they only run locally.
+#
+# Everything this workflow runs is pinned:
+#   runner image    macos-26 (Apple Silicon), not macos-latest
+#   Xcode           DEVELOPER_DIR below
+#   Rust            rust-toolchain.toml, including rustfmt and clippy
+#   crates          Cargo.lock, enforced with --locked
+#   actions         full commit hashes, with the release they belong to
+# Git is the newest one of Homebrew. GitHub offers no way to pin the exact
+# build of a hosted runner image, so what else is on it, such as GnuPG, can
+# change with it.
+
+on:
+  workflow_call:
+  push:
+    branches:
+      - main
+    # Minutes on macOS are the most expensive ones in a private repository,
+    # and no test reads any of these.
+    paths-ignore: &notes
+      - "*.md"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+    paths-ignore: *notes
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request makes a run that is still
+# going pointless, so it is stopped. A tag has a group of its own, which
+# keeps the tests of a release apart from those of main.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  # The disk of the runner is small, and nobody debugs what is built there.
+  CARGO_PROFILE_DEV_DEBUG: "false"
+
+jobs:
+  test:
+    name: Format, lint and test
+    # The app only builds on macOS, so the checks run there as well.
+    runs-on: macos-26
+    # A run that hangs must not use up the minutes of the month.
+    timeout-minutes: 120
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Install the Metal toolchain
+        # GPUI compiles its shaders while it is built. Xcode comes without the
+        # compiler for them since version 26, and not every runner has it.
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Update Git
+        # Git is what Gooey runs for everything, so it's tested with the Git
+        # that Homebrew has now, as on my Mac, and not with an older one that
+        # happens to be on the image. Homebrew only offers the newest one.
+        run: |
+          brew update --quiet
+          brew upgrade --quiet git
+          git --version
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: test-v0
+          # Tags and pull requests read the cache of main, but nothing else
+          # can read theirs, so they don't fill the storage with one.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --test journeys -- -D warnings
+
+      - name: Build the tests
+        run: |
+          cargo test --locked --no-run
+          # The cache is complete now, so it's saved even if a test fails.
+          # One that is saved half built would never be replaced. The cache
+          # action reads this variable at the end of the job.
+          echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+      - name: Run the tests
+        run: cargo test --locked

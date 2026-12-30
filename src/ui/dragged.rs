@@ -1,0 +1,437 @@
+use {
+	super::{
+		Gooey,
+		question::{Field, Question},
+		session::Session,
+		sidebar::{BranchKind, BranchRow, Mark},
+		stashes::DraggedStash,
+	},
+	crate::git::Commit,
+	gpui::{
+		App, Context, Div, DragMoveEvent, Global, IntoElement, ParentElement, Pixels, Point, Render, SharedString, Styled,
+		WeakEntity, Window, canvas, div, prelude::*, px, rgb, white,
+	},
+	gpui_component::{ActiveTheme, Icon, Sizable, h_flex},
+	gpui_kit_assets::IconName,
+	std::rc::Rc,
+};
+
+/// something that is on its way from one list to another
+#[derive(Clone, Debug)]
+pub enum Dragged {
+	/// a branch or a tag
+	Row(BranchRow),
+	Commit(Commit),
+}
+
+/// a place in the sidebar that something can be dropped on
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+	WorkingCopy,
+	/// the headings, for something new below them
+	Branches,
+	Tags,
+	Row(BranchRow),
+}
+
+impl Dragged {
+	/// the dialog that a drop opens, filled in, and nothing for a place that does not take it
+	/// with option held, what would be merged is what is rebased onto
+	pub fn dropped_on(&self, target: &Target, option: bool, rebase_waits: bool) -> Option<Question> {
+		// a merge and a rebase have to wait while a rebase does
+		let joins = |question: Question| (!rebase_waits).then_some(question);
+		match (self, target) {
+			(Self::Commit(commit), Target::WorkingCopy) => Some(Question::cherry_pick(&commit.hash)),
+			(Self::Commit(commit), Target::Branches) => Some(Question::create_branch(&commit.hash)),
+			(Self::Commit(commit), Target::Tags) => Some(Question::create_tag(&commit.hash)),
+			(Self::Commit(_), Target::Row(_)) => None,
+			(Self::Row(row), Target::Row(target)) => {
+				let is_head = target.marks.contains(&Mark::Head);
+				match (&row.kind, &target.kind) {
+					// the marks of a row can change while it is held
+					_ if row.reference == target.reference => None,
+					(BranchKind::Local(_) | BranchKind::Remote, BranchKind::Local(_)) if is_head && option => {
+						joins(Question::rebase(&row.name).about(row.reference.clone()))
+					}
+					(BranchKind::Local(_), BranchKind::Local(_)) if is_head => joins(Question::merge(&row.name)),
+					(BranchKind::Remote, BranchKind::Local(_)) if is_head => Some(Question::pull_from(&row.name)),
+					(BranchKind::Local(_), BranchKind::Remote) => Some(Question::push_branch(&row.name, &target.name)),
+					(BranchKind::Local(_), BranchKind::Server(_)) => {
+						Some(Question::publish(&row.name).with(Field::Remote, &target.name))
+					}
+					(BranchKind::Tag(_), BranchKind::Server(_)) => {
+						Some(Question::publish_tag(&row.name).with(Field::Remote, &target.name))
+					}
+					_ => None,
+				}
+			}
+			(Self::Row(row), target) => match (&row.kind, target) {
+				(BranchKind::Remote, Target::WorkingCopy) => Some(Question::pull_from(&row.name)),
+				(BranchKind::Remote, Target::Branches) => Some(Question::track(&row.name).about(row.reference.clone())),
+				(BranchKind::Local(_) | BranchKind::Tag(_), Target::Branches) => {
+					Some(Question::create_branch(&row.revision()).about(row.reference.clone()))
+				}
+				(BranchKind::Local(_) | BranchKind::Remote, Target::Tags) => {
+					Some(Question::create_tag(&row.revision()).about(row.reference.clone()))
+				}
+				_ => None,
+			},
+		}
+	}
+
+	/// what is drawn under the pointer, which took hold of its row at this place
+	pub fn held_at(&self, place: Point<Pixels>, window: &Window, cx: &mut App) -> Held {
+		DropPlace::begin(window, cx);
+		Held { dragged: self.clone(), place }
+	}
+}
+
+/// what a row or a heading of the sidebar does with something that is dragged
+#[derive(PartialEq)]
+pub struct DropPlace {
+	pub target: Target,
+	pub rebase_waits: bool,
+	pub session: WeakEntity<Session>,
+}
+
+/// what is known while something is dragged
+#[derive(Default)]
+struct Drag {
+	/// the place that the pointer is over, found out anew for each picture right before what is dragged is drawn, so
+	/// that the words on it are never those of the place before
+	over: Option<Rc<DropPlace>>,
+	/// the place that would take it
+	lit: Option<Rc<DropPlace>>,
+	/// whether option is held, by the last word of it
+	/// while the pointer rests, gpui repeats its last move all the time with the keys that were held back then, and
+	/// the keys that the window knows are those of the last event
+	option: bool,
+	/// whether the last move said that option is held
+	moved_with_option: bool,
+}
+
+impl Global for Drag {}
+
+impl DropPlace {
+	/// something was just taken hold of, and nothing is left of what was dragged before
+	pub fn begin(window: &Window, cx: &mut App) {
+		let option = window.modifiers().alt;
+		cx.set_global(Drag { option, moved_with_option: option, ..Drag::default() });
+	}
+
+	/// the option key went down or up, or can have while another app was in front
+	pub fn set_option(option: bool, cx: &mut App) {
+		cx.default_global::<Drag>().option = option;
+	}
+
+	/// gpui leaves out a key that changed back while another app was in front, and then only a move tells of it
+	/// a repeated move has the keys of the one before, so it never says anything new
+	pub fn moved(moved: &DragMoveEvent<Dragged>, _: &mut Window, cx: &mut App) {
+		let option = moved.event.modifiers.alt;
+		let drag = cx.default_global::<Drag>();
+		if drag.moved_with_option != option {
+			drag.moved_with_option = option;
+			drag.option = option;
+		}
+	}
+
+	/// the place under the pointer, asked for once in each picture
+	pub fn take_over(cx: &mut App) -> Option<Rc<Self>> {
+		cx.default_global::<Drag>().over.take()
+	}
+
+	/// lights up the place that takes what is dragged and no other one
+	/// the rows are made before anybody knows what the pointer is over, so a change shows in one more picture
+	pub fn light(lit: Option<Rc<Self>>, window: &Window, cx: &mut App) {
+		let drag = cx.default_global::<Drag>();
+		if drag.lit != lit {
+			drag.lit = lit;
+			window.defer(cx, |window, _| window.refresh());
+		}
+	}
+
+	pub fn is_lit(&self, cx: &App) -> bool {
+		let drag = cx.try_global::<Drag>().filter(|_| cx.has_active_drag());
+		drag.is_some_and(|drag| drag.lit.as_deref() == Some(self))
+	}
+
+	/// the dialog that a drop opens here right now
+	fn question(&self, dragged: &Dragged, cx: &App) -> Option<Question> {
+		let option = cx.try_global::<Drag>().is_some_and(|drag| drag.option);
+		dragged.dropped_on(&self.target, option, self.rebase_waits)
+	}
+
+	/// turns blue while it would take what is dragged, and opens the dialog once it is dropped there
+	pub fn on<Place>(self, place: Place, cx: &App) -> Place
+	where
+		Place: FluentBuilder + InteractiveElement + ParentElement + Styled,
+	{
+		let is_lit = self.is_lit(cx);
+		let this = Rc::new(self);
+		let taking = Rc::clone(&this);
+		let applies = (this.target == Target::WorkingCopy).then(|| this.session.clone());
+		let look = canvas(
+			move |bounds, window, cx| {
+				let shown = bounds.intersect(&window.content_mask().bounds);
+				if !cx.has_active_drag() {
+					// the library drags the line beside the sidebar in its own way, and no place may turn blue again then
+					cx.default_global::<Drag>().lit = None;
+				} else if shown.contains(&window.mouse_position()) {
+					cx.default_global::<Drag>().over = Some(this);
+				}
+			},
+			|_, (), _, _| {},
+		);
+		place
+			.child(look.absolute().inset_0())
+			.when(is_lit, |place| place.bg(rgb(Gooey::SELECTED)).text_color(white()))
+			.on_drop(move |dragged: &Dragged, window, cx| {
+				if let Some(question) = taking.question(dragged, cx) {
+					Session::ask(&taking.session, question, window, cx);
+				}
+			})
+			.when_some(applies, |place, session| {
+				place.on_drop(move |stash: &DraggedStash, window, cx| stash.drop_on(&session, window, cx))
+			})
+	}
+}
+
+/// what is dragged, as it follows the pointer
+pub struct Held {
+	dragged: Dragged,
+	place: Point<Pixels>,
+}
+
+impl Held {
+	/// the name of what is dragged, just beside the pointer that took hold of its row at this place
+	/// a row can be as wide as the window, so it stays where it is
+	pub fn beside_pointer(icon: IconName, name: SharedString, place: Point<Pixels>, cx: &App) -> Div {
+		let theme = cx.theme();
+		div().pl(place.x + px(12.)).pt(place.y + px(4.)).child(
+			h_flex()
+				.debug_selector(|| format!("held {name}"))
+				.max_w(px(260.))
+				.h(px(24.))
+				.px_2()
+				.gap_1p5()
+				.rounded_md()
+				.border_1()
+				.border_color(theme.border)
+				.bg(theme.popover)
+				.text_color(theme.foreground)
+				.text_size(theme.font_size)
+				.shadow_md()
+				.child(Icon::new(icon).small().text_color(theme.muted_foreground))
+				.child(div().min_w_0().truncate().child(name)),
+		)
+	}
+}
+
+impl Render for Held {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let over = DropPlace::take_over(cx);
+		let over = over.and_then(|over| Some((over.question(&self.dragged, cx)?, over)));
+		let (question, lit) = over.unzip();
+		DropPlace::light(lit, window, cx);
+		let (icon, name) = match &self.dragged {
+			Dragged::Row(row) => match row.kind {
+				BranchKind::Tag(_) => (IconName::Tag, row.name.clone()),
+				_ => (IconName::GitBranch, row.name.clone()),
+			},
+			Dragged::Commit(commit) => {
+				let subject = commit.subject.to_string_lossy();
+				let name = format!("{} {subject}", Commit::short(&commit.hash));
+				(IconName::GitCommitHorizontal, name)
+			}
+		};
+		// what a drop does here, in the word of the dialog that it opens
+		let name = match question {
+			Some(question) => format!("{}: {name}", question.title),
+			None => name,
+		};
+		Self::beside_pointer(icon, name.into(), self.place, cx)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use {
+		super::{Dragged, Target},
+		crate::{
+			git::{Action, Commit, References, Waiting},
+			sandbox::Sandbox,
+			ui::{
+				question::{Field, Question},
+				sidebar::{BranchKind, BranchRow, Mark},
+			},
+		},
+		std::ffi::{OsStr, OsString},
+	};
+
+	impl Target {
+		fn local(name: &str, marks: Vec<Mark>) -> BranchRow {
+			BranchRow {
+				name: String::from(name),
+				reference: References::full("refs/heads", OsStr::new(name)),
+				marks,
+				kind: BranchKind::Local(OsString::from(name)),
+			}
+		}
+
+		fn remote(name: &str) -> BranchRow {
+			BranchRow {
+				name: String::from(name),
+				reference: References::full("refs/remotes", OsStr::new(name)),
+				marks: Vec::new(),
+				kind: BranchKind::Remote,
+			}
+		}
+
+		fn all() -> [(&'static str, Self); 8] {
+			[
+				("working copy", Self::WorkingCopy),
+				("branches", Self::Branches),
+				("tags", Self::Tags),
+				("head", Self::Row(Self::local("main", vec![Mark::Head]))),
+				("local", Self::Row(Self::local("local", Vec::new()))),
+				("remote branch", Self::Row(Self::remote("origin/there"))),
+				("remote", Self::Row(BranchRow::server(OsStr::new("fork")))),
+				("tag", Self::Row(BranchRow::tag(OsStr::new("old")))),
+			]
+		}
+	}
+
+	impl Dragged {
+		/// each place that takes it, with the title of the dialog that opens there and what is filled in
+		fn takers(&self, option: bool, rebase_waits: bool) -> Vec<String> {
+			let taken = Target::all().into_iter().filter_map(|(place, target)| {
+				let question = self.dropped_on(&target, option, rebase_waits)?;
+				let fields = question.fields.iter().map(|(_, holds)| holds.as_str());
+				let fields = fields.collect::<Vec<_>>().join(", ");
+				Some(format!("{place}: {} ({fields})", question.title))
+			});
+			taken.collect()
+		}
+	}
+
+	#[test]
+	fn dropped_on_test_every_pair_of_the_table_opens_its_dialog_and_no_other_place_takes_anything() {
+		let local = Dragged::Row(Target::local("topic", Vec::new()));
+		assert_eq!(
+			local.takers(false, false),
+			[
+				"branches: Create New Branch (, topic)",
+				"tags: Create New Tag (, topic, )",
+				"head: Merge (topic)",
+				"remote branch: Push Branch (topic, origin/there)",
+				"remote: Publish Branch (topic, fork, topic)",
+			]
+		);
+		let remote = Dragged::Row(Target::remote("origin/topic"));
+		assert_eq!(
+			remote.takers(false, false),
+			[
+				"working copy: Pull (origin/topic)",
+				"branches: Track Remote Branch (origin/topic, topic)",
+				"tags: Create New Tag (, origin/topic, )",
+				"head: Pull (origin/topic)",
+			]
+		);
+		let tag = Dragged::Row(BranchRow::tag(OsStr::new("v1")));
+		assert_eq!(
+			tag.takers(false, false),
+			["branches: Create New Branch (, tags/v1)", "remote: Publish Tag (v1, fork)",]
+		);
+		let commit = Dragged::Commit(Commit { hash: "0123456789abcdef".repeat(4), ..Commit::default() });
+		let hash = "0123456789abcdef".repeat(4);
+		assert_eq!(
+			commit.takers(false, false),
+			[
+				String::from("working copy: Cherry-Pick Commit ()"),
+				format!("branches: Create New Branch (, {hash})"),
+				format!("tags: Create New Tag (, {hash}, )"),
+			]
+		);
+		let picked = commit.dropped_on(&Target::WorkingCopy, false, false);
+		assert!(matches!(
+			picked.map(|question: Question| question.action),
+			Some(Action::CherryPick(hashes, _)) if hashes == [OsString::from(&hash)]
+		));
+	}
+
+	#[test]
+	fn dropped_on_test_option_turns_only_what_joins_the_checked_out_branch_into_a_rebase() {
+		for (dragged, others) in
+			[(Dragged::Row(Target::local("topic", Vec::new())), 4), (Dragged::Row(Target::remote("origin/topic")), 3)]
+		{
+			let (plain, held) = (dragged.takers(false, false), dragged.takers(true, false));
+			let changed = plain.iter().zip(&held).filter(|(one, other)| one != other);
+			let changed = changed.map(|(_, held)| held.as_str()).collect::<Vec<_>>();
+			assert_eq!(changed.len(), 1, "{changed:?}");
+			assert!(changed[0].starts_with("head: Rebase ("), "{changed:?}");
+			assert_eq!(held.len(), others + 1);
+		}
+	}
+
+	#[test]
+	fn dropped_on_test_only_merge_and_rebase_wait_for_a_rebase_and_nothing_goes_onto_itself() {
+		let commit = Dragged::Commit(Commit::default());
+		let local = Dragged::Row(Target::local("topic", Vec::new()));
+		let remote = Dragged::Row(Target::remote("origin/topic"));
+		for option in [false, true] {
+			for dragged in [&commit, &local, &remote] {
+				let mut expected = dragged.takers(option, false);
+				expected.retain(|taker| !taker.contains(": Merge (") && !taker.contains(": Rebase ("));
+				assert_eq!(dragged.takers(option, true), expected);
+			}
+		}
+		let head = Target::local("main", vec![Mark::Head]);
+		let onto_itself = Dragged::Row(head.clone()).dropped_on(&Target::Row(head), false, false);
+		assert!(onto_itself.is_none());
+	}
+
+	#[test]
+	fn dropped_on_test_branch_whose_pill_changed_while_it_was_held_does_not_go_onto_itself() {
+		// a refresh in the middle of the drag brought a commit to push, or the branch was checked out in a terminal
+		for (held, now) in
+			[(vec![Mark::Head], vec![Mark::Head, Mark::Commits(Waiting::ToPush, 1)]), (Vec::new(), vec![Mark::Head])]
+		{
+			let target = Target::Row(Target::local("topic", now));
+			for option in [false, true] {
+				let held = Dragged::Row(Target::local("topic", held.clone()));
+				let asked = held.dropped_on(&target, option, false);
+				assert_eq!(asked.map(|question| question.title), None, "{option}");
+			}
+		}
+	}
+
+	#[test]
+	fn dropped_on_test_remote_branch_is_meant_where_one_of_mine_has_the_same_name() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.with_remote("same");
+		// a branch of mine that git branch origin/main made by mistake, and the remote moved on since
+		sandbox.git(&folder, &["branch", "--no-track", "origin/main"]);
+		sandbox.git(&folder, &["checkout", "--quiet", "-b", "topic"]);
+		sandbox.commit(&folder, "mine", "1\n");
+		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		sandbox.git(&folder, &["fetch", "--quiet"]);
+		let theirs = sandbox.text(&folder, &["rev-parse", "refs/remotes/origin/main"]);
+		let references = smol::block_on(sandbox.open(&folder).references()).expect("references");
+		let head = Target::Row(Target::local("topic", vec![Mark::Head]));
+		for (target, option, made) in [(head, true, "HEAD~1"), (Target::Tags, false, "v1")] {
+			let remote = Dragged::Row(Target::remote("origin/main"));
+			let question = remote.dropped_on(&target, option, false);
+			let question = question.expect("a dialog").among(references.clone());
+			// a yes to the dialog as it opens, where only a new name has to be written
+			let texts = question.fields.iter().map(|(field, holds)| match field {
+				Field::Name => "v1",
+				_ => holds.as_str(),
+			});
+			let action = question.answered(&[], &texts.collect::<Vec<_>>());
+			let done = sandbox.apply(&folder, action.expect("nothing is missing"));
+			assert!(done.is_ok(), "{done:?}");
+			let made = sandbox.text(&folder, &["rev-parse", made]);
+			assert_eq!(made, theirs, "{}", question.title);
+		}
+	}
+}
