@@ -428,8 +428,8 @@ mod tests {
 		};
 		let png = ImageHeading::made(&sandbox, "png", "20", "40");
 		let size = png.len();
-		assert!((1000..1500).contains(&size), "{size}");
-		let small = String::from("New: 40 \u{d7} 20 pixels, 1 KB");
+		assert!((2000..2500).contains(&size), "{size}");
+		let small = String::from("New: 40 \u{d7} 20 pixels, 2 KB");
 		for name in ["image.png", "no name of one", "wrong.gif"] {
 			write(name, &png);
 			assert_eq!(ImageChange::untracked(&sandbox, &folder, name), Some(vec![small.clone()]), "{name}");
@@ -449,7 +449,7 @@ mod tests {
 			("binary.png", b"a\0", format!("{none} (2 bytes)")),
 			("page.svg", b"<html></html>", format!("{none} (13 bytes)")),
 			("half.svg", b"<svg", format!("{damaged} (4 bytes)")),
-			("half.png", &png[..size / 2], format!("{damaged} ({} bytes)", size / 2)),
+			("half.png", &png[..size / 3], format!("{damaged} ({} bytes)", size / 3)),
 			("huge.png", &huge, format!("{too_large} (24 bytes)")),
 			("pointer.jpg", lfs.as_bytes(), format!("{pointer} ({} bytes)", lfs.len())),
 		] {
@@ -498,7 +498,7 @@ mod tests {
 		sandbox.git(&folder, &["commit", "--quiet", "--all", "--message=a link"]);
 		let change = ImageChange::of(&of("HEAD")[0], None).expect("the old image");
 		let words = change.seen(&sandbox, &folder).expect("words").words();
-		let old = "Old: 40 \u{d7} 20 pixels, 1 KB";
+		let old = "Old: 40 \u{d7} 20 pixels, 2 KB";
 		let new = "New: This file is named like an image, but it isn't one (5 bytes)";
 		assert_eq!(words, [old, new]);
 	}
@@ -928,7 +928,7 @@ mod tests {
 			let image = ImageChange::of(diff, None)?.seen(&sandbox, &folder)?;
 			Some(image.words())
 		});
-		let new = String::from("New: 40 \u{d7} 20 pixels, 1 KB");
+		let new = String::from("New: 40 \u{d7} 20 pixels, 2 KB");
 		assert_eq!(words, Some(vec![new]));
 	}
 

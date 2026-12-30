@@ -1406,6 +1406,9 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.holding_a_submodule("kinds");
 		let icon = include_bytes!("../../assets/icon.png");
+		// the size is read from the header of the png, so a new icon can have another one
+		let [width, height] = [16, 20].map(|at| u32::from_be_bytes(icon[at..at + 4].try_into().expect("four bytes")));
+		let icon_said = format!("image: {width} x {height}");
 		let files: [(&str, &[u8]); 8] = [
 			("binary", b"a\0b"),
 			("empty", b""),
@@ -1433,7 +1436,7 @@ mod tests {
 			("empty", "This file is empty"),
 			("text", "lines:     one|two"),
 			("invalid", "lines: caf\u{fffd}"),
-			("icon.png", "image: 1024 x 1024"),
+			("icon.png", &icon_said),
 			("broken.png", "This image is damaged or too large to show"),
 			("drawing.svg", "lines: <svg xmlns='http://www.w3.org/2000/svg'/>"),
 			("link", "This is a symlink to \u{201c}text\u{201d}"),

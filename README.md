@@ -40,9 +40,13 @@ cargo test
 
 User journeys
 
+```sh
+cargo test --test journeys
+```
+
 - drives the real app headless in a temporary folder
 - all of it takes about half an hour
-- run specific one via `cargo clippy --test journeys -- -D warnings -- "merge in conflict"`
+- run specific one via `cargo test --test journeys -- -D warnings -- "merge in conflict"`
 
 ```sh
 cargo clippy --test journeys -- -D warnings
@@ -53,7 +57,7 @@ _(The tests create temporary repositories and a temporary home folder, one whole
 ## Release
 
 - Push a tag starting with `v` and a version to trigger `.github/workflows/release.yml`
-- Signs, staples, zips and releases the ap to the release tab
+- Signs, staples, zips and releases the app to the release tab
 
 Required secrets:
 

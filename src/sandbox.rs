@@ -454,7 +454,7 @@ impl Sandbox {
 	pub fn apply(&self, folder: &Path, action: Action) -> Result<Done, GitError> {
 		let repository = self.open(folder);
 		thread::scope(|scope| {
-			let small = thread::Builder::new().stack_size(256 * 1024);
+			let small = thread::Builder::new().stack_size(384 * 1024);
 			let running = small.spawn_scoped(scope, || smol::block_on(repository.apply(action)));
 			running.expect("a thread").join().expect("no panic")
 		})
