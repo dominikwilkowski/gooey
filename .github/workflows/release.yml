@@ -6,8 +6,8 @@ name: Release
 #
 # Nothing is released unless the tests (testing.yml) have passed for the same
 # commit. If they ran on main, their result counts and they don't run again.
-# They only run here if main has no result, such as for a commit that was never
-# pushed there or whose run was cancelled.
+# They run here if main has no result. A push only tests its last commit, so the
+# ones before it have none. A run that was cancelled doesn't count either.
 #
 # Everything this workflow runs is pinned:
 #   runner images   macos-26 (Apple Silicon) and ubuntu-26.04, not -latest
@@ -70,19 +70,24 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           # The tag and its commit are often pushed together, and the run on
-          # main needs a moment to show up. After three minutes without one
-          # there is none, such as for a commit that only changes notes.
-          misses=0
-          while [ "$misses" -lt 6 ]; do
-            sleep 30
+          # main needs a moment to show up. That can only happen to the last
+          # commit of main. Any other one has a run by now or never gets one.
+          looks=1
+          last=$(gh api "repos/$GH_REPO/commits/main" --jq .sha) || last="$GITHUB_SHA"
+          if [ "$last" = "$GITHUB_SHA" ]; then looks=6; fi
+          while true; do
             result=$(gh run list --workflow testing.yml --event push --branch main \
               --commit "$GITHUB_SHA" --limit 1 --json status,conclusion \
               --jq '.[0] | if . == null then "none" elif .status == "completed" then .conclusion else "running" end') ||
               result="none" # GitHub didn't answer, which is no reason to give up
             echo "Tests on main: $result"
             case "$result" in
-              none) misses=$((misses + 1)) ;;
-              running) ;;
+              none)
+                looks=$((looks - 1))
+                if [ "$looks" -eq 0 ]; then break; fi
+                sleep 10
+                ;;
+              running) sleep 30 ;;
               *) break ;;
             esac
           done
@@ -92,6 +97,7 @@ jobs:
               echo "::error::The tests of this commit failed on main. Run the failed jobs there again, and this one once they pass"
               exit 1
               ;;
+            *) echo "::notice::This commit has no finished tests on main, so they run here now" ;;
           esac
 
   tests:
