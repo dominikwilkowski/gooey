@@ -12,7 +12,7 @@ use {
 		QuickMerge, QuickPull, QuickPush, QuickRebase, Rebase, Refresh, RenameBranch, SaveStash, SelectNext,
 		SelectPrevious, ShowActivity, ShowHeadBranch, ShowHistory, ShowInFinder, ShowStashes, ShowUndoList,
 		ShowWorkingCopy, StageAll, Undo, UnstageAll,
-		activity_panel::{ActivityLine, ActivityPanel},
+		activity_panel::ActivityPanel,
 		announcement::Announcement,
 		background_fetch::BackgroundFetch,
 		branch_menu::BranchMenu,
@@ -1296,6 +1296,14 @@ impl MainWindow {
 		name.to_string_lossy().into_owned()
 	}
 
+	/// what the list of repositories calls it, for where it isn't the one on screen
+	pub fn listed_name(session: &Session, cx: &App) -> String {
+		let settings = Settings::current(cx);
+		let mut listed = settings.repositories.listed().iter();
+		let listed = listed.find(|listed| listed.folder.as_ref() == session.repository.folder());
+		listed.map_or_else(|| Self::name(session), |listed| listed.name.clone())
+	}
+
 	/// what is open, in words, without one for a single file
 	fn title(repository: &str, section: Section, status: Option<&Status>) -> String {
 		let details = match (section, status) {
@@ -1674,17 +1682,7 @@ impl MainWindow {
 			let lines = lines.map(|(index, line)| this.line(index, line, open, cx));
 			lines.map(|line| div().w_full().child(line)).collect()
 		});
-		let activity = session.activity.iter().filter(|activity| activity.is_shown());
-		let activity = activity.map(|activity| {
-			let (stopped, explained) = (open.session.clone(), open.session.clone());
-			let ticket = activity.ticket;
-			let stop = move |cx: &mut App| stopped.update(cx, |session, cx| session.cancel_activity(ticket, cx));
-			let explain = move |error: GitError, cx: &mut App| explained.update(cx, |session, cx| session.explain(error, cx));
-			ActivityLine::of(activity, open.session.entity_id(), stop, explain)
-		});
-		let clones = self.repositories.as_ref();
-		let clones = clones.map(|view| RepositoriesView::clone_lines(view, view.read(cx), cx));
-		let activity = activity.chain(clones.into_iter().flatten()).collect();
+		let refreshing = self.repositories.as_ref().and_then(|view| view.read(cx).refreshing(cx));
 		// what goes on stays in sight at the bottom, whatever the list above is scrolled to
 		v_flex()
 			.size_full()
@@ -1723,7 +1721,7 @@ impl MainWindow {
 					// last, because it lies on top of the rows
 					.vertical_scrollbar(&self.sidebar.scroll),
 			)
-			.child(ActivityPanel::new(activity))
+			.child(ActivityPanel::new(Some(open.session.clone()), refreshing))
 	}
 
 	fn content(&self, open: &Open) -> AnyElement {
@@ -5217,6 +5215,51 @@ mod tests {
 			assert_eq!(this.session().cloned(), session);
 			assert!(this.kept.is_empty());
 		});
+	}
+
+	#[test]
+	fn show_repositories_test_what_goes_on_in_a_repository_that_i_left_is_listed_under_its_name_and_can_be_stopped() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("slow", &[("file", b"1\n")]);
+		let (gooey, mut cx) = MainWindow::started(&sandbox, &sandbox.root().join("file"), 0);
+		let (window, view) = MainWindow::beside(&gooey, &folder, &mut cx);
+		let cx = &mut VisualTestContext::from_window(window, &cx);
+		let session = view.read_with(cx, |this, _| this.session().cloned().expect("open"));
+		let (began, goes_on) = (sandbox.root().join("began"), sandbox.root().join("goes on"));
+		let waits = format!("touch '{}'; {}", began.display(), Sandbox::waits_for(&goes_on));
+		Sandbox::with_hook(&folder, "pre-commit", &waits);
+		let commit = |cx: &mut VisualTestContext| {
+			let commit = Action::Commit(String::from("mine"), SignOff::No, Hooks::Run);
+			let ticket = session.update(cx, |session, cx| session.act(commit, cx));
+			(ticket, &*format!("{}-{ticket}", session.entity_id()).leak())
+		};
+		fs::write(folder.join("file"), "2\n").expect("written");
+		view.update(cx, |this, cx| this.act(Action::StageAll, cx));
+		let (_, line) = commit(cx);
+		MainWindow::until(&view, cx, |_, _| began.exists());
+		cx.update(|window, cx| view.update(cx, |this, cx| this.show_repositories(window, cx)));
+		ActivityPanel::settle(cx);
+		assert!(cx.debug_bounds(line).is_some(), "the list says nothing of the commit");
+		let words = cx.update(|_, cx| MainWindow::listed_name(session.read(cx), cx));
+		assert_eq!(words, "slow");
+		let stop = cx.debug_bounds(format!("stop {line}").leak()).expect("a button").center();
+		cx.simulate_click(stop, Modifiers::none());
+		MainWindow::until(&view, cx, |_, cx| !session.read(cx).is_busy());
+		assert_eq!(sandbox.text(&folder, &["rev-list", "--count", "HEAD"]), "1");
+		// a failure stays until i have read why, which the list shows as well
+		Sandbox::with_hook(&folder, "pre-commit", "echo no >&2; exit 1");
+		let (ticket, line) = commit(cx);
+		MainWindow::until(&view, cx, |_, cx| !session.read(cx).is_busy());
+		cx.executor().advance_clock(Duration::from_secs(60));
+		ActivityPanel::settle(cx);
+		let explain = cx.debug_bounds(format!("explain {line}").leak()).expect("a button").center();
+		cx.simulate_click(explain, Modifiers::none());
+		MainWindow::until_asked(&view, cx);
+		let close = cx.debug_bounds("close").expect("a button").center();
+		cx.simulate_click(close, Modifiers::none());
+		cx.run_until_parked();
+		let is_left = session.read_with(cx, |session, _| session.activity.iter().any(|known| known.ticket == ticket));
+		assert!(!is_left, "it is still listed after it was read");
 	}
 
 	#[test]

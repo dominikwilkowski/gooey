@@ -2,14 +2,13 @@ use {
 	super::{
 		Gooey,
 		main_window::MainWindow,
-		session::{Activity, Reach},
+		question::Question,
+		quitting::Quitting,
+		session::{Activity, Reach, Session},
 	},
-	crate::{
-		activities::{Activities, Standing},
-		git::GitError,
-	},
+	crate::activities::{Activities, Standing},
 	gpui::{
-		App, ElementId, EntityId, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+		App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
 		StatefulInteractiveElement, Styled, Text, Window, div, ease_in_out, prelude::FluentBuilder, px,
 	},
 	gpui_component::{
@@ -28,7 +27,7 @@ use {
 };
 
 /// what a button of a line does
-type Act = Rc<dyn Fn(&mut App)>;
+type Act = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// one thing that goes on, or did a moment ago, whoever knows about it
 #[derive(Clone)]
@@ -38,9 +37,11 @@ pub struct ActivityLine {
 	icon: IconName,
 	words: SharedString,
 	standing: Standing,
+	/// since when it runs, and nothing for what waits, is over or never takes long
+	since: Option<Instant>,
 	stop: Option<Act>,
-	/// the button that says why it failed, with its name
-	explain: Option<(&'static str, Act)>,
+	/// says why it failed
+	explain: Option<Act>,
 	dismiss: Option<Act>,
 }
 
@@ -52,21 +53,38 @@ impl ActivityLine {
 			icon,
 			words: words.into(),
 			standing: Standing::Runs,
+			since: None,
 			stop: None,
 			explain: None,
 			dismiss: None,
 		}
 	}
 
-	/// a change that somebody keeps a list of, whose numbers only that list tells apart
-	pub fn of(
-		activity: &Activity,
-		owner: EntityId,
-		stop: impl Fn(&mut App) + 'static,
-		explain: impl Fn(GitError, &mut App) + 'static,
-	) -> Self {
+	/// what goes on in every repository that is open or was left, where all but the one here go by their names
+	fn of_repositories(here: Option<&Entity<Session>>, cx: &App) -> Vec<Self> {
+		let lines = Quitting::sessions(cx).flat_map(|session| {
+			let is_here = here == Some(&session);
+			let read = session.read(cx);
+			let changes = read.activity.iter().map(|activity| Self::of(activity, &session, is_here, cx));
+			let asks = read.asks_since().map(|since| {
+				let asked = session.clone();
+				Self {
+					since: Some(since),
+					stop: Some(Rc::new(move |_, cx| asked.update(cx, Session::stop_asking))),
+					..Self::running("defaults", IconName::GitBranch, "Asking remotes for their default branch")
+				}
+				.within(&session, is_here, cx)
+			});
+			changes.chain(asks).collect::<Vec<_>>()
+		});
+		lines.collect()
+	}
+
+	/// a change of a repository, whose number only that repository tells apart
+	fn of(activity: &Activity, session: &Entity<Session>, is_here: bool, cx: &App) -> Self {
+		let ticket = activity.ticket;
 		let icon = match activity.reach {
-			Reach::Fetch | Reach::BackgroundFetch | Reach::Clone => IconName::CloudDownload,
+			Reach::Fetch | Reach::BackgroundFetch => IconName::CloudDownload,
 			Reach::Pull => IconName::ArrowDownToLine,
 			Reach::Push => IconName::ArrowUpFromLine,
 			Reach::CheckOut => IconName::GitBranch,
@@ -77,41 +95,63 @@ impl ActivityLine {
 			Some(_) if activity.failed() => Standing::Failed,
 			Some(_) => Standing::Over,
 		};
-		// nothing opens by itself for a failure in the background, so what git said is behind a button
-		let unread = match (&activity.result, activity.reach) {
-			(Some(Err(error)), Reach::BackgroundFetch) => Some(error.clone()),
-			_ => None,
+		let act = |act: fn(&mut Session, u64, &mut Context<Session>)| {
+			let session = session.clone();
+			move |cx: &mut App| session.update(cx, |session, cx| act(session, ticket, cx))
 		};
-		let explain = unread.map(|error| {
-			let explain: Act = Rc::new(move |cx| explain(error.clone(), cx));
-			("Show why the fetch failed", explain)
+		// a sheet or a card opens by itself for what i did here, and for nothing else
+		let is_unread = !is_here || activity.reach == Reach::BackgroundFetch;
+		let error = activity.result.as_ref().and_then(|result| result.as_ref().err());
+		let unread = error.filter(|_| is_unread && standing == Standing::Failed);
+		let forget = act(Session::forget_activity);
+		let explain = unread.cloned().map(|error| {
+			let forget = forget.clone();
+			Rc::new(move |window: &mut Window, cx: &mut App| {
+				Question::show_refusal(&error, window, cx, forget.clone());
+			}) as Act
 		});
+		let stop = act(Session::cancel_activity);
 		Self {
-			key: format!("{owner}-{}", activity.ticket).into(),
+			key: ticket.to_string().into(),
 			icon,
 			words: activity.summary().into(),
 			standing,
+			since: session.read(cx).runs_since(ticket),
 			// there is nothing left to call off once it is over
-			stop: (standing == Standing::Runs).then(|| Rc::new(stop) as Act),
+			stop: (standing == Standing::Runs).then(|| Rc::new(move |_: &mut Window, cx: &mut App| stop(cx)) as Act),
+			dismiss: unread.map(|_| Rc::new(move |_: &mut Window, cx: &mut App| forget(cx)) as Act),
 			explain,
-			dismiss: None,
 		}
+		.within(session, is_here, cx)
+	}
+
+	/// tells a line of a repository from the ones of the others, also in words where that is not the one here
+	fn within(mut self, session: &Entity<Session>, is_here: bool, cx: &App) -> Self {
+		self.key = format!("{}-{}", session.entity_id(), self.key).into();
+		if !is_here {
+			self.words = format!("{}: {}", MainWindow::listed_name(session.read(cx), cx), self.words).into();
+		}
+		self
 	}
 
 	/// what goes on without a repository around it
 	fn of_the_app(cx: &App) -> impl Iterator<Item = Self> {
 		Activities::all(cx).iter().map(|activity| {
-			let (key, explain) = (activity.key, activity.explain);
-			let has_failed = activity.standing == Standing::Failed;
+			let (stopped, dismissed) = (activity.key.clone(), activity.key.clone());
+			let explain = activity.explain.filter(|_| activity.standing == Standing::Failed);
 			Self {
-				key: key.into(),
+				key: activity.key.clone(),
 				icon: activity.icon,
 				words: activity.words.clone().into(),
 				standing: activity.standing,
-				stop: (activity.standing == Standing::Runs)
-					.then(|| Rc::new(move |cx: &mut App| Activities::stop(key, cx)) as Act),
-				explain: has_failed.then(|| ("Show why it failed", Rc::new(explain) as Act)),
-				dismiss: has_failed.then(|| Rc::new(move |cx: &mut App| Activities::dismiss(key, cx)) as Act),
+				since: Some(activity.since),
+				stop: activity
+					.can_stop()
+					.then(|| Rc::new(move |_: &mut Window, cx: &mut App| Activities::stop(&stopped, cx)) as Act),
+				explain: explain.map(|explain| Rc::new(move |_: &mut Window, cx: &mut App| explain(cx)) as Act),
+				// what is said in another place goes by itself
+				dismiss: explain
+					.map(|_| Rc::new(move |_: &mut Window, cx: &mut App| Activities::dismiss(&dismissed, cx)) as Act),
 			}
 		})
 	}
@@ -163,6 +203,24 @@ impl Row {
 	const TALL: f32 = 32.;
 	/// what is over sooner never gets a bar, which would only flicker
 	const BAR_AFTER: Duration = Duration::from_millis(150);
+
+	/// how long something runs before it says for how long, and when that begins to look wrong
+	const TIMED_AFTER: Duration = Duration::from_secs(10);
+	const LONG_AFTER: Duration = Duration::from_secs(120);
+
+	/// for how long it has been running, once that is worth a word
+	fn ran(&self, now: Instant) -> Option<Duration> {
+		let since = self.line.since.filter(|_| self.line.standing == Standing::Runs && !self.is_gone);
+		let ran = since.map(|since| now.saturating_duration_since(since));
+		ran.filter(|ran| *ran >= Self::TIMED_AFTER)
+	}
+
+	fn spelled(ran: Duration) -> String {
+		match (ran.as_secs() / 60, ran.as_secs() % 60) {
+			(0, seconds) => format!("{seconds}s"),
+			(minutes, seconds) => format!("{minutes}m {seconds}s"),
+		}
+	}
 
 	fn waits_for_its_bar(&self, now: Instant) -> bool {
 		let is_new = self.came.is_some_and(|came| now.saturating_duration_since(came) < Self::BAR_AFTER);
@@ -242,13 +300,16 @@ impl Rows {
 /// the part of a sidebar that says what goes on, which is always there
 #[derive(IntoElement)]
 pub struct ActivityPanel {
-	lines: Vec<ActivityLine>,
+	/// the repository on screen, whose changes need no name in front of them
+	here: Option<Entity<Session>>,
+	/// what only the view around it knows of
+	more: Vec<ActivityLine>,
 }
 
 impl ActivityPanel {
-	/// shows these lines, the last one that began at the end, together with what goes on in the whole app
-	pub fn new(lines: Vec<ActivityLine>) -> Self {
-		Self { lines }
+	/// shows what goes on in the whole app, wherever it began, together with these lines
+	pub fn new(here: Option<Entity<Session>>, more: impl IntoIterator<Item = ActivityLine>) -> Self {
+		Self { here, more: more.into_iter().collect() }
 	}
 
 	fn button(id: &'static str, key: &SharedString, icon: IconName, name: &'static str, act: Act, cx: &App) -> Button {
@@ -259,7 +320,7 @@ impl ActivityPanel {
 			.accessibility_label(name)
 			.custom(Gooey::quiet(cx))
 			.small()
-			.on_click(move |_, _, cx| act(cx))
+			.on_click(move |_, window, cx| act(window, cx))
 	}
 
 	/// what it is, a bar that moves while it runs, and what can be done about it
@@ -277,8 +338,17 @@ impl ActivityPanel {
 		let button = |id, icon, name, act: &Act| Self::button(id, key, icon, name, Rc::clone(act), cx);
 		let stop = line.stop.as_ref().filter(|_| !row.is_gone);
 		let stop = stop.map(|stop| button("stop", IconName::CircleX, "Stop", stop));
-		let explain = line.explain.as_ref().map(|(name, explain)| button("explain", IconName::Info, *name, explain));
+		let explain = line.explain.as_ref();
+		let explain = explain.map(|explain| button("explain", IconName::Info, "Show why it failed", explain));
 		let dismiss = line.dismiss.as_ref().map(|dismiss| button("dismiss", IconName::Close, "Dismiss", dismiss));
+		let time = row.ran(now).map(|ran| {
+			let is_long = ran >= Row::LONG_AFTER;
+			div()
+				.flex_none()
+				.text_xs()
+				.when(is_long, |time| time.text_color(theme.warning))
+				.child(Text::new(ElementId::Name(format!("time {key}").into()), Row::spelled(ran).into()))
+		});
 		let selector = key.to_string();
 		v_flex()
 			.debug_selector(move || selector)
@@ -303,6 +373,7 @@ impl ActivityPanel {
 							.truncate()
 							.child(Text::new(ElementId::Name(format!("words {key}").into()), line.words.clone())),
 					)
+					.children(time)
 					.children(stop)
 					.children(explain)
 					.children(dismiss),
@@ -313,7 +384,8 @@ impl ActivityPanel {
 
 impl RenderOnce for ActivityPanel {
 	fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-		let mut lines = self.lines;
+		let mut lines = ActivityLine::of_repositories(self.here.as_ref(), cx);
+		lines.extend(self.more);
 		lines.extend(ActivityLine::of_the_app(cx));
 		let rows = window.use_keyed_state("activity-rows", cx, |_, _| Rows::default());
 		let (now, jumps) = (cx.background_executor().now(), cx.reduce_motion());
@@ -445,6 +517,25 @@ mod tests {
 	}
 
 	#[test]
+	fn ran_test_time_is_told_after_ten_seconds_and_only_of_what_runs() {
+		let mut clock = Clock::new();
+		let line = |standing| ActivityLine { since: Some(clock.began), ..ActivityLine::told("a", standing) };
+		let (runs, over) = (line(Standing::Runs), line(Standing::Over));
+		clock.rows.take(vec![runs], true, clock.now(0));
+		let ran = |clock: &Clock, seconds: u64| clock.rows.all[0].ran(clock.now(seconds * 1000)).map(Row::spelled);
+		assert_eq!(ran(&clock, 9), None);
+		assert_eq!(ran(&clock, 10).as_deref(), Some("10s"));
+		assert_eq!(ran(&clock, 59).as_deref(), Some("59s"));
+		assert_eq!(ran(&clock, 60).as_deref(), Some("1m 0s"));
+		assert_eq!(ran(&clock, 3725).as_deref(), Some("62m 5s"));
+		clock.rows.take(vec![over], true, clock.now(70_000));
+		assert_eq!(ran(&clock, 70), None);
+		// what waits for its turn has not run for any time
+		clock.rows.take(vec![ActivityLine::told("a", Standing::Runs)], true, clock.now(70_000));
+		assert_eq!(ran(&clock, 70), None);
+	}
+
+	#[test]
 	fn take_test_what_is_over_at_once_never_gets_a_bar() {
 		let mut clock = Clock::new();
 		clock.at(0, &[("a", Standing::Runs)]);
@@ -523,7 +614,7 @@ mod tests {
 
 	impl Render for Side {
 		fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-			let panel = ActivityPanel::new(self.0.clone());
+			let panel = ActivityPanel::new(None, self.0.clone());
 			div().size_full().flex().flex_col().justify_end().child(panel)
 		}
 	}
@@ -539,7 +630,8 @@ mod tests {
 		assert!(empty > px(0.));
 		let is_stopped = Rc::new(Cell::new(false));
 		let stop = Rc::clone(&is_stopped);
-		let line = ActivityLine { stop: Some(Rc::new(move |_| stop.set(true))), ..ActivityLine::told("a", Standing::Runs) };
+		let line =
+			ActivityLine { stop: Some(Rc::new(move |_, _| stop.set(true))), ..ActivityLine::told("a", Standing::Runs) };
 		let show = |lines: Vec<ActivityLine>, cx: &mut VisualTestContext| {
 			side.update(cx, |side, cx| {
 				side.0 = lines;

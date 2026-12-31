@@ -17,6 +17,7 @@ use {
 		quitting::Quitting, session::Loaded, sidebar::Mark,
 	},
 	crate::{
+		activities::{Activities, Stops, Work},
 		command::{Invocation, Runner},
 		git::{GitError, Repository},
 		repository::{Folder, ListError, Listed, Move},
@@ -38,7 +39,6 @@ use {
 	},
 	gpui_kit_assets::IconName,
 	hosted::{CloneWanted, Hosted, OrderWanted},
-	making::Cloning,
 	menu::RepositoryMenu,
 	notice::{Notice, Offer},
 	quickly::Quickly,
@@ -108,8 +108,9 @@ pub struct RepositoriesView {
 	/// whether what an earlier move left is still being looked at, which can change the list
 	is_recovering: bool,
 	moving: Option<Move>,
-	clones: Vec<Cloning>,
-	/// how many clones were asked for, which numbers them
+	/// the clones that are running, by their names among what goes on
+	clones: Vec<SharedString>,
+	/// how many repositories were made or moved here, which numbers them
 	tickets: u64,
 	notices: Vec<Notice>,
 	hosted: Entity<Hosted>,
@@ -175,11 +176,6 @@ impl RepositoriesView {
 		.detach();
 		// what it asks github in the background is said beside the running clones
 		cx.observe(&hosted, |_, _, cx| cx.notify()).detach();
-		cx.on_app_quit(|this, _| {
-			Self::end_clones(&this.clones);
-			async {}
-		})
-		.detach();
 		cx.on_release(Self::leave_clones).detach();
 		// the preferences and every other window change the same settings
 		cx.observe_global::<SettingsFile>(|this, cx| {
@@ -790,12 +786,14 @@ impl RepositoriesView {
 		}
 		self.moving = Some(moving.clone());
 		cx.notify();
-		let (runner, file) = (Arc::clone(&self.runner), self.settings_file.clone());
-		let carried = moving.clone();
-		let working = cx.background_spawn(async move {
+		let name = Path::file_name(moving.from.as_ref()).unwrap_or_default();
+		let name = name.to_string_lossy().into_owned();
+		let job = self.job(IconName::FolderInput, ["Moving", "Move failed:"], &name, Stops::Never, cx);
+		let (file, carried) = (self.settings_file.clone(), moving.clone());
+		let carry_out = async move |work: Work| {
 			// an open repository knows its folder as the disk spells it, which nobody can ask for afterwards
 			let from = fs::canonicalize(&carried.from).await;
-			let moved = carried.carry_out(&runner, &file).await;
+			let moved = carried.carry_out(work.runner(), &file).await;
 			let to = fs::canonicalize(&carried.to).await;
 			// a link that the list named stays where it was, so the way back leads to the folder behind it
 			let link = fs::symlink_metadata(&carried.from).await;
@@ -804,12 +802,14 @@ impl RepositoriesView {
 			let back = behind.and_then(|folder| Folder::try_from(folder).ok());
 			let back = back.unwrap_or(carried.from);
 			moved.map(|remains| (remains, back, from.ok().zip(to.ok())))
-		});
-		let name = Path::file_name(moving.from.as_ref()).unwrap_or_default();
-		let name = name.to_string_lossy();
+		};
+		let done = format!("Moved {name}");
+		let working = Activities::start(job, &self.runner, cx, carry_out, |_| done);
 		let line = format!("{name}: Moving to \u{201c}{}\u{201d}", moving.to);
 		let moved = cx.spawn(async move |this, cx| {
-			let moved = working.await;
+			let Some(moved) = working.await else {
+				return;
+			};
 			// the window with the list can be closed by now, and the others follow all the same
 			if let Ok((_, _, Some((from, to)))) = &moved {
 				cx.update(|cx| MainWindow::follow_everywhere(from, to, cx));

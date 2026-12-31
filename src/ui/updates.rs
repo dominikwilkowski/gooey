@@ -1,7 +1,7 @@
 use {
 	super::{Gooey, quitting::Quitting, repositories::RepositoriesView},
 	crate::{
-		activities::{Activities, Job},
+		activities::{Activities, Job, Stops},
 		command::Runner,
 		settings::Settings,
 		update::{Update, UpdateError, Updater},
@@ -191,7 +191,8 @@ impl Updates {
 
 	fn job(doing: String, failed: String) -> Job {
 		let explain = |cx: &mut App| Self::tell(cx.global::<Self>().trouble.clone(), cx);
-		Job { key: Self::KEY, icon: IconName::CloudDownload, doing, failed, explain }
+		let icon = IconName::CloudDownload;
+		Job { key: Self::KEY.into(), icon, doing, failed, stops: Stops::AtOnce, explain: Some(explain) }
 	}
 
 	/// keeps the reason for whoever asks the sidebar, and says it at once where i wait for it

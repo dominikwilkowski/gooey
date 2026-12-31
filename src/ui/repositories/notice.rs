@@ -8,9 +8,7 @@ use {
 	gpui_component::{
 		ActiveTheme, Sizable,
 		button::{Button, ButtonVariants},
-		h_flex,
-		progress::Progress,
-		v_flex,
+		h_flex, v_flex,
 	},
 };
 
@@ -46,14 +44,9 @@ impl Notice {
 }
 
 impl RepositoriesView {
-	/// the notices and the move that runs, which stand over the lower edge of whatever is on screen
+	/// the notices, which stand over the lower edge of whatever is on screen
 	pub fn cards(&self, cx: &Context<Self>) -> Option<AnyElement> {
 		let theme = cx.theme();
-		let moving = self.moving.as_ref().map(|moving| {
-			let text = format!("Moving \u{201c}{}\u{201d} to \u{201c}{}\u{201d}\u{2026}", moving.from, moving.to);
-			let bar = Progress::new("moving").xsmall().loading(true).value(100.);
-			Self::card(cx).child(v_flex().min_w_0().gap_1p5().child(text).child(bar))
-		});
 		// the last one is on top, where it is in sight without scrolling
 		let notices = self.notices.iter().enumerate().rev();
 		let notices = notices.map(|(index, notice)| {
@@ -85,7 +78,7 @@ impl RepositoriesView {
 				.on_click(cx.listener(move |this, _, _, cx| this.dismiss(index, cx)));
 			Self::card(cx).child(text).children(offer).child(dismiss)
 		});
-		let cards = moving.into_iter().chain(notices).collect::<Vec<_>>();
+		let cards = notices.collect::<Vec<_>>();
 		(!cards.is_empty()).then(|| {
 			v_flex()
 				.id("notices")

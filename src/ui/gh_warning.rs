@@ -1,19 +1,18 @@
 use {
 	super::{Gooey, copied::CopiedLine, repositories::RepositoriesView},
 	crate::{
+		activities::{Activities, Job, Stops, Work},
 		command::Runner,
 		git::GitError,
 		github::{GitHub, Unanswered},
 	},
-	gpui::{
-		AnyElement, App, AppContext, Global, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Text,
-		div,
-	},
+	gpui::{AnyElement, App, Global, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Text, div},
 	gpui_component::{
 		ActiveTheme, Sizable,
 		button::{Button, ButtonVariants},
 		v_flex,
 	},
+	gpui_kit_assets::IconName,
 	std::sync::Arc,
 };
 
@@ -39,18 +38,33 @@ impl GhWarning {
 
 	/// asks gh how it stands, away from the windows, which never wait for the answer
 	pub fn check(runner: Arc<Runner>, cx: &mut App) {
-		let github = GitHub::new(runner);
-		let answer = cx.background_spawn(async move { github.check().await });
+		let job = Job {
+			key: "gh".into(),
+			icon: IconName::Github,
+			doing: String::from("Checking the GitHub login\u{2026}"),
+			failed: String::from("Couldn't check the GitHub login"),
+			stops: Stops::AtOnce,
+			// the warning says why, and nobody asked where there is none
+			explain: None,
+		};
+		let ask = async |work: Work| match GitHub::new(Arc::clone(work.runner())).check().await {
+			Some(answer) => answer.map_err(Some),
+			None => Err(None),
+		};
+		let answer = Activities::start(job, &runner, cx, ask, |()| String::from("Logged in to GitHub"));
 		cx.spawn(async move |cx| {
-			// a gh that did not answer in time has said nothing, and so the windows say nothing
-			if let Some(answer) = answer.await {
-				cx.update(|cx| {
-					// whatever another question to gh heard meanwhile is newer than this
-					if !cx.has_global::<Self>() {
-						Self::hear(&answer, cx);
-					}
-				});
-			}
+			let answer = match answer.await {
+				Some(Ok(())) => Ok(()),
+				Some(Err(Some(trouble))) => Err(trouble),
+				// a gh that did not answer in time has said nothing, and so the windows say nothing
+				Some(Err(None)) | None => return,
+			};
+			cx.update(|cx| {
+				// whatever another question to gh heard meanwhile is newer than this
+				if !cx.has_global::<Self>() {
+					Self::hear(&answer, cx);
+				}
+			});
 		})
 		.detach();
 	}

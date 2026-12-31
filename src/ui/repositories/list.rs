@@ -6,13 +6,13 @@ use {
 	},
 	crate::ui::{
 		Gooey, SelectNext, SelectPrevious,
-		activity_panel::ActivityPanel,
+		activity_panel::{ActivityLine, ActivityPanel},
 		open_menu::ContextMenu,
 		row_menu::{Outline, RowMenu},
 	},
 	gpui::{
-		AnyElement, AppContext, ClickEvent, Context, DragMoveEvent, IntoElement, MouseButton, ParentElement, Render, Role,
-		SharedString, Styled, Text, Window, div, prelude::*, px, rgb, transparent_black, uniform_list, white,
+		AnyElement, App, AppContext, ClickEvent, Context, DragMoveEvent, IntoElement, MouseButton, ParentElement, Render,
+		Role, SharedString, Styled, Text, Window, div, prelude::*, px, rgb, transparent_black, uniform_list, white,
 	},
 	gpui_base::ScrollBounce,
 	gpui_component::{
@@ -264,8 +264,6 @@ impl RepositoriesView {
 			.small()
 			.tooltip("New Folder")
 			.on_click(cx.listener(|this, _, window, cx| this.new_group(None, window, cx)));
-		let view = cx.entity();
-		let clones = Self::clone_lines(&view, self, cx);
 		v_flex()
 			.size_full()
 			.bg(theme.sidebar)
@@ -294,7 +292,12 @@ impl RepositoriesView {
 					.child(self.list(cx))
 					.child(div().flex_none().py_2().border_t_1().border_color(theme.sidebar_border).child(github)),
 			)
-			.child(ActivityPanel::new(clones))
+			.child(ActivityPanel::new(None, self.refreshing(cx)))
+	}
+
+	/// a look at github in the background, for the part of a sidebar that says what goes on
+	pub fn refreshing(&self, cx: &App) -> Option<ActivityLine> {
+		self.hosted.read(cx).refreshing()
 	}
 }
 

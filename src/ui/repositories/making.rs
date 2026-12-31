@@ -6,29 +6,16 @@ use {
 		sheet::{Asked, Sheet, Source},
 	},
 	crate::{
+		activities::{Activities, Job, Stops, Work},
 		git::{GitError, Repository},
 		repository::{CreateError, Folder, NewRepository},
 		settings::Settings,
-		ui::{activity_panel::ActivityLine, question::Question, session::Activity},
+		ui::question::Question,
 	},
-	gpui::{App, AppContext, Context, Entity, Window},
-	smol::{
-		Timer,
-		channel::{self, Receiver, Sender},
-		future,
-	},
-	std::{mem, sync::Arc, time::Duration},
+	gpui::{App, Context, Window},
+	gpui_kit_assets::IconName,
+	std::mem,
 };
-
-/// a clone that is running
-pub struct Cloning {
-	activity: Activity,
-	/// ends the clone, also by going away
-	stop: Sender<()>,
-	/// closed as soon as the clone has cleaned up behind itself
-	ended: Receiver<()>,
-	is_stopped: bool,
-}
 
 impl RepositoriesView {
 	/// asks for what to clone and where to, starting with an address, which can be empty
@@ -55,14 +42,25 @@ impl RepositoriesView {
 			let folder = parent.clone();
 			self.change(|settings| settings.repositories.default_folder = Some(folder), cx);
 		}
-		let runner = Arc::clone(&self.runner);
 		match source {
 			Source::Address(address) => self.clone_into(address, name, parent, window, cx),
 			Source::Nothing { branch } => {
 				let new = NewRepository { parent, name: name.clone().into(), branch };
-				let creating = cx.background_spawn(async move { new.create(&runner).await });
+				let icon = IconName::FolderPlus;
+				// git needs no time for it, and half a repository is of no use to anyone
+				let job = self.job(icon, ["Creating", "Create failed:"], &name, Stops::Never, cx);
+				let created = format!("Created {name}");
+				let creating = Activities::start(
+					job,
+					&self.runner,
+					cx,
+					move |work| async move { new.create(work.runner()).await },
+					|_| created,
+				);
 				cx.spawn_in(window, async move |this, cx| {
-					let created = creating.await;
+					let Some(created) = creating.await else {
+						return;
+					};
 					this
 						.update_in(cx, |this, window, cx| match created {
 							Ok(folder) => this.arrived(folder, &name, "Created", cx),
@@ -75,36 +73,50 @@ impl RepositoriesView {
 		}
 	}
 
+	/// something about one repository, which is told from the ones of every other window
+	/// why it failed is said in a sheet or a notice at once
+	pub(super) fn job(
+		&mut self,
+		icon: IconName,
+		[doing, failed]: [&str; 2],
+		what: &str,
+		stops: Stops,
+		cx: &Context<Self>,
+	) -> Job {
+		self.tickets += 1;
+		Job {
+			key: format!("repository {}-{}", cx.entity_id(), self.tickets).into(),
+			icon,
+			doing: format!("{doing} {what}"),
+			failed: format!("{failed} {what}"),
+			stops,
+			explain: None,
+		}
+	}
+
 	fn clone_into(&mut self, address: String, name: String, parent: Folder, window: &mut Window, cx: &mut Context<Self>) {
 		let Some(folder) = parent.child(name.as_ref()) else {
 			return;
 		};
-		let (stop, stopped) = channel::bounded(1);
-		let (ending, ended) = channel::bounded(1);
-		self.tickets += 1;
-		let ticket = self.tickets;
-		self.clones.push(Cloning { activity: Activity::cloning(ticket, name.clone()), stop, ended, is_stopped: false });
-		cx.notify();
-		let (runner, target) = (Arc::clone(&self.runner), folder.clone());
-		// away from the threads of the interface, because it still has to end while the app quits
-		let cloning = smol::spawn(async move {
-			let _ending = ending;
+		let job = self.job(IconName::CloudDownload, ["Cloning", "Clone failed:"], &name, Stops::ByItself, cx);
+		let key = job.key.clone();
+		self.clones.push(key.clone());
+		let target = folder.clone();
+		let clone = async move |work: Work| {
 			// a clone makes the folders around it, and a default folder that is gone must never be made anew
 			let usable = smol::unblock(move || parent.usable()).await;
 			usable.map_err(CreateError::In)?;
-			let stop = async {
-				stopped.recv().await.ok();
-			};
-			let cloned = Repository::clone_to(address, target.as_ref(), &runner, stop).await;
+			let cloned = Repository::clone_to(address, target.as_ref(), work.runner(), work.stopped()).await;
 			cloned.map_err(CreateError::Git)
-		});
+		};
+		let done = format!("Cloned {name}");
+		let cloning = Activities::start(job, &self.runner, cx, clone, |()| done);
 		cx.spawn_in(window, async move |this, cx| {
-			let cloned = cloning.await;
+			let Some(cloned) = cloning.await else {
+				return;
+			};
 			this.update_in(cx, |this, window, cx| {
-				let mut clones = this.clones.iter();
-				let place = clones.position(|cloning| cloning.activity.ticket == ticket);
-				let is_stopped = place.is_some_and(|place| this.clones.remove(place).is_stopped);
-				cx.notify();
+				this.clones.retain(|clone| *clone != key);
 				match cloned {
 					Ok(()) => this.arrived(folder, &name, "Cloned", cx),
 					Err(CreateError::Git(GitError::Stopped)) => {
@@ -113,7 +125,7 @@ impl RepositoriesView {
 						);
 						this.notify(Notice::done(text, None), cx);
 					}
-					Err(CreateError::Git(GitError::FileUnwritable(kind))) if is_stopped => {
+					Err(CreateError::Git(GitError::FileUnwritable(kind))) if Activities::is_stopped(&key, cx) => {
 						let text = format!(
 							"Stopped cloning \u{201c}{name}\u{201d}, but couldn't remove what it had already fetched: {kind}. Look for it in \u{201c}{folder}\u{201d}"
 						);
@@ -127,56 +139,11 @@ impl RepositoriesView {
 		.detach();
 	}
 
-	fn stop_cloning(&mut self, ticket: u64, cx: &mut Context<Self>) {
-		let mut clones = self.clones.iter_mut();
-		if let Some(cloning) = clones.find(|cloning| cloning.activity.ticket == ticket) {
-			// a second click has nothing to add to the first one
-			cloning.stop.try_send(()).ok();
-			cloning.is_stopped = true;
-		}
-		cx.notify();
-	}
-
-	/// ends clones and waits until nothing of them is left, because the app quits right afterwards
-	pub(super) fn end_clones(clones: &[Cloning]) {
-		let ended = async {
-			for cloning in clones {
-				cloning.stop.try_send(()).ok();
-			}
-			for cloning in clones {
-				cloning.ended.recv().await.ok();
-			}
-		};
-		// a disk that is away must not keep the app from quitting
-		let given_up = async {
-			Timer::after(Duration::from_secs(5)).await;
-		};
-		smol::block_on(future::or(ended, given_up));
-	}
-
-	/// ends the clones of a window that closes, and an app that quits before they have cleaned up still waits for
-	/// them
+	/// ends the clones of a window that closes, because nobody is left to list what they make
 	pub(super) fn leave_clones(&mut self, cx: &mut App) {
-		let clones = mem::take(&mut self.clones);
-		for cloning in &clones {
-			cloning.stop.try_send(()).ok();
+		for clone in mem::take(&mut self.clones) {
+			Activities::stop(&clone, cx);
 		}
-		cx.on_app_quit(move |_| {
-			Self::end_clones(&clones);
-			async {}
-		})
-		.detach();
-	}
-
-	/// the clones that are running and a look at github in the background, for the part of a sidebar that says
-	/// what goes on
-	pub fn clone_lines(view: &Entity<Self>, this: &Self, cx: &App) -> Vec<ActivityLine> {
-		let lines = this.clones.iter().map(|cloning| {
-			let (stopped, ticket) = (view.clone(), cloning.activity.ticket);
-			let stop = move |cx: &mut App| stopped.update(cx, |view, cx| view.stop_cloning(ticket, cx));
-			ActivityLine::of(&cloning.activity, view.entity_id(), stop, |_, _| {})
-		});
-		lines.chain(this.hosted.read(cx).refreshing()).collect()
 	}
 
 	/// lists a repository that was just made and selects it
@@ -208,6 +175,7 @@ mod tests {
 	use {
 		super::{Asked, Source},
 		crate::{
+			activities::{Activities, Standing},
 			repository::Folder,
 			sandbox::Sandbox,
 			settings::Hooked,
@@ -253,7 +221,8 @@ mod tests {
 		fs::create_dir(&parent).expect("a new folder");
 		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[], cx);
 		shown.clone_slowly(&parent);
-		shown.view.update(shown.cx, |view, cx| view.stop_cloning(1, cx));
+		let clone = shown.view.read_with(shown.cx, |view, _| view.clones[0].clone());
+		shown.cx.update(|_, cx| Activities::stop(&clone, cx));
 		shown.until(|view| view.clones.is_empty());
 		let said = "Stopped cloning \u{201c}project\u{201d}. Nothing was left behind";
 		assert_eq!(shown.notices(), [Notice::done(String::from(said), None)]);
@@ -262,7 +231,7 @@ mod tests {
 	}
 
 	#[gpui::test]
-	fn end_clones_test_app_that_quits_leaves_nothing_of_a_clone_behind(cx: &mut TestAppContext) {
+	fn clone_into_test_app_that_quits_leaves_nothing_of_a_clone_behind(cx: &mut TestAppContext) {
 		let sandbox = Sandbox::with_program("touch started; exec sleep 60");
 		let parent = sandbox.root().join("default");
 		fs::create_dir(&parent).expect("a new folder");
@@ -301,6 +270,8 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let source = sandbox.committed("source", &[("file", b"1\n")]);
 		let parent = sandbox.root().join("gone");
+		let failed = [String::from("Clone failed: project"), String::from("Create failed: project")];
+		let mut told = failed.iter();
 		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[], cx);
 		let address = String::from(source.to_str().expect("letters"));
 		for source in [Source::Address(address), Source::Nothing { branch: None }] {
@@ -309,6 +280,8 @@ mod tests {
 			let notices = shown.notices();
 			assert_eq!(notices.len(), 1);
 			assert!(notices[0].failed && notices[0].text.contains("doesn't exist"));
+			let line = shown.cx.update(|_, cx| Activities::all(cx).last().map(|line| (line.words.clone(), line.standing)));
+			assert_eq!(line, told.next().map(|words| (words.clone(), Standing::Failed)));
 			shown.take_offer();
 			shown.view.update(shown.cx, |view, cx| view.dismiss(0, cx));
 			assert!(!parent.exists());
@@ -317,7 +290,7 @@ mod tests {
 	}
 
 	#[gpui::test]
-	fn end_clones_test_app_that_quits_right_after_its_window_closed_leaves_nothing_behind(cx: &mut TestAppContext) {
+	fn leave_clones_test_app_that_quits_right_after_its_window_closed_leaves_nothing_behind(cx: &mut TestAppContext) {
 		// git takes a moment to end, as it does with much to clear away
 		let sandbox = Sandbox::with_program("trap '' TERM; touch started; for second in 1 2 3 4 5 6; do sleep 1; done");
 		let parent = sandbox.root().join("default");

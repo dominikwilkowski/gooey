@@ -69,8 +69,6 @@ pub enum Reach {
 	/// only what is staged changes, which the lists of the files show by themselves
 	Index,
 	Local,
-	/// a new repository, which no session knows of yet
-	Clone,
 }
 
 /// a change that i asked for, for the part of the sidebar that says what goes on
@@ -88,16 +86,11 @@ pub struct Activity {
 	moves_head: bool,
 	/// whether a push that asks nothing can go somewhere else because of it
 	moves_push: bool,
-	/// whether it takes longer than a moment
-	is_slow: bool,
 	/// how it went, and nothing while it waits or runs
 	pub result: Option<Result<Done, GitError>>,
 }
 
 impl Activity {
-	/// a change of the files here that takes longer than this is shown
-	const SLOW: Duration = Duration::from_millis(150);
-
 	fn new(ticket: u64, action: &Action, references: &References, undoing: &str) -> Self {
 		let (reach, words, what) = Self::described(action, references, undoing);
 		let moves_head = reach == Reach::CheckOut || matches!(action, Action::Undo(_) | Action::UndoTo(_));
@@ -117,21 +110,6 @@ impl Activity {
 						| Action::RenameRemoteBranch(..)
 						| Action::Push(PushTo { follows: true, .. })
 				),
-			is_slow: false,
-			result: None,
-		}
-	}
-
-	pub fn cloning(ticket: u64, name: String) -> Self {
-		Self {
-			ticket,
-			reach: Reach::Clone,
-			words: ["Cloning", "Cloned", "Clone failed:"],
-			what: name,
-			switches_to: None,
-			moves_head: false,
-			moves_push: false,
-			is_slow: false,
 			result: None,
 		}
 	}
@@ -333,15 +311,6 @@ impl Activity {
 		}
 	}
 
-	/// whether the sidebar has a line for it
-	/// what only changes something here is quick as a rule, and a line that comes and goes at once helps nobody
-	pub fn is_shown(&self) -> bool {
-		match (self.reach, &self.result) {
-			(Reach::Local | Reach::Index, _) | (Reach::CheckOut, Some(Ok(_))) => self.is_slow,
-			_ => true,
-		}
-	}
-
 	/// what the line about its failure begins with, which is its name
 	fn called(&self) -> &'static str {
 		let [.., failed] = self.words;
@@ -401,7 +370,7 @@ impl Activity {
 			Reach::Fetch | Reach::BackgroundFetch => Some(("fetch", "")),
 			Reach::Pull => Some(("pull", " from ")),
 			Reach::Push => Some(("push", " to ")),
-			Reach::CheckOut | Reach::Index | Reach::Local | Reach::Clone => None,
+			Reach::CheckOut | Reach::Index | Reach::Local => None,
 		};
 		// no name of a remote or a branch has a space in it
 		let what = match (remote, self.what.split_once(" refs/heads/")) {
@@ -520,8 +489,8 @@ pub struct Session {
 	waiting: Sender<Waiting>,
 	stop: Sender<()>,
 	refreshing: Option<Task<()>>,
-	/// while the remotes are asked which branch is their default
-	asking: Option<Task<()>>,
+	/// while the remotes are asked which branch is their default, and since when
+	asking: Option<(Task<()>, Instant)>,
 	/// new branches that no view has heard of yet, until git was read again
 	made_branches: Vec<OsString>,
 	/// whether something changed while the running refresh was reading, which it may have missed
@@ -901,19 +870,32 @@ impl Session {
 			return;
 		};
 		let repository = self.repository.clone();
-		self.asking = Some(cx.spawn(async move |this, cx| {
+		let asking = cx.spawn(async move |this, cx| {
 			// it gives way to a change of mine, which must not depend on how busy the window is
 			let asking = smol::spawn(async move { repository.ask_for_defaults(&remotes).await });
 			let asked = asking.await;
 			this
 				.update(cx, |this, cx| {
-					this.asking = None;
+					this.stop_asking(cx);
 					if asked.is_ok() {
 						this.refresh(cx);
 					}
 				})
 				.ok();
-		}));
+		});
+		self.asking = Some((asking, Instant::now()));
+		cx.refresh_windows();
+	}
+
+	/// since when the remotes are asked which branch is their default
+	pub fn asks_since(&self) -> Option<Instant> {
+		self.asking.as_ref().map(|(_, since)| *since)
+	}
+
+	/// lets go of the question to the remotes, whether they have answered or not
+	pub fn stop_asking(&mut self, cx: &mut Context<Self>) {
+		self.asking = None;
+		cx.refresh_windows();
 	}
 
 	/// the number of the fetch that nobody asked for, while it waits or runs
@@ -948,18 +930,8 @@ impl Session {
 		}
 		self.activity.push(activity);
 		cx.notify();
-		cx.spawn(async move |this, cx| {
-			cx.background_executor().timer(Activity::SLOW).await;
-			this
-				.update(cx, |this, cx| {
-					if let Some(activity) = this.open_activity(ticket) {
-						activity.is_slow = true;
-						cx.notify();
-					}
-				})
-				.ok();
-		})
-		.detach();
+		// every window says what goes on, also the ones that show another repository
+		cx.refresh_windows();
 		ticket
 	}
 
@@ -1318,6 +1290,7 @@ impl Session {
 		let (in_background, failed) = (activity.reach == Reach::BackgroundFetch, activity.failed());
 		self.head_moved |= activity.moves_head;
 		cx.notify();
+		cx.refresh_windows();
 		if in_background && result.is_err() {
 			// nobody closes a sheet about it, so the sign stays, and one that gave way leaves none
 			if !failed {
@@ -1326,25 +1299,35 @@ impl Session {
 			return;
 		}
 		// a refusal of git stands in a sheet, and the sign of it stays until that is closed
-		if matches!(result, Err(error) if error.is_from_git()) {
+		// one of a repository that i left says nothing else until i come back
+		if matches!(result, Err(error) if error.is_from_git()) || (failed && self.is_out_of_sight) {
 			return;
 		}
 		cx.spawn(async move |this, cx| {
 			cx.background_executor().timer(Self::LINGERS).await;
-			this
-				.update(cx, |this, cx| {
-					this.activity.retain(|activity| activity.ticket != ticket);
-					cx.notify();
-				})
-				.ok();
+			this.update(cx, |this, cx| this.forget_activity(ticket, cx)).ok();
 		})
 		.detach();
+	}
+
+	/// takes a change that is over out of the list
+	pub fn forget_activity(&mut self, ticket: u64, cx: &mut Context<Self>) {
+		self.activity.retain(|activity| activity.ticket != ticket || activity.result.is_none());
+		cx.notify();
+		cx.refresh_windows();
+	}
+
+	/// since when a change runs, and nothing for one that waits or is over
+	pub fn runs_since(&self, ticket: u64) -> Option<Instant> {
+		let running = self.running.as_ref().filter(|running| running.ticket == ticket);
+		running.map(|running| running.since)
 	}
 
 	/// the sheet with the words of git was closed, and with it goes what it was about
 	pub fn refusal_was_read(&mut self, cx: &mut Context<Self>) {
 		self.activity.retain(|activity| !matches!(&activity.result, Some(Err(error)) if error.is_from_git()));
 		cx.notify();
+		cx.refresh_windows();
 	}
 
 	/// goes on out of sight, where nothing opens about it and nobody hears of what is written in it
@@ -1356,6 +1339,11 @@ impl Session {
 	/// goes on after the repository was out of sight, and shows what git refused meanwhile
 	pub fn come_back(&mut self, cx: &mut Context<Self>) {
 		self.is_out_of_sight = false;
+		// what git had no word in stands in the card, and its line only stayed for as long as that was out of sight
+		self.activity.retain(|activity| match &activity.result {
+			Some(Err(error)) => activity.reach == Reach::BackgroundFetch || error.is_from_git(),
+			_ => true,
+		});
 		self.signatures.update(cx, Signatures::forget);
 		self.watch(cx);
 		self.refresh(cx);
@@ -1619,10 +1607,9 @@ mod tests {
 
 		/// the kinds and the words of the lines in the sidebar
 		fn listed(&self) -> Vec<(Reach, String)> {
-			self.session.read_with(&self.cx, |session, _| {
-				let shown = session.activity.iter().filter(|line| line.is_shown());
-				shown.map(|line| (line.reach, line.summary())).collect()
-			})
+			self
+				.session
+				.read_with(&self.cx, |session, _| session.activity.iter().map(|line| (line.reach, line.summary())).collect())
 		}
 
 		/// begins a fetch in the background from a server that takes the connection and never says a word, for as
@@ -1825,6 +1812,35 @@ mod tests {
 		assert_eq!(refusals(&mut opened), 1);
 		opened.session.update(&mut opened.cx, Session::refusal_was_read);
 		assert_eq!(refusals(&mut opened), 0);
+	}
+
+	#[test]
+	fn ended_test_failure_in_a_repository_that_i_left_stays_until_i_come_back_to_its_card() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("away", &[("file", b"1\n")]);
+		let mut opened = Opened::new(&sandbox, &folder);
+		// gooey itself says no to this one, for which a card opens and no sheet
+		let nothing = || Action::Stage(vec![PathBuf::from("nowhere")]);
+		let lines = |opened: &mut Opened| {
+			opened.cx.executor().advance_clock(Session::LINGERS);
+			opened.cx.run_until_parked();
+			opened.listed().len()
+		};
+		let here = opened.act(nothing());
+		let error = opened.result(here).expect_err("no such file");
+		let is_from_git = error.is_from_git();
+		opened.session.update(&mut opened.cx, Session::refusal_was_read);
+		assert_eq!(lines(&mut opened), 0);
+		opened.session.update(&mut opened.cx, |session, _| session.leave());
+		let away = opened.act(nothing());
+		opened.result(away).expect_err("no such file");
+		assert_eq!(lines(&mut opened), 1);
+		opened.session.update(&mut opened.cx, Session::come_back);
+		// the sheet with the words of git is still to be closed
+		assert_eq!(lines(&mut opened), usize::from(is_from_git));
+		assert!(matches!(opened.report(), Some(Err(_))) || is_from_git);
+		opened.session.update(&mut opened.cx, |session, cx| session.forget_activity(away, cx));
+		assert_eq!(lines(&mut opened), 0);
 	}
 
 	#[test]
@@ -2619,7 +2635,9 @@ mod tests {
 		let branch = opened.act(Opened::branch("first"));
 		opened.result(branch).expect("a branch");
 		assert_eq!(opened.result(fetch), Err(GitError::Stopped));
-		assert_eq!(opened.listed(), []);
+		// the fetch that gave way leaves no line, only what i asked for does
+		let made = |name: &str| (Reach::Local, format!("Created branch {name}"));
+		assert_eq!(opened.listed(), [made("first")]);
 		drop(server);
 		assert_eq!(sandbox.fetches(), 1);
 		// one that waits behind a change of mine never begins once i ask for another one
@@ -2627,7 +2645,8 @@ mod tests {
 		opened.act(Action::FetchInBackground);
 		let branch = opened.act(Opened::branch("third"));
 		opened.result(branch).expect("a branch");
-		assert_eq!((opened.listed(), sandbox.fetches()), (vec![], 1));
+		assert_eq!(opened.listed(), ["first", "second", "third"].map(made));
+		assert_eq!(sandbox.fetches(), 1);
 		assert_eq!(sandbox.text(&folder, &["for-each-ref", "--format=%(refname:short)"]), "first\nmain\nsecond\nthird");
 	}
 
@@ -2970,15 +2989,12 @@ mod tests {
 
 		/// the lines of the sidebar
 		fn lines(session: &Entity<Self>, cx: &TestAppContext) -> Vec<String> {
-			session.read_with(cx, |session, _| {
-				let shown = session.activity.iter().filter(|line| line.is_shown());
-				shown.map(Activity::summary).collect()
-			})
+			session.read_with(cx, |session, _| session.activity.iter().map(Activity::summary).collect())
 		}
 	}
 
 	#[test]
-	fn described_test_check_out_is_named_and_shown_at_once_and_a_local_change_once_it_is_slow() {
+	fn described_test_change_is_named_by_what_it_does_and_to_what() {
 		let hash = "0123456789abcdef".repeat(4);
 		let word = |text: &str| OsString::from(text);
 		let create = |checks_out: bool| {
@@ -2986,27 +3002,23 @@ mod tests {
 		};
 		let stashed = |then: Action| Action::WithStash { message: String::new(), reapplies: true, then: Box::new(then) };
 		let merge = |name: &str| Action::Merge(word(name), MergeCommit::WhenNeeded);
-		for (action, words, at_once) in [
-			(Action::Switch(word("feature/long name")), "Checking out feature/long name", true),
-			(Action::CheckOut(word(&hash)), "Checking out 01234567", true),
-			(Action::CheckOutRevision(word(&hash[..40])), "Checking out 01234567", true),
+		for (action, words) in [
+			(Action::Switch(word("feature/long name")), "Checking out feature/long name"),
+			(Action::CheckOut(word(&hash)), "Checking out 01234567"),
+			(Action::CheckOutRevision(word(&hash[..40])), "Checking out 01234567"),
 			// a name of these letters alone is no hash
-			(Action::CheckOutRevision(word("decade")), "Checking out decade", true),
-			(create(true), "Checking out topic", true),
-			(stashed(Action::Switch(word("topic"))), "Checking out topic", true),
-			(create(false), "Creating branch topic", false),
-			(stashed(Action::Pull(PullFrom::default())), "Pulling", true),
-			(Action::StageAll, "Staging all changes", false),
-			(Action::Stage(vec![PathBuf::from("a"), PathBuf::from("b")]), "Staging 2 files", false),
-			(merge("refs/heads/topic"), "Merging topic", false),
-			(merge("refs/remotes/origin/a/b"), "Merging origin/a/b", false),
-			(Action::SaveStash { message: String::new(), untracked: false, paths: Vec::new() }, "Stashing", false),
+			(Action::CheckOutRevision(word("decade")), "Checking out decade"),
+			(create(true), "Checking out topic"),
+			(stashed(Action::Switch(word("topic"))), "Checking out topic"),
+			(create(false), "Creating branch topic"),
+			(stashed(Action::Pull(PullFrom::default())), "Pulling"),
+			(Action::StageAll, "Staging all changes"),
+			(Action::Stage(vec![PathBuf::from("a"), PathBuf::from("b")]), "Staging 2 files"),
+			(merge("refs/heads/topic"), "Merging topic"),
+			(merge("refs/remotes/origin/a/b"), "Merging origin/a/b"),
+			(Action::SaveStash { message: String::new(), untracked: false, paths: Vec::new() }, "Stashing"),
 		] {
-			let mut activity = Activity::of(&action, &References::default());
-			assert_eq!(activity.summary(), words);
-			assert_eq!(activity.is_shown(), at_once, "{words}");
-			activity.is_slow = true;
-			assert!(activity.is_shown(), "{words}");
+			assert_eq!(Activity::of(&action, &References::default()).summary(), words);
 		}
 	}
 
@@ -3048,28 +3060,7 @@ mod tests {
 	}
 
 	#[test]
-	fn is_shown_test_quick_success_of_a_local_change_goes_at_once_and_the_rest_stays_a_while() {
-		let switch = Action::Switch(OsString::from("topic"));
-		let push = Action::Push(PushTo::main());
-		let refused = || Err(GitError::NothingToSaveIn);
-		for (action, result, quick) in [
-			(&switch, Ok(Done::Quietly), false),
-			(&switch, refused(), true),
-			(&Action::StageAll, Ok(Done::Quietly), false),
-			// the card says why, and there never was a line
-			(&Action::StageAll, refused(), false),
-			(&push, Ok(Done::Pushed), true),
-			(&push, refused(), true),
-		] {
-			let mut activity = Activity::ended(action, result);
-			assert_eq!(activity.is_shown(), quick, "{}", activity.summary());
-			activity.is_slow = true;
-			assert!(activity.is_shown(), "{}", activity.summary());
-		}
-	}
-
-	#[test]
-	fn act_test_slow_commit_has_a_line_until_five_seconds_after_its_end_and_a_quick_one_never() {
+	fn act_test_every_change_has_a_line_from_the_start_until_five_seconds_after_its_end() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.committed("slow", &[("file", b"1\n")]);
 		let goes_on = sandbox.root().join("goes on");
@@ -3079,8 +3070,9 @@ mod tests {
 		fs::write(folder.join("file"), "2\n").expect("written");
 		Session::done(&session, Action::StageAll, &mut app);
 		Session::done(&session, commit("quick"), &mut app);
-		// the moment after which it would be slow comes when it is over already
-		app.executor().advance_clock(Duration::from_millis(150));
+		// also what is over in a moment
+		assert_eq!(Session::lines(&session, &app), ["Staged all changes", "Committed"]);
+		app.executor().advance_clock(Session::LINGERS);
 		app.run_until_parked();
 		assert_eq!(Session::lines(&session, &app), [""; 0]);
 
@@ -3088,17 +3080,15 @@ mod tests {
 		Sandbox::with_hook(&folder, "pre-commit", &waits);
 		fs::write(folder.join("file"), "3\n").expect("written");
 		Session::done(&session, Action::StageAll, &mut app);
-		session.update(&mut app, |session, cx| {
-			session.act(commit("slow"), cx);
-			session.act(Action::Switch(OsString::from("nowhere")), cx);
+		app.executor().advance_clock(Session::LINGERS);
+		app.run_until_parked();
+		let [slow, behind] = session.update(&mut app, |session, cx| {
+			let slow = session.act(commit("slow"), cx);
+			[slow, session.act(Action::Switch(OsString::from("nowhere")), cx)]
 		});
-		Session::until(&session, &mut app, Session::is_busy);
-		app.executor().advance_clock(Duration::from_millis(149));
-		app.run_until_parked();
-		// what waits behind it shows as well
-		assert_eq!(Session::lines(&session, &app), ["Checking out nowhere"]);
-		app.executor().advance_clock(Duration::from_millis(1));
-		app.run_until_parked();
+		Session::until(&session, &mut app, |session| session.runs_since(slow).is_some());
+		// what waits behind it shows as well, and has not run for any time
+		assert_eq!(session.read_with(&app, |session, _| session.runs_since(behind)), None);
 		assert_eq!(Session::lines(&session, &app), ["Committing", "Checking out nowhere"]);
 		fs::write(&goes_on, "").expect("written");
 		Session::until(&session, &mut app, |session| {
@@ -3136,16 +3126,14 @@ mod tests {
 			assert_eq!(session.undoing(), Some(""));
 			session.act(Action::Undo(None), cx);
 		});
-		app.executor().advance_clock(Duration::from_millis(150));
-		app.run_until_parked();
-		assert_eq!(Session::lines(&session, &app), ["Committing", "Undoing"]);
+		assert_eq!(Session::lines(&session, &app), ["Staged all changes", "Committing", "Undoing"]);
 		fs::write(&goes_on, "").expect("written");
 		Session::until(&session, &mut app, |session| {
 			let mut activity = session.activity.iter();
 			activity.all(|activity| activity.result.is_some())
 		});
 		// the commit is what was undone, and the staging is the next again
-		assert_eq!(Session::lines(&session, &app), ["Committed", "Undone"]);
+		assert_eq!(Session::lines(&session, &app), ["Staged all changes", "Committed", "Undone"]);
 		let named = session.read_with(&app, |session, _| session.undoing().map(String::from));
 		assert_eq!(named.as_deref(), Some("Stage file"));
 	}

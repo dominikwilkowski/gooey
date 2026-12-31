@@ -16,6 +16,7 @@ gpui_kit_assets::icon_assets!(
 		CircleDashedCheck,
 		CloudDownload,
 		FolderGit2,
+		FolderInput,
 		FolderPlus,
 		FolderX,
 		GitBranch,

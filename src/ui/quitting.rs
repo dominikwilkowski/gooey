@@ -68,6 +68,13 @@ impl Quitting {
 		.detach();
 	}
 
+	/// every repository that is open, was left or finishes what it began after its window closed
+	pub fn sessions(cx: &App) -> impl Iterator<Item = Entity<Session>> {
+		let quitting = cx.try_global::<Self>();
+		let sessions = quitting.into_iter().flat_map(|quitting| &quitting.sessions);
+		sessions.filter_map(WeakEntity::upgrade)
+	}
+
 	/// has a change that no repository runs hold up the end of the app until it is over, as the move of one
 	pub fn wait_for(line: String, change: Task<()>, cx: &mut App) {
 		cx.default_global::<Self>().others.push(line.clone());
@@ -166,10 +173,9 @@ impl Quitting {
 		let Some(quitting) = cx.try_global::<Self>() else {
 			return Vec::new();
 		};
-		let sessions = quitting.sessions.iter().filter_map(WeakEntity::upgrade);
-		let lines = sessions.flat_map(|session| {
+		let lines = Self::sessions(cx).flat_map(|session| {
 			let session = session.read(cx);
-			let name = MainWindow::name(session);
+			let name = MainWindow::listed_name(session, cx);
 			let unfinished = session.unfinished();
 			let lines = unfinished.map(|activity| format!("{name}: {}", activity.summary()));
 			lines.collect::<Vec<_>>()
