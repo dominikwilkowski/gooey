@@ -66,7 +66,6 @@ use {
 		progress::Progress,
 		resizable_panel,
 		scroll::ScrollableElement,
-		spinner::Spinner,
 		v_flex, v_virtual_list,
 	},
 	gpui_kit_assets::IconName,
@@ -226,7 +225,7 @@ impl RenderOnce for SidebarRow {
 			.children(Mark::label(&self.marks, quiet).filter(|_| !self.arrives))
 			.children(self.sign.map(|sign| Icon::new(sign).small().flex_none().text_color(quiet)))
 			.when(self.arrives, |row| {
-				let wheel = Spinner::new().small().color(quiet);
+				let wheel = Gooey::wheel().small().color(quiet);
 				let name = format!("arrives {}", self.label);
 				row.child(div().flex_none().debug_selector(|| name).child(wheel))
 			})

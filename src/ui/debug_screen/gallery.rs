@@ -35,7 +35,6 @@ use {
 		menu::{PopupMenu, PopupMenuItem},
 		radio::{Radio, RadioGroup},
 		select::Select,
-		spinner::Spinner,
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
@@ -74,7 +73,7 @@ impl Controls {
 			.child(button("Icon").small().icon(IconName::RefreshCw))
 			.child(button("Selected").small().selected(true))
 			.child(button("Disabled").small().disabled(true))
-			.child(button("Loading").small().loading(true))
+			.child(button("Loading").small().loading(true).icon(Gooey::wheel()))
 	}
 
 	pub fn page(_: &Gooey, window: &mut Window, cx: &mut App) -> Div {
@@ -82,8 +81,11 @@ impl Controls {
 		let ticks = window.use_keyed_state("ticks", cx, |_, _| [true, false, false]);
 		let picked = window.use_keyed_state("picked", cx, |_, _| 0);
 		let is_working = *works.read(cx);
-		let work =
-			DebugWindow::button("Works for 3 Seconds", |_, _| {}).primary().loading(is_working).on_click(move |_, _, cx| {
+		let work = DebugWindow::button("Works for 3 Seconds", |_, _| {})
+			.primary()
+			.loading(is_working)
+			.when(is_working, |work| work.icon(Gooey::wheel()))
+			.on_click(move |_, _, cx| {
 				works.write(cx, true);
 				let works = works.clone();
 				cx.spawn(async move |cx| {
@@ -138,7 +140,7 @@ impl Controls {
 			))
 			.child(
 				DebugWindow::section("Wheels", "They stand still with reduced motion.", cx)
-					.child(h_flex().gap_4().child(Spinner::new().xsmall()).child(Spinner::new().small()).child(Spinner::new())),
+					.child(h_flex().gap_4().child(Gooey::wheel().xsmall()).child(Gooey::wheel().small()).child(Gooey::wheel())),
 			)
 	}
 }

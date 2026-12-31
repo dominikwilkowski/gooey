@@ -101,6 +101,7 @@ use {
 		ActiveTheme, Root, Theme, TitleBar, WindowExt,
 		button::{Button, ButtonCustomVariant},
 		dialog::{Cancel, Confirm},
+		spinner::Spinner,
 	},
 	main_window::MainWindow,
 	palette::Palette,
@@ -225,6 +226,13 @@ impl Gooey {
 	/// the one of the component library would turn as blue as an entry of a menu
 	pub fn quiet(cx: &App) -> ButtonCustomVariant {
 		ButtonCustomVariant::new(cx).hover(Self::hovered(cx)).active(cx.theme().secondary_active)
+	}
+
+	/// what turns while something is on its way
+	/// the one of the component library slows down and speeds up with every turn, which looks like a pulse
+	/// a button that loads brings that one along, unless it is given this one as its icon
+	pub fn wheel() -> Spinner {
+		Spinner::new().ease(|turned| turned)
 	}
 
 	/// keeps what is looked up for a question until the question is there, so that one click brings one question
