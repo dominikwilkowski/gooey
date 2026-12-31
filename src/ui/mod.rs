@@ -20,6 +20,8 @@ mod committer_menu;
 mod conflict_view;
 mod conflicts;
 mod copied;
+#[cfg(feature = "debug-screen")]
+mod debug_screen;
 mod diff_colors;
 mod diff_row;
 mod dragged;
@@ -323,6 +325,8 @@ impl Gooey {
 			KeyBinding::new("enter", Confirm { secondary: false }, Some("Form")),
 			KeyBinding::new("escape", Cancel, Some("Form")),
 		];
+		#[cfg(feature = "debug-screen")]
+		let keys = [keys, vec![KeyBinding::new("cmd-w", CloseWindow, Some("DebugWindow"))]].concat();
 		[keys, RepositoriesView::keys()].concat()
 	}
 
@@ -398,12 +402,21 @@ impl Gooey {
 				MenuItem::action("Discard Local Changes…", DiscardSelected),
 				MenuItem::action("Move to Trash", TrashSelected),
 			]),
-			Menu::new("Window").items([MenuItem::action("Activity Log", ShowActivity)]),
+			Menu::new("Window").items([
+				MenuItem::action("Activity Log", ShowActivity),
+				#[cfg(feature = "debug-screen")]
+				MenuItem::action("Debug Screen", debug_screen::ShowDebugScreen),
+			]),
 		]
 	}
 
 	pub fn run() {
-		Self::start(gpui_platform::application(), |runner| runner, |_| ());
+		#[cfg(not(feature = "debug-screen"))]
+		let equip = |runner| runner;
+		// before anything reads where my home is
+		#[cfg(feature = "debug-screen")]
+		let equip = debug_screen::Home::move_in();
+		Self::start(gpui_platform::application(), equip, |_| ());
 	}
 
 	/// the app on a platform of any kind and with a runner that `equip` can change, which lets the end-to-end tests
@@ -452,6 +465,8 @@ impl Gooey {
 			Announcement::when_clicked(cx, move |folder, cx| clicked.show_window(Some(folder), cx));
 			cx.set_menus(Self::menus("Undo"));
 			gooey.show_window(env::args_os().nth(1).map(PathBuf::from), cx);
+			#[cfg(feature = "debug-screen")]
+			debug_screen::DebugWindow::begin(&gooey, cx);
 			gooey.add_dropped(drops, cx);
 			cx.activate(true);
 			ready(cx);

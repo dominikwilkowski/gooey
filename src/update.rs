@@ -106,6 +106,12 @@ pub struct Update {
 }
 
 impl Update {
+	/// a made up one for the debug screen
+	#[cfg(feature = "debug-screen")]
+	pub fn pretend(version: Version, can_install: bool) -> Self {
+		Self { version, publisher: can_install.then(|| String::from("nobody")) }
+	}
+
 	pub fn can_install(&self) -> bool {
 		self.publisher.is_some()
 	}

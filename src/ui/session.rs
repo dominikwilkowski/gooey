@@ -1,3 +1,6 @@
+#[cfg(feature = "debug-screen")]
+mod pretend;
+
 use {
 	super::{
 		Gooey,

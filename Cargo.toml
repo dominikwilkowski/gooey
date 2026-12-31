@@ -7,6 +7,11 @@ repository = "https://github.com/dominikwilkowski/gooey"
 description = "A native macOS Git app, pronounced like GUI"
 publish = false
 
+[features]
+# a second window that makes up whatever can happen in the app and shows every part of the interface, only for
+# cargo run --features debug-screen, a release build with it does not compile
+debug-screen = []
+
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }

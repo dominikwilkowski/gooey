@@ -1,3 +1,6 @@
+#[cfg(feature = "debug-screen")]
+pub mod pretend;
+
 use {
 	super::{Gooey, quitting::Quitting, repositories::RepositoriesView},
 	crate::{

@@ -24,6 +24,12 @@ pub struct News {
 }
 
 impl News {
+	/// made up ones for the debug screen
+	#[cfg(feature = "debug-screen")]
+	pub fn pretend(commits: Vec<RemoteBranch>, branches: Vec<RemoteBranch>) -> Self {
+		Self { commits, branches }
+	}
+
 	fn some(self) -> Option<Self> {
 		(!self.commits.is_empty() || !self.branches.is_empty()).then_some(self)
 	}

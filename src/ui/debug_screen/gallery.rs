@@ -1,0 +1,524 @@
+use {
+	super::{DebugWindow, Picker, samples::Samples},
+	crate::{
+		git::{Change, Commit, Conflict, FileState, Graph, NoLines, Waiting},
+		ui::{
+			Gooey,
+			assets::Assets,
+			conflict_view::{UseWhole, WholeView},
+			conflicts::{Side, Source},
+			copied::{CopiedHash, CopiedLine, CopyButton},
+			diff_row::DiffRow,
+			file_row::FileRow,
+			folder_field::FolderField,
+			graph_cell::GraphCell,
+			history::{Badge, BadgeKind},
+			main_window::MainWindow,
+			open_menu::{ContextMenu, DropdownMenu, OpenMenu},
+			repositories::RepositoriesView,
+			row_menu::{Outline, RowMenu},
+			sidebar::Mark,
+			sideways::Sideways,
+			sticky::StickyHeading,
+		},
+	},
+	gpui::{
+		App, AppContext, AssetSource, Context, Div, Entity, Hsla, IntoElement, ParentElement, PathPromptOptions, Render,
+		SharedString, Styled, StyledText, Window, div, prelude::*, px,
+	},
+	gpui_component::{
+		ActiveTheme, Disableable, Icon, Selectable, Sizable,
+		button::{Button, ButtonVariants},
+		checkbox::Checkbox,
+		h_flex,
+		input::{Input, InputState, Textarea, TextareaState},
+		menu::{PopupMenu, PopupMenuItem},
+		radio::{Radio, RadioGroup},
+		select::Select,
+		spinner::Spinner,
+		v_flex,
+	},
+	gpui_kit_assets::IconName,
+	std::path::PathBuf,
+};
+
+/// how a button looks before anything is said about its size or state
+type Look = fn(Button, &App) -> Button;
+
+/// buttons, check boxes and what else is clicked
+pub struct Controls;
+
+impl Controls {
+	const LOOKS: [(&'static str, Look); 4] = [
+		("Primary", |button, _| button.primary()),
+		("Plain", |button, _| button),
+		("Quiet", |button, cx| button.custom(Gooey::quiet(cx))),
+		("Danger", |button, _| button.danger()),
+	];
+
+	/// one look of a button in every size and state
+	fn buttons(label: &'static str, look: Look, cx: &App) -> impl IntoElement {
+		let button = |state: &'static str| {
+			let button = Button::new(state).label(state).on_click(move |_, _, cx| {
+				DebugWindow::say(format!("Clicked {label}, {state}"), cx);
+			});
+			look(button, cx)
+		};
+		DebugWindow::wrapped()
+			.id(label)
+			.items_center()
+			.child(div().w(px(60.)).text_xs().child(label))
+			.child(button("Normal"))
+			.child(button("Small").small())
+			.child(button("Tiny").xsmall())
+			.child(button("Icon").small().icon(IconName::RefreshCw))
+			.child(button("Selected").small().selected(true))
+			.child(button("Disabled").small().disabled(true))
+			.child(button("Loading").small().loading(true))
+	}
+
+	pub fn page(_: &Gooey, window: &mut Window, cx: &mut App) -> Div {
+		let works = window.use_keyed_state("works", cx, |_, _| false);
+		let ticks = window.use_keyed_state("ticks", cx, |_, _| [true, false, false]);
+		let picked = window.use_keyed_state("picked", cx, |_, _| 0);
+		let is_working = *works.read(cx);
+		let work =
+			DebugWindow::button("Works for 3 Seconds", |_, _| {}).primary().loading(is_working).on_click(move |_, _, cx| {
+				works.write(cx, true);
+				let works = works.clone();
+				cx.spawn(async move |cx| {
+					cx.background_executor().timer(DebugWindow::MOMENT).await;
+					cx.update(|cx| works.write(cx, false));
+				})
+				.detach();
+			});
+		let now = *ticks.read(cx);
+		let tick = |place: usize, label: &'static str| {
+			let ticks = ticks.clone();
+			Checkbox::new(label).label(label).checked(now[place]).on_click(move |is_on: &bool, _, cx| {
+				let is_on = *is_on;
+				ticks.update(cx, |ticks, cx| {
+					ticks[place] = is_on;
+					cx.notify();
+				});
+			})
+		};
+		let all = now.iter().all(|is_on| *is_on);
+		let every = ticks.clone();
+		let every = Checkbox::new("all")
+			.label("All of them")
+			.checked(all)
+			.indeterminate(!all && now.contains(&true))
+			.on_click(move |_, _, cx| every.write(cx, [!all; 3]));
+		let radios = ["Merge", "Rebase", "Ask each time"].map(|label| Radio::new(label).label(label));
+		let radios = RadioGroup::vertical("radios")
+			.selected_index(Some(*picked.read(cx)))
+			.on_click(move |place: &usize, _, cx| picked.write(cx, *place))
+			.children(radios);
+		div()
+			.child(
+				DebugWindow::section("Buttons", "Each says at the bottom that it was clicked. Tab goes through them.", cx)
+					.children(Self::LOOKS.map(|(label, look)| Self::buttons(label, look, cx)))
+					.child(work.w(px(200.))),
+			)
+			.child(
+				DebugWindow::section("Check Boxes", "", cx)
+					.child(every)
+					.child(v_flex().pl_5().gap_2().child(tick(0, "One")).child(tick(1, "Another")).child(tick(2, "The last")))
+					.child(Checkbox::new("on").label("Ticked and disabled").checked(true).disabled(true))
+					.child(Checkbox::new("off").label("Disabled").disabled(true)),
+			)
+			.child(DebugWindow::section("Radios", "", cx).child(radios))
+			.child(DebugWindow::section("Tooltips", "Point at them.", cx).child(
+				DebugWindow::wrapped().child(DebugWindow::button("Short", |_, _| {}).tooltip("A few words")).child(
+					div().id("long-hint").px_2().border_1().rounded_md().border_color(cx.theme().border).child("Long").tooltip(
+						OpenMenu::hint("a very long hint that needs more than one line because it has so much to say. ".repeat(9)),
+					),
+				),
+			))
+			.child(
+				DebugWindow::section("Wheels", "They stand still with reduced motion.", cx)
+					.child(h_flex().gap_4().child(Spinner::new().xsmall()).child(Spinner::new().small()).child(Spinner::new())),
+			)
+	}
+}
+
+/// everything that is typed or chosen in
+pub struct Fields {
+	line: Entity<InputState>,
+	filled: Entity<InputState>,
+	lines: Entity<TextareaState>,
+	few: Picker,
+	many: Picker,
+	folder: Option<PathBuf>,
+}
+
+impl Fields {
+	pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+		let words = "A value that is so long that it doesn't fit into the field, so that you can see where it goes";
+		Self {
+			line: cx.new(|cx| InputState::new(window, cx).placeholder("Message (optional)")),
+			filled: cx.new(|cx| InputState::new(window, cx).default_value(words)),
+			lines: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("Several lines")),
+			few: DebugWindow::picker(["main", "topic", "feature/login"].map(String::from), window, cx),
+			many: DebugWindow::picker((1..=500).map(|branch| format!("feature/number-{branch}")), window, cx),
+			folder: None,
+		}
+	}
+
+	fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let options = PathPromptOptions { files: false, directories: true, multiple: false, prompt: None };
+		let chosen = cx.prompt_for_paths(options);
+		cx.spawn_in(window, async move |this, cx| {
+			if let Ok(Ok(Some(folders))) = chosen.await {
+				this
+					.update(cx, |this, cx| {
+						this.folder = folders.into_iter().next();
+						cx.notify();
+					})
+					.ok();
+			}
+		})
+		.detach();
+	}
+}
+
+impl Render for Fields {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let folder = self.folder.as_ref().map(|folder| SharedString::from(folder.to_string_lossy().into_owned()));
+		let folder = FolderField::shown("folder", folder, "No folder chosen", window, cx);
+		let choose = FolderField::choose("choose").on_click(cx.listener(|this, _, window, cx| this.choose(window, cx)));
+		div()
+			.child(
+				DebugWindow::section("One Line", "", cx)
+					.child(Input::new(&self.line).aria_label("Empty"))
+					.child(Input::new(&self.filled).aria_label("Filled"))
+					.child(Input::new(&self.filled).aria_label("Read only").readonly(true))
+					.child(Input::new(&self.filled).aria_label("Disabled").disabled(true)),
+			)
+			.child(DebugWindow::section("Several Lines", "", cx).child(Textarea::new(&self.lines)))
+			.child(
+				DebugWindow::section("Lists to Choose From", "Type to search in them.", cx)
+					.child(Select::new(&self.few).accessibility_label("Few"))
+					.child(Select::new(&self.many).accessibility_label("Many"))
+					.child(Select::new(&self.few).accessibility_label("Disabled").disabled(true)),
+			)
+			.child(DebugWindow::section("A Folder", "A long path shows its end.", cx).child(FolderField::row(folder, choose)))
+	}
+}
+
+/// rows, what stands in them, and menus
+#[derive(Default)]
+pub struct Lists {
+	picked: usize,
+	files: Vec<usize>,
+}
+
+impl Lists {
+	fn menu(menu: PopupMenu) -> PopupMenu {
+		let item = |label: &'static str| {
+			PopupMenuItem::new(label).on_click(move |_, _, cx| DebugWindow::say(format!("Chose {label}"), cx))
+		};
+		menu
+			.item(item("Check Out"))
+			.item(item("Ticked").checked(true))
+			.separator()
+			.item(item("Can't Now").disabled(true))
+			.item(item("Delete\u{2026}"))
+	}
+
+	/// what stands beside a file in the lists of the app
+	fn state(state: FileState) -> String {
+		let change =
+			|change: Option<Change>| change.map_or_else(|| String::from("\u{2013}"), |change| format!("{change:?}"));
+		match state {
+			FileState::Changed { staged, unstaged } => {
+				format!("staged {}, unstaged {}", change(staged), change(unstaged))
+			}
+			FileState::Conflicted(conflict) => format!("conflict {conflict:?}"),
+			FileState::Untracked => String::from("untracked"),
+		}
+	}
+}
+
+impl Render for Lists {
+	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let theme = cx.theme().clone();
+		let this = cx.entity();
+		let sidebar = MainWindow::pretended_sidebar(self.picked, move |place, _, cx| {
+			this.update(cx, |this, cx| {
+				this.picked = place;
+				cx.notify();
+			});
+		});
+		let sidebar = v_flex()
+			.w(px(260.))
+			.py_2()
+			.rounded_md()
+			.border_1()
+			.border_color(theme.border)
+			.bg(theme.sidebar)
+			.child(MainWindow::heading("BRANCHES", cx))
+			.children(sidebar);
+		let marks = [
+			vec![Mark::Head],
+			vec![Mark::Commits(Waiting::ToPush, 3)],
+			vec![Mark::Head, Mark::Commits(Waiting::ToPush, 12), Mark::Commits(Waiting::ToPull, 345)],
+			vec![Mark::Files(27)],
+			vec![Mark::Stashes(2)],
+			vec![Mark::Waits],
+			vec![Mark::Files(3), Mark::Waits],
+		];
+		let marks = marks.map(|marks| Mark::pill(&marks, theme.background));
+		let badges = [
+			(BadgeKind::Head, "HEAD"),
+			(BadgeKind::Branch, "main"),
+			(BadgeKind::Remote, "origin/main"),
+			(BadgeKind::Tag, "v1.0.0"),
+			(BadgeKind::Branch, "feature/a-name-that-just-goes-on-and-on"),
+		];
+		let badges = badges.map(|(kind, name)| Badge { kind, name: name.into() }.render(cx));
+		let outlines = [("Square", Outline::Square), ("Round", Outline::Round)].map(|(label, outline)| {
+			let row = h_flex().id(label).h(px(28.)).px_2().rounded_md().hover(|row| row.bg(theme.secondary)).child(label);
+			RowMenu::new(row, format!("about {label}"), outline, |menu, _, _| Self::menu(menu))
+		});
+		let files = Samples::files().into_iter().enumerate().map(|(place, file)| {
+			let is_picked = self.files.contains(&place);
+			h_flex()
+				.id(("file", place))
+				.h(px(26.))
+				.px_2()
+				.gap_3()
+				.rounded_md()
+				.map(|row| match is_picked {
+					true => row.bg(gpui::rgb(Gooey::SELECTED)).text_color(gpui::white()),
+					false => row.hover(|row| row.bg(theme.secondary)),
+				})
+				.child(div().flex_1().truncate().child(FileRow::one_line(&file.path.to_string_lossy())))
+				.child(div().flex_none().text_xs().child(Self::state(file.state)))
+				.on_click(cx.listener(move |this, _, _, cx| {
+					match this.files.iter().position(|picked| *picked == place) {
+						Some(picked) => drop(this.files.remove(picked)),
+						None => this.files.push(place),
+					}
+					cx.notify();
+				}))
+				.context_menu(|menu, _, _| Self::menu(menu))
+		});
+		div()
+			.child(DebugWindow::section("Toolbar", "", cx).child(h_flex().gap_2().children(MainWindow::pretended_toolbar(
+				|label, _, cx| {
+					DebugWindow::say(format!("Clicked {label}"), cx);
+				},
+			))))
+			.child(DebugWindow::section("Sidebar", "Click to select.", cx).child(sidebar))
+			.child(
+				DebugWindow::section("Marks and Badges", "", cx)
+					.child(DebugWindow::wrapped().children(marks.into_iter().flatten()))
+					.child(DebugWindow::wrapped().children(badges)),
+			)
+			.child(
+				DebugWindow::section("Menus", "Right-click the rows, which get a line around them while the menu is open.", cx)
+					.children(outlines)
+					.child(
+						h_flex()
+							.child(Button::new("drops").label("Drops Down").small().dropdown_menu(|menu, _, _| Self::menu(menu))),
+					),
+			)
+			.child(
+				DebugWindow::section(
+					"States of a File",
+					"Every state that Git has for one. The real lists are in the practice repositories.",
+					cx,
+				)
+				.gap_0p5()
+				.children(files),
+			)
+	}
+}
+
+/// what is drawn line by line
+pub struct Drawings {
+	rows: Vec<DiffRow>,
+	sideways: Sideways,
+	picked: Option<usize>,
+	whole: Vec<Entity<WholeView>>,
+}
+
+impl Drawings {
+	pub fn new(cx: &mut Context<Self>) -> Self {
+		let side = |role: &'static str, name: &'static str| Side {
+			role: role.into(),
+			name: name.into(),
+			detail: Some("3f1c9a7b \u{b7} Debra Bugg \u{b7} today".into()),
+			in_words: name.into(),
+			source: Source::Change,
+		};
+		let cases = [
+			(Conflict::DeletedByThem, NoLines::OneSided, Some(false)),
+			(Conflict::BothModified, NoLines::NotText, Some(false)),
+			(Conflict::BothModified, NoLines::TooLarge, Some(true)),
+			(Conflict::BothModified, NoLines::NotAsWritten, Some(true)),
+			(Conflict::BothModified, NoLines::NotAsWritten, None),
+		];
+		let whole = cases.map(|(conflict, reason, has_marks)| {
+			let sides = [side("Merging into", "main"), side("Merging", "topic")];
+			let view = cx.new(|_| WholeView::new(PathBuf::from("src/main.rs"), conflict, reason, sides, has_marks));
+			cx.subscribe(&view, |_, _, used: &UseWhole, cx| DebugWindow::say(format!("Chose {used:?}"), cx)).detach();
+			view
+		});
+		Self {
+			rows: DiffRow::from_files(&Samples::diffs()),
+			sideways: Sideways::default(),
+			picked: None,
+			whole: Vec::from(whole),
+		}
+	}
+}
+
+impl Render for Drawings {
+	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let theme = cx.theme().clone();
+		let rows = self.rows.iter().enumerate().map(|(place, row)| {
+			let words = StyledText::new(DiffRow::in_sight(row.words()));
+			row.render(place, self.picked == Some(place), words, &self.sideways, &theme).on_click(cx.listener(
+				move |this, _, _, cx| {
+					this.picked = (this.picked != Some(place)).then_some(place);
+					cx.notify();
+				},
+			))
+		});
+		let rows = v_flex().w_full().children(rows);
+		let pane = div().relative().w_full().overflow_hidden().font_family(theme.mono_font_family.clone()).text_sm();
+		let diff = self.sideways.pane(pane.border_1().border_color(theme.border), rows);
+		// two branches that leave and come back, from the newest commit down
+		let commits = [
+			("a", &["b", "e"][..]),
+			("b", &["c"]),
+			("e", &["f"]),
+			("f", &["d", "g"]),
+			("c", &["d"]),
+			("g", &["d"]),
+			("d", &["h"]),
+			("h", &[]),
+		];
+		let mut graph = Graph::default();
+		let graph = commits.map(|(hash, parents)| {
+			let commit = Commit {
+				hash: String::from(hash),
+				parents: parents.iter().copied().map(String::from).collect(),
+				..Default::default()
+			};
+			h_flex().h(px(28.)).gap_2().child(GraphCell::render(graph.row(&commit))).child(format!("Commit {hash}"))
+		});
+		let whole = self.whole.iter().map(|view| {
+			div().w_full().h(px(230.)).border_1().border_color(theme.border).overflow_hidden().child(view.clone())
+		});
+		div()
+			.child(
+				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
+			)
+			.child(DebugWindow::section("The Graph", "", cx).child(v_flex().children(graph)))
+			.child(
+				DebugWindow::section(
+					"A Conflict Without Lines",
+					"Every reason there is. The one with lines is in the practice repository Merge Conflict.",
+					cx,
+				)
+				.children(whole),
+			)
+	}
+}
+
+/// smaller parts that say something
+pub struct Parts;
+
+impl Parts {
+	pub fn page(_: &Gooey, window: &mut Window, cx: &mut App) -> Div {
+		let is_loading = window.use_keyed_state("card", cx, |_, _| true);
+		let is_there = *is_loading.read(cx);
+		let toggled = is_loading.clone();
+		let card = is_there.then(|| {
+			RepositoriesView::card(cx).child(div().flex_1().child("Something is done")).child(
+				Button::new("dismiss").label("Dismiss").small().custom(Gooey::quiet(cx)).on_click(move |_, _, cx| {
+					is_loading.write(cx, false);
+				}),
+			)
+		});
+		let card = card
+			.map(IntoElement::into_any_element)
+			.unwrap_or_else(|| DebugWindow::button("Bring It Back", move |_, cx| toggled.write(cx, true)).into_any_element());
+		let hash = "3f1c9a7b2d4e5f60718293a4b5c6d7e8f9012345";
+		div()
+			.child(DebugWindow::section("A Card", "", cx).child(h_flex().child(card)))
+			.child(
+				DebugWindow::section("Things to Copy", "They really copy.", cx)
+					.child(CopiedLine::new("command", "brew install gh".into()))
+					.child(CopiedLine::new("long-command", format!("git log {}", "--one-more-option ".repeat(20)).into()))
+					.child(h_flex().gap_2().child("Copies a word").child(CopyButton::new("copy", "Copy the word", "word")))
+					.child(h_flex().gap_2().child("Click the hash:").child(CopiedHash::new(&hash[..8], hash))),
+			)
+			.child(
+				DebugWindow::section("A Heading That Sticks", "It hides the rows below it.", cx)
+					.child(div().h(px(30.)).child(StickyHeading::over(h_flex().size_full().px_2().child("src/main.rs"), cx))),
+			)
+			.child(DebugWindow::section(
+				"The Rest",
+				"Activity lines are on the page Activities, dialogs on Questions, and commit messages, images, blame and the commit area in the practice repositories.",
+				cx,
+			))
+	}
+}
+
+/// lists colors of the theme with the names that the code has for them
+macro_rules! colors {
+	($theme:expr, $($name:ident)*) => { [$((stringify!($name), $theme.$name)),*] };
+}
+
+/// every icon and color
+pub struct Looks;
+
+impl Looks {
+	fn swatch(name: impl Into<SharedString>, color: Hsla, cx: &App) -> impl IntoElement {
+		let square = div().flex_none().size(px(28.)).rounded_md().border_1().border_color(cx.theme().border).bg(color);
+		h_flex().w(px(190.)).gap_2().text_xs().child(square).child(name.into())
+	}
+
+	pub fn page(_: &Gooey, _: &mut Window, cx: &mut App) -> Div {
+		let theme = cx.theme();
+		let colors = colors!(theme,
+			background foreground muted muted_foreground border secondary secondary_hover secondary_active
+			primary primary_hover primary_foreground danger danger_foreground accent accent_foreground popover
+			popover_foreground sidebar sidebar_foreground sidebar_border input ring selection
+			red green blue yellow magenta cyan
+		);
+		let own =
+			[("selected row", Gooey::SELECTED), ("pill", Gooey::PILL)].map(|(name, color)| (name, gpui::rgb(color).into()));
+		let swatches = colors.into_iter().chain(own).map(|(name, color)| Self::swatch(name, color, cx));
+		let mut paths = Assets.list("icons").unwrap_or_default();
+		paths.sort();
+		paths.dedup();
+		let icons = paths.into_iter().filter(|path| path.ends_with(".svg")).map(|path| {
+			let name = path.trim_start_matches("icons/").trim_end_matches(".svg");
+			let name = SharedString::from(String::from(name));
+			let said = name.clone();
+			div()
+				.id(name.clone())
+				.p_2()
+				.rounded_md()
+				.hover(|icon| icon.bg(cx.theme().secondary))
+				.child(Icon::empty().path(path))
+				.tooltip(OpenMenu::hint(name))
+				.on_click(move |_, _, cx| DebugWindow::say(said.clone(), cx))
+		});
+		div()
+			.child(
+				DebugWindow::section("Colors", "Switch between light and dark at the top.", cx)
+					.child(DebugWindow::wrapped().children(swatches)),
+			)
+			.child(
+				DebugWindow::section("Icons", "Everything the app brings along. Point at one for its name.", cx)
+					.child(h_flex().flex_wrap().children(icons)),
+			)
+	}
+}

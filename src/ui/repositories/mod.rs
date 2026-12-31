@@ -5,6 +5,8 @@ mod list;
 mod making;
 mod menu;
 mod notice;
+#[cfg(feature = "debug-screen")]
+pub mod pretend;
 mod quickly;
 mod rows;
 mod sheet;

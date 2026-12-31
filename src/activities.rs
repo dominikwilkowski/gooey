@@ -1,3 +1,6 @@
+#[cfg(feature = "debug-screen")]
+mod pretend;
+
 use {
 	crate::command::{Report, Reported, Runner, Subject},
 	gpui::{App, AppContext, Global, SharedString, Task},
