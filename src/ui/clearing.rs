@@ -1,12 +1,12 @@
 use {
-	super::Gooey,
+	super::{Gooey, off::Off},
 	crate::{
 		command::{ActivityLog, Age, LogError, Runner},
 		settings::{Settings, SettingsFile},
 	},
 	gpui::{App, AppContext, Context, InteractiveElement, ParentElement, Styled, Text, Window, div},
 	gpui_component::{
-		Disableable, WindowExt,
+		WindowExt,
 		button::{Button, ButtonVariants},
 		dialog::{AlertDialog, DialogFooter},
 		radio::{Radio, RadioGroup},
@@ -189,7 +189,7 @@ impl Old {
 						.debug_selector(|| String::from("clear-entries"))
 						.label("Clear Entries")
 						.danger()
-						.disabled(is_empty)
+						.off(is_empty)
 						.on_click(move |_, window, cx| {
 							window.close_dialog(cx);
 							yes(window, cx);

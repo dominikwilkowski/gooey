@@ -1,5 +1,5 @@
 use {
-	super::{Gooey, preferences::Preferences, setting_changes::SettingChanges},
+	super::{Gooey, off::Off, preferences::Preferences, setting_changes::SettingChanges},
 	crate::{
 		activities::{Activities, Job, Stops, Work},
 		git::{Done, GitError, Setup, Signing, Undoable},
@@ -8,7 +8,7 @@ use {
 		App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, SharedString, Styled, Task, Text,
 		Window, div, prelude::*,
 	},
-	gpui_component::{ActiveTheme, Disableable, Sizable, button::Button, v_flex},
+	gpui_component::{ActiveTheme, Sizable, button::Button, v_flex},
 	gpui_kit_assets::IconName,
 	std::sync::Arc,
 };
@@ -178,7 +178,7 @@ impl Render for OwnSettings {
 				.debug_selector(|| String::from("undo-own-settings"))
 				.label(String::from(title.trim_end()))
 				.small()
-				.disabled(newest.is_none())
+				.off(newest.is_none())
 				.on_click(cx.listener(move |this, _, _, cx| {
 					this.change(cx, move |signing| async move { signing.undo(newest).await }).detach()
 				}))

@@ -1,12 +1,12 @@
 use {
-	super::{image_heading::ImageHeading, message_view::MessageView},
+	super::{image_heading::ImageHeading, message_view::MessageView, off::Off},
 	crate::git::Repository,
 	gpui::{
 		App, Context, Entity, Image, ImageCacheError, ImageFormat, ImageSource, IntoElement, ParentElement, Pixels, Render,
 		RenderImage, SharedString, SharedUri, SvgRenderer, Task, WeakEntity, Window, div, prelude::*, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, Sizable,
+		ActiveTheme, Icon, Sizable,
 		button::Button,
 		h_flex,
 		text::{
@@ -541,7 +541,7 @@ impl Render for MessageImages {
 				Button::new("load-images")
 					.label(label)
 					.xsmall()
-					.disabled(is_loading)
+					.off(is_loading)
 					.on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
 			)
 		})

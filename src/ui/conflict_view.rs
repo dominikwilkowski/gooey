@@ -7,6 +7,7 @@ use {
 		diff_row::DiffRow,
 		file_row::FileRow,
 		history::When,
+		off::Off,
 		open_menu::OpenMenu,
 	},
 	crate::git::{Commit, Conflict, Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
@@ -17,7 +18,7 @@ use {
 	},
 	gpui_base::ScrollBounce,
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, Sizable, blue,
+		ActiveTheme, Icon, Sizable, blue,
 		button::{Button, ButtonVariants},
 		h_flex, orange,
 		scroll::ScrollableElement,
@@ -879,7 +880,7 @@ impl ConflictView {
 			.primary()
 			.small()
 			.flex_none()
-			.disabled(!is_picked || self.is_busy)
+			.off(!is_picked || self.is_busy)
 			.debug_selector(|| String::from("resolve"))
 			.on_click(cx.listener(|this, _, _, cx| this.resolve(cx)));
 		h_flex()
@@ -1038,7 +1039,7 @@ impl Render for WholeView {
 				None => "Use This",
 			};
 			let button = ConflictView::button("whole", column as usize, label)
-				.disabled(self.is_busy)
+				.off(self.is_busy)
 				.on_click(cx.listener(move |_, _, _, cx| cx.emit(UseWhole::Side(column))));
 			self.sides[column as usize].card(column, missing, button, cx)
 		});
@@ -1048,7 +1049,7 @@ impl Render for WholeView {
 				.label("Keep the File as It Is")
 				.small()
 				.flex_none()
-				.disabled(self.is_busy)
+				.off(self.is_busy)
 				.debug_selector(|| String::from("keep"))
 				.on_click(cx.listener(|_, _, _, cx| cx.emit(UseWhole::OnDisk)));
 			h_flex()

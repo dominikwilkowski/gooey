@@ -1,6 +1,7 @@
 use {
 	super::{
 		committer_menu::CommitterMenu,
+		off::Off,
 		own_settings::OwnSettingsChanged,
 		preferences::Preferences,
 		session::{Loaded, Session},
@@ -15,7 +16,7 @@ use {
 		App, Context, Div, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, Styled,
 		Subscription, Task, WeakEntity, Window, div,
 	},
-	gpui_component::{ActiveTheme, Disableable, Size, StyledExt, button::Button, scroll::ScrollableElement, v_flex},
+	gpui_component::{ActiveTheme, Size, StyledExt, button::Button, scroll::ScrollableElement, v_flex},
 	std::path::PathBuf,
 };
 
@@ -197,7 +198,7 @@ impl RepositorySettings {
 			.label("Stop Allowing")
 			.debug_selector(|| String::from("stop allowing"))
 			// a change that still runs would go on with the old permission
-			.disabled(session.is_busy())
+			.off(session.is_busy())
 			.on_click(cx.listener(|this, _, _, cx| {
 				cx.emit(Allowed { folder: this.session.read(cx).repository.folder().to_path_buf(), programs: Vec::new() });
 			}));

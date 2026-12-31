@@ -1,6 +1,9 @@
 use {
 	super::RepositoriesView,
-	crate::repository::{Folder, Listed, Repositories},
+	crate::{
+		repository::{Folder, Listed, Repositories},
+		ui::off::Off,
+	},
 	gpui::{Context, WeakEntity, Window},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
 	std::fmt::{self, Display, Formatter},
@@ -70,7 +73,7 @@ impl RepositoryMenu {
 				entry => {
 					let (entry, folder, view) = (*entry, listed.folder.clone(), view.clone());
 					let item = PopupMenuItem::new(entry.to_string());
-					let item = item.disabled(!entry.is_on(is_missing, is_moving));
+					let item = item.off(!entry.is_on(is_missing, is_moving));
 					menu.item(item.on_click(move |_, window, cx| {
 						view.update(cx, |view, cx| view.follow(entry, &folder, window, cx)).ok();
 					}))

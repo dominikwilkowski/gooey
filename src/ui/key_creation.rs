@@ -1,12 +1,12 @@
 use {
-	super::{copied::CopiedLine, open_menu::DropdownMenu, preferences::Preferences},
+	super::{copied::CopiedLine, off::Off, open_menu::DropdownMenu, preferences::Preferences},
 	crate::git::{GitError, NewKey, Signing},
 	gpui::{
 		App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled, Task,
 		Text, Window, div, prelude::*,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Sizable,
+		ActiveTheme, Sizable,
 		button::{Button, ButtonVariants},
 		h_flex,
 		input::{Input, InputEvent, InputState},
@@ -218,7 +218,7 @@ impl Render for KeyCreation {
 			.label("Open in Terminal")
 			.small()
 			.primary()
-			.disabled(!is_ready)
+			.off(!is_ready)
 			.on_click(cx.listener(|this, _, _, cx| this.open_in_terminal(cx)));
 		let cancel = Button::new("cancel-key").label("Cancel").small().on_click(cx.listener(|_, _, _, cx| cx.emit(Ended)));
 		Preferences::form(

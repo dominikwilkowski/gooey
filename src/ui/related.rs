@@ -2,6 +2,7 @@ use {
 	super::{
 		file_row::FileRow,
 		main_window::MainWindow,
+		off::Off,
 		session::{Refreshed, Session},
 	},
 	crate::git::{Action, Commit, GitError, Repository, Submodule, SubmoduleState, Worktree},
@@ -215,7 +216,7 @@ impl RelatedMenu {
 		Self::groups(row).iter().fold(menu, |menu, entries| {
 			entries.iter().fold(menu.separator(), |menu, entry| {
 				let (entry, row, main) = (*entry, row.clone(), main.clone());
-				let item = PopupMenuItem::new(entry.to_string()).disabled(!entry.is_on(&row));
+				let item = PopupMenuItem::new(entry.to_string()).off(!entry.is_on(&row));
 				menu.item(item.on_click(move |_, window, cx| {
 					main.update(cx, |main, cx| main.follow_related(entry, &row, window, cx)).ok();
 				}))

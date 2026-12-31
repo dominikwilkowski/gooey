@@ -3,6 +3,7 @@ use {
 		Gooey,
 		copied::CopyButton,
 		key_creation::{Ended, KeyCreation},
+		off::Off,
 		openssh_choice::OpenSshChoice,
 		own_settings::{OwnSettings, OwnSettingsChanged},
 		preferences::Preferences,
@@ -18,7 +19,7 @@ use {
 		Task, Window, div, prelude::*, px, uniform_list,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Sizable,
+		ActiveTheme, Sizable,
 		button::{Button, ButtonVariants},
 		checkbox::Checkbox,
 		h_flex,
@@ -592,7 +593,7 @@ impl SigningPreferences {
 				.label(label)
 				.checked(is_on)
 				// without a key git would refuse every commit
-				.disabled(!can_sign && !is_on)
+				.off(!can_sign && !is_on)
 				.on_click(cx.listener(move |this, wanted: &bool, window, cx| {
 					let wanted = *wanted;
 					OwnSettings::propose(
@@ -730,7 +731,7 @@ impl SigningPreferences {
 			.debug_selector(|| String::from("add-my-own"))
 			.label("Add My Own")
 			.small()
-			.disabled(self.my_own().is_none())
+			.off(self.my_own().is_none())
 			.tooltip("Adds your email with your signing key")
 			.on_click(cx.listener(|this, _, _, cx| this.add_my_own(cx)));
 		let other = Button::new("add-signer").debug_selector(|| String::from("add-signer")).label("Add…").small().on_click(

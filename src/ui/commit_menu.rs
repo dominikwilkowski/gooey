@@ -1,7 +1,7 @@
 use {
 	super::{
-		branch_menu::BranchMenu, history::When, question::Question, remote_questions::RemoteTask, session::Session,
-		worktree_sheet::WorktreeSheet,
+		branch_menu::BranchMenu, history::When, off::Off, question::Question, remote_questions::RemoteTask,
+		session::Session, worktree_sheet::WorktreeSheet,
 	},
 	crate::git::{Action, Commit},
 	gpui::{App, ClipboardItem, Entity, WeakEntity, Window},
@@ -117,7 +117,7 @@ impl CommitMenu {
 			}
 			for entry in group {
 				let (commit, session) = (commit.clone(), session.clone());
-				let item = PopupMenuItem::new(entry.label(&commit, &head)).disabled(*entry == Self::Reset && moves_head);
+				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(*entry == Self::Reset && moves_head);
 				menu = menu.item(
 					item.on_click(move |_, window, cx| entry.chosen(&commit, &TimeZone::system()).follow(&session, window, cx)),
 				);

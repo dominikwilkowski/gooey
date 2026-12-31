@@ -9,6 +9,7 @@ use {
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::{DiffRow, Place},
 		file_row::{FileRow, Meant, Shown},
+		off::Off,
 		open_menu::DropdownMenu,
 		question::Question,
 		resolving::Resolving,
@@ -31,7 +32,7 @@ use {
 	},
 	gpui_base::ScrollBounce,
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, ResizableState, Selectable, Sizable,
+		ActiveTheme, Icon, ResizableState, Selectable, Sizable,
 		button::{Button, ButtonGroup, ButtonVariants},
 		checkbox::Checkbox,
 		h_flex, h_resizable,
@@ -814,7 +815,7 @@ impl WorkingCopy {
 		let tick_box = Checkbox::new(("staged", index)).h_full().px_1p5().items_center();
 		let tick_box = match (change, &shown) {
 			// what the commit holds of it is just what is on the disk, and there is nothing to take out
-			(Some(file), _) if file.state == FileState::UNCHANGED => tick_box.checked(true).disabled(true),
+			(Some(file), _) if file.state == FileState::UNCHANGED => tick_box.checked(true).off(true),
 			(Some(file), Some(shown)) => {
 				// a box that was just clicked shows what it will be, and not the half state in between
 				let ticking = self.ticked(&file.path);
@@ -826,7 +827,7 @@ impl WorkingCopy {
 					.indeterminate(ticking.is_none() && some_staged)
 					.on_click(cx.listener(move |this, _: &bool, _, cx| this.toggle_staged(Some(&toggled), cx)))
 			}
-			_ => tick_box.invisible().disabled(true),
+			_ => tick_box.invisible().off(true),
 		};
 		// in a tree a name moves in with every folder around it, and a folder has its arrow right in front
 		let arrow = match row {
@@ -979,20 +980,20 @@ impl WorkingCopy {
 						menu.item(PopupMenuItem::new(Self::ignores(pattern)).on_click(ignore))
 					})
 				});
-				PopupMenuItem::submenu(label, choices).disabled(patterns.is_empty())
+				PopupMenuItem::submenu(label, choices).off(patterns.is_empty())
 			});
 		menu
-			.item(PopupMenuItem::new("Open in Editor").disabled(!can_edit).on_click(edit))
+			.item(PopupMenuItem::new("Open in Editor").off(!can_edit).on_click(edit))
 			.separator()
-			.item(PopupMenuItem::new(format!("Stage {called}")).disabled(!can_stage).on_click(act(stage)))
-			.item(PopupMenuItem::new(format!("Unstage {called}")).disabled(!can_unstage).on_click(act(unstage)))
+			.item(PopupMenuItem::new(format!("Stage {called}")).off(!can_stage).on_click(act(stage)))
+			.item(PopupMenuItem::new(format!("Unstage {called}")).off(!can_unstage).on_click(act(unstage)))
 			.separator()
-			.item(PopupMenuItem::new("Discard Local Changes\u{2026}").disabled(!can_discard).on_click(ask))
-			.item(PopupMenuItem::new("Move to Trash").disabled(!can_trash).on_click(act(trash)))
-			.item(PopupMenuItem::new(stash).disabled(!can_stash).on_click(ask_to_stash))
+			.item(PopupMenuItem::new("Discard Local Changes\u{2026}").off(!can_discard).on_click(ask))
+			.item(PopupMenuItem::new("Move to Trash").off(!can_trash).on_click(act(trash)))
+			.item(PopupMenuItem::new(stash).off(!can_stash).on_click(ask_to_stash))
 			.separator()
-			.item(PopupMenuItem::new("Blame").disabled(!can_blame).on_click(show_blame))
-			.item(PopupMenuItem::new("File History").disabled(!has_history).on_click(show_history))
+			.item(PopupMenuItem::new("Blame").off(!can_blame).on_click(show_blame))
+			.item(PopupMenuItem::new("File History").off(!has_history).on_click(show_history))
 			.separator()
 			.item(ignore)
 			.item(exclude)
@@ -1066,7 +1067,9 @@ impl WorkingCopy {
 					.item(
 						PopupMenuItem::new("Show Unmodified Files")
 							.checked(view == FileView::AllFiles)
-							.disabled(unchanged.is_none())
+							// the others leave room for a tick in front of it, where the cursor changes as well
+							.when(unchanged.is_none(), |entry| entry.icon(Icon::empty()))
+							.off(unchanged.is_none())
 							.on_click(set(unchanged)),
 					)
 			});
@@ -1188,7 +1191,7 @@ impl WorkingCopy {
 				.label(label)
 				.small()
 				.selected(selection.side == side)
-				.disabled(!exists)
+				.off(!exists)
 				.on_click(cx.listener(move |this, _, _, cx| this.show(Some((shown.clone(), side)), cx)))
 		};
 		let summary = match &selection.diff {
@@ -1325,7 +1328,7 @@ impl WorkingCopy {
 			.label("Change")
 			.small()
 			.flex_none()
-			.disabled(is_busy)
+			.off(is_busy)
 			.debug_selector(|| String::from("reopen"))
 			.on_click(cx.listener(move |this, _, _, cx| {
 				this.session.update(cx, |session, cx| session.act(reopen.clone(), cx));

@@ -1,5 +1,5 @@
 use {
-	super::{ChooseGit, preferences::Preferences, repositories::FolderPicker},
+	super::{ChooseGit, off::Off, preferences::Preferences, repositories::FolderPicker},
 	crate::{
 		command::{BinaryError, GitVersion, LogError, RunError, Runner},
 		settings::SettingsFile,
@@ -166,7 +166,7 @@ impl GitPreferences {
 		let radio = Radio::new(("git", place))
 			.accessibility_label(shown.clone())
 			.checked(path == *used)
-			.disabled(said.is_err())
+			.off(said.is_err())
 			.on_click(cx.listener(move |this, _: &bool, _, cx| this.choose(path.clone(), cx)))
 			.debug_selector(|| format!("git {place}"))
 			.child(Preferences::program(shown, said, cx));

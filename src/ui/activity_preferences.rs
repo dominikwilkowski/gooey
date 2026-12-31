@@ -1,6 +1,7 @@
 use {
 	super::{
 		clearing::{Old, Weight},
+		off::Off,
 		preferences::Preferences,
 	},
 	crate::{
@@ -12,7 +13,7 @@ use {
 		Task, WeakEntity, Window, div, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, IndexPath, Sizable,
+		ActiveTheme, IndexPath, Sizable,
 		button::Button,
 		searchable_list::{SearchableListItem, SearchableVec},
 		select::{Select, SelectEvent, SelectState},
@@ -229,7 +230,7 @@ impl Render for ActivityPreferences {
 			.debug_selector(|| String::from("clear-now"))
 			.label("Clear Now\u{2026}")
 			.small()
-			.disabled(self.runner.is_err())
+			.off(self.runner.is_err())
 			.on_click(cx.listener(|this, _, window, cx| this.ask_to_clear(window, cx)));
 		let log = v_flex().items_start().gap_2();
 		v_flex().gap_5().child(Preferences::row("Keep the log:", kept)).child(Preferences::row(

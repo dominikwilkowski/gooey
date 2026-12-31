@@ -44,6 +44,7 @@ mod main_window;
 mod message_highlight;
 mod message_images;
 mod message_view;
+mod off;
 mod open_menu;
 mod openssh_choice;
 mod own_settings;

@@ -2,6 +2,7 @@ use {
 	super::{
 		Gooey, PressMain,
 		folder_field::FolderField,
+		off::Off,
 		repositories::{FolderPicker, Sheet},
 		session::Session,
 	},
@@ -14,7 +15,7 @@ use {
 		WeakEntity, Window, prelude::*, px,
 	},
 	gpui_component::{
-		Disableable, IndexPath, WindowExt,
+		IndexPath, WindowExt,
 		button::{Button, ButtonVariants},
 		dialog::DialogFooter,
 		input::{Input, InputEvent, InputState},
@@ -225,7 +226,7 @@ impl WorktreeSheet {
 			let confirm = Button::new("ok")
 				.label("Create Worktree")
 				.primary()
-				.disabled(shown.read(cx).asked(cx).is_none())
+				.off(shown.read(cx).asked(cx).is_none())
 				.on_click(move |_, window, cx| pressed(window, cx));
 			let fields = v_flex()
 				// return in a list that is closed is the return of the sheet
@@ -260,7 +261,7 @@ impl WorktreeSheet {
 impl Render for WorktreeSheet {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let ways = RadioGroup::horizontal("ways")
-			.child(Radio::new("existing").label("Existing Branch").disabled(!self.has_branches))
+			.child(Radio::new("existing").label("Existing Branch").off(!self.has_branches))
 			.child(Radio::new("new").label("New Branch"))
 			.selected_index(Some(usize::from(self.is_new)))
 			.on_click(cx.listener(|this, place: &usize, window, cx| {

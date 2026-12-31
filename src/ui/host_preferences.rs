@@ -1,6 +1,7 @@
 use {
 	super::{
 		host_changes::HostChanges,
+		off::Off,
 		openssh_choice::OpenSshChoice,
 		own_settings::{OwnSettings, OwnSettingsChanged},
 		preferences::Preferences,
@@ -14,7 +15,7 @@ use {
 		div, prelude::*, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Sizable, Size,
+		ActiveTheme, Sizable, Size,
 		button::{Button, ButtonVariants},
 		h_flex,
 		input::{Input, InputEvent, InputState},
@@ -315,8 +316,8 @@ impl HostPreferences {
 				}
 			},
 			move |button| match is_wrong {
-				true => button.danger().disabled(is_off),
-				false => button.disabled(is_off),
+				true => button.danger().off(is_off),
+				false => button.off(is_off),
 			},
 		);
 		v_flex().flex_1().min_w_0().gap_1().child(Preferences::line(menu)).children(note)

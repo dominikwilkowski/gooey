@@ -7,6 +7,7 @@ use {
 		file_row::FileRow,
 		history::{History, When},
 		message_images::MessageImages,
+		off::Off,
 		open_menu::{ContextMenu, OpenMenu},
 		row_selection::{DrawnRow, SelectedRows, Spot},
 		session::{Loaded, Session},
@@ -644,18 +645,18 @@ impl BlameView {
 		let before = commit.and_then(|commit| commit.previous.clone());
 		let (shows, blames) = (session.clone(), session.clone());
 		menu
-			.item(PopupMenuItem::new("Show Commit in History").disabled(hash.is_none()).on_click(move |_, _, cx| {
+			.item(PopupMenuItem::new("Show Commit in History").off(hash.is_none()).on_click(move |_, _, cx| {
 				if let Some(hash) = shown.clone() {
 					shows.update(cx, |_, cx| cx.emit(CommitWanted(hash)));
 				}
 			}))
-			.item(PopupMenuItem::new("Copy Commit Hash").disabled(hash.is_none()).on_click(move |_, _, cx| {
+			.item(PopupMenuItem::new("Copy Commit Hash").off(hash.is_none()).on_click(move |_, _, cx| {
 				if let Some(hash) = copied.clone() {
 					cx.write_to_clipboard(ClipboardItem::new_string(hash));
 				}
 			}))
 			.separator()
-			.item(PopupMenuItem::new("Blame Before This Change").disabled(before.is_none()).on_click(move |_, _, cx| {
+			.item(PopupMenuItem::new("Blame Before This Change").off(before.is_none()).on_click(move |_, _, cx| {
 				if let Some((commit, path)) = before.clone() {
 					let path = PathBuf::from(OsString::from_vec(path));
 					BlameWindow::open(&blames, Some(commit), path, cx);

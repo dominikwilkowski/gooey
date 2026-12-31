@@ -3,14 +3,14 @@ use {
 		git::GitError,
 		repository::{CreateError, Folder},
 		settings::{Settings, SettingsFile},
-		ui::{Gooey, folder_field::FolderField},
+		ui::{Gooey, folder_field::FolderField, off::Off},
 	},
 	gpui::{
 		App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
 		SharedString, Styled, Subscription, Task, Text, Window, div, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, WindowExt,
+		ActiveTheme, WindowExt,
 		button::{Button, ButtonVariants},
 		checkbox::Checkbox,
 		dialog::DialogFooter,
@@ -336,7 +336,7 @@ impl Sheet {
 		});
 		window.open_alert_dialog(cx, move |alert, _, cx| {
 			let (pressed, confirmed) = (answer.clone(), answer.clone());
-			let confirm = Button::new("ok").label(confirm).primary().disabled(sheet.read(cx).asked(cx).is_none()).on_click(
+			let confirm = Button::new("ok").label(confirm).primary().off(sheet.read(cx).asked(cx).is_none()).on_click(
 				move |_, window, cx| {
 					// closed first, because a yes can bring up a sheet of its own
 					window.close_dialog(cx);
@@ -410,7 +410,7 @@ impl Render for Sheet {
 		let default = Checkbox::new("default-folder")
 			.label("Use as Default Folder")
 			.checked(is_default || self.becomes_default)
-			.disabled(is_default)
+			.off(is_default)
 			.on_click(cx.listener(|this, now: &bool, _, cx| {
 				this.becomes_default = *now;
 				cx.notify();

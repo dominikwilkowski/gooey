@@ -6,6 +6,7 @@ use {
 		message_highlight::MessageHighlight,
 		message_images::MessageImages,
 		message_view::MessageView,
+		off::Off,
 		question::Question,
 		session::{Finished, Refreshed, Session},
 	},
@@ -18,7 +19,7 @@ use {
 		SharedString, Styled, Subscription, Task, Window, div, prelude::*, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Selectable, Sizable, WindowExt,
+		ActiveTheme, Selectable, Sizable, WindowExt,
 		button::{Button, ButtonVariants},
 		checkbox::Checkbox,
 		h_flex,
@@ -796,7 +797,7 @@ impl Render for CommitArea {
 		let commit = Button::new("commit")
 			.label("Commit")
 			.primary()
-			.disabled(!self.can_commit(cx))
+			.off(!self.can_commit(cx))
 			.on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)));
 		// before the first commit there is none to replace, and a box that is ticked can always be unticked
 		let status = self.session.read(cx).status.ready();
@@ -804,7 +805,7 @@ impl Render for CommitArea {
 		let amend = Checkbox::new("amend")
 			.label("Amend")
 			.checked(self.amend != Amend::Off)
-			.disabled(!has_commit && self.amend == Amend::Off)
+			.off(!has_commit && self.amend == Amend::Off)
 			.on_click(cx.listener(|this, ticked: &bool, window, cx| this.set_amend(*ticked, window, cx)));
 		let sign_off = Checkbox::new("sign-off").label("Sign Off").checked(self.sign_off == SignOff::Yes).on_click(
 			cx.listener(|this, ticked: &bool, _, cx| {

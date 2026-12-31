@@ -5,6 +5,7 @@ use {
 		copied::CopiedLine,
 		file_row::FileRow,
 		history::When,
+		off::Off,
 		open_menu::OpenMenu,
 		question::Question,
 		session::{NowWaits, Session},
@@ -19,7 +20,7 @@ use {
 		prelude::*, px, uniform_list,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, Sizable,
+		ActiveTheme, Icon, Sizable,
 		button::{Button, ButtonVariants},
 		h_flex,
 		scroll::ScrollableElement,
@@ -614,7 +615,7 @@ impl<'app> Waits<'app> {
 			.flex_none()
 			.debug_selector(move || String::from(id))
 			// what is asked for while something runs would be about a state that is over by then
-			.disabled(self.session.read(cx).is_busy())
+			.off(self.session.read(cx).is_busy())
 			.on_click(move |_, window, cx| Session::ask_to_abort(&session, window, cx))
 	}
 
@@ -627,7 +628,7 @@ impl<'app> Waits<'app> {
 				.small()
 				.flex_none()
 				.debug_selector(|| String::from("continue"))
-				.disabled(!self.shown.can_go_on() || self.session.read(cx).is_busy())
+				.off(!self.shown.can_go_on() || self.session.read(cx).is_busy())
 				.on_click(move |_, _, cx| Session::go_on(&session, cx))
 		});
 		let shows = self.session.clone();

@@ -12,6 +12,7 @@ use {
 		hosted_signature::HostedSignatures,
 		message_images::MessageImages,
 		message_view::MessageView,
+		off::Off,
 		row_menu::{Outline, RowMenu},
 		row_selection::{DrawnRow, SelectedRows, Spot},
 		session::{Loaded, Session},
@@ -885,7 +886,7 @@ impl Changeset {
 				shows_history.update(cx, |_, cx| cx.emit(FileHistoryWanted(file)));
 			}
 		});
-		menu.item(blame.disabled(is_gone)).item(history.disabled(is_gone))
+		menu.item(blame.off(is_gone)).item(history.off(is_gone))
 	}
 
 	/// shows what differs in the image of a file, or both of its versions again

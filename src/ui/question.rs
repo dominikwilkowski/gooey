@@ -4,6 +4,7 @@ use {
 		copied::CopiedLine,
 		file_row::{FileRow, Meant},
 		history::When,
+		off::Off,
 		session::Session,
 	},
 	crate::{
@@ -19,7 +20,7 @@ use {
 		WeakEntity, Window, div, prelude::*, px, uniform_list,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, IndexPath, Sizable, WindowExt,
+		ActiveTheme, Icon, IndexPath, Sizable, WindowExt,
 		button::{Button, ButtonVariant, ButtonVariants},
 		checkbox::Checkbox,
 		dialog::DialogFooter,
@@ -1392,7 +1393,7 @@ impl Question {
 				.debug_selector(|| String::from("yes"))
 				.label(question.confirm)
 				.with_variant(variant)
-				.disabled(action.is_none())
+				.off(action.is_none())
 				.on_click(move |_, window, cx| confirmed(window, cx));
 			let answer = answer.clone();
 			alert
@@ -1477,7 +1478,7 @@ impl Question {
 		let is_ticked = tick_box.is_ticked_at(place, &ticks.borrow());
 		let label = tick_box.label.clone();
 		let checkbox =
-			Checkbox::new(("tick-box", place)).label(tick_box.label).checked(is_ticked).disabled(tick_box.is_off).on_click(
+			Checkbox::new(("tick-box", place)).label(tick_box.label).checked(is_ticked).off(tick_box.is_off).on_click(
 				move |now: &bool, window, cx| {
 					clicked.borrow_mut()[place] = *now;
 					if let Some(kept_in) = tick_box.kept_in {

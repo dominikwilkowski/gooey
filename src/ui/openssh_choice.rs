@@ -1,6 +1,7 @@
 use {
 	super::{
-		own_settings::OwnSettingsChanged, preferences::Preferences, repositories::FolderPicker, setting_changes::AtHome,
+		off::Off, own_settings::OwnSettingsChanged, preferences::Preferences, repositories::FolderPicker,
+		setting_changes::AtHome,
 	},
 	crate::{
 		command::{BinaryError, OpenSshVersion, Runner},
@@ -157,7 +158,7 @@ impl OpenSshChoice {
 		let radio = Radio::new(SharedString::from(format!("openssh {shown}")))
 			.accessibility_label(shown.clone())
 			.checked(is_chosen)
-			.disabled(said.is_err())
+			.off(said.is_err())
 			.on_click(cx.listener(move |this, _: &bool, _, cx| this.choose(folder.clone(), cx)))
 			.debug_selector(move || format!("openssh {selector}"))
 			.child(Preferences::program(shown, said, cx));

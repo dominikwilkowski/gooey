@@ -5,6 +5,7 @@ use {
 		activity_text::Line,
 		history::History,
 		main_window::MainWindow,
+		off::Off,
 		open_menu::OpenMenu,
 		session::{Finished, Session},
 		sticky::StickyHeading,
@@ -21,9 +22,7 @@ use {
 		prelude::*, px, rgb, size, uniform_list, white,
 	},
 	gpui_base::ScrollBounce,
-	gpui_component::{
-		ActiveTheme, Disableable, Icon, Sizable, button::Button, h_flex, scroll::ScrollableElement, v_flex,
-	},
+	gpui_component::{ActiveTheme, Icon, Sizable, button::Button, h_flex, scroll::ScrollableElement, v_flex},
 	gpui_kit_assets::IconName,
 	jiff::{Timestamp, civil::Date, tz::TimeZone},
 	std::{
@@ -356,7 +355,7 @@ impl UndoWindow {
 				.label(label)
 				.xsmall()
 				.tab_stop(selected)
-				.disabled(self.is_busy(cx))
+				.off(self.is_busy(cx))
 				.on_click(cx.listener(move |this, _, _, cx| {
 					cx.stop_propagation();
 					this.undo_to(id, cx);

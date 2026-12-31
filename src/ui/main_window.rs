@@ -158,7 +158,7 @@ impl RenderOnce for ToolbarButton {
 					on_click(click, window, cx);
 				}),
 			// a button that the first of two quick clicks dimmed still gets the second one
-			None => button.opacity(0.35).on_click(|_, _, cx| cx.stop_propagation()),
+			None => button.opacity(0.35).cursor_not_allowed().on_click(|_, _, cx| cx.stop_propagation()),
 		}
 	}
 }

@@ -2,6 +2,7 @@ use {
 	super::{
 		Gooey,
 		committer_menu::CommitterMenu,
+		off::Off,
 		own_settings::{OwnSettings, OwnSettingsChanged},
 		preferences::Preferences,
 		repository_settings::RepositorySettings,
@@ -16,7 +17,7 @@ use {
 		WeakEntity, Window, div, prelude::*,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Sizable, Size,
+		ActiveTheme, Sizable, Size,
 		button::{Button, ButtonVariants},
 		h_flex,
 		input::{Input, InputEvent, InputState},
@@ -339,7 +340,7 @@ impl IdentityPreferences {
 			.label("Save")
 			.small()
 			.primary()
-			.disabled(form.identity(cx).is_none())
+			.off(form.identity(cx).is_none())
 			.on_click(cx.listener(|this, _, _, cx| this.save(cx)));
 		Preferences::form(Self::save, Self::cancel, cx)
 			.w_full()
@@ -382,7 +383,7 @@ impl IdentityPreferences {
 			.debug_selector(|| String::from("save-mine"))
 			.label("Save\u{2026}")
 			.small()
-			.disabled(self.typed(cx).is_none())
+			.off(self.typed(cx).is_none())
 			.on_click(cx.listener(|this, _, window, cx| this.save_mine(window, cx)));
 		let [name, email] = &self.mine;
 		v_flex()

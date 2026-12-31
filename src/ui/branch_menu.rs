@@ -2,6 +2,7 @@ use {
 	super::{
 		Merge, Pull, Push, Rebase,
 		commit_menu::Chosen,
+		off::Off,
 		question::{Field, Question},
 		remote_questions::RemoteTask,
 		session::Session,
@@ -186,7 +187,7 @@ impl BranchMenu {
 		session: &WeakEntity<Session>,
 	) -> PopupMenuItem {
 		let session = session.clone();
-		let item = PopupMenuItem::new(label).disabled(chosen().is_none());
+		let item = PopupMenuItem::new(label).off(chosen().is_none());
 		item.on_click(move |_, window, cx| {
 			if let Some(chosen) = chosen() {
 				chosen.follow(&session, window, cx);

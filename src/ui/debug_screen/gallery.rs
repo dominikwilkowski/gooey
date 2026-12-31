@@ -14,6 +14,7 @@ use {
 			graph_cell::GraphCell,
 			history::{Badge, BadgeKind},
 			main_window::MainWindow,
+			off::Off,
 			open_menu::{ContextMenu, DropdownMenu, OpenMenu},
 			repositories::RepositoriesView,
 			row_menu::{Outline, RowMenu},
@@ -27,7 +28,7 @@ use {
 		SharedString, Styled, StyledText, Window, div, prelude::*, px,
 	},
 	gpui_component::{
-		ActiveTheme, Disableable, Icon, Selectable, Sizable,
+		ActiveTheme, Icon, Selectable, Sizable,
 		button::{Button, ButtonVariants},
 		checkbox::Checkbox,
 		h_flex,
@@ -72,7 +73,7 @@ impl Controls {
 			.child(button("Tiny").xsmall())
 			.child(button("Icon").small().icon(IconName::RefreshCw))
 			.child(button("Selected").small().selected(true))
-			.child(button("Disabled").small().disabled(true))
+			.child(button("Disabled").small().off(true))
 			.child(button("Loading").small().loading(true).icon(Gooey::wheel()))
 	}
 
@@ -127,8 +128,8 @@ impl Controls {
 				DebugWindow::section("Check Boxes", "", cx)
 					.child(every)
 					.child(v_flex().pl_5().gap_2().child(tick(0, "One")).child(tick(1, "Another")).child(tick(2, "The last")))
-					.child(Checkbox::new("on").label("Ticked and disabled").checked(true).disabled(true))
-					.child(Checkbox::new("off").label("Disabled").disabled(true)),
+					.child(Checkbox::new("on").label("Ticked and disabled").checked(true).off(true))
+					.child(Checkbox::new("off").label("Disabled").off(true)),
 			)
 			.child(DebugWindow::section("Radios", "", cx).child(radios))
 			.child(DebugWindow::section("Tooltips", "Point at them.", cx).child(
@@ -213,14 +214,14 @@ impl Render for Fields {
 					.child(Input::new(&self.long).aria_label("Long"))
 					.child(search)
 					.child(Input::new(&self.read_only).aria_label("Read only").readonly(true))
-					.child(Input::new(&self.disabled).aria_label("Disabled").disabled(true)),
+					.child(Input::new(&self.disabled).aria_label("Disabled").off(true)),
 			)
 			.child(DebugWindow::section("Several Lines", "", cx).child(Textarea::new(&self.lines)))
 			.child(
 				DebugWindow::section("Lists to Choose From", "Type to search in them.", cx)
 					.child(Select::new(&self.few).accessibility_label("Few"))
 					.child(Select::new(&self.many).accessibility_label("Many"))
-					.child(Select::new(&self.switched_off).accessibility_label("Disabled").disabled(true)),
+					.child(Select::new(&self.switched_off).accessibility_label("Disabled").off(true)),
 			)
 			.child(DebugWindow::section("A Folder", "A long path shows its end.", cx).child(FolderField::row(folder, choose)))
 	}
@@ -242,7 +243,7 @@ impl Lists {
 			.item(item("Check Out"))
 			.item(item("Ticked").checked(true))
 			.separator()
-			.item(item("Can't Now").disabled(true))
+			.item(item("Can't Now").icon(Icon::empty()).off(true))
 			.item(item("Delete\u{2026}"))
 	}
 
