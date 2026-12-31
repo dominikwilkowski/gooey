@@ -1,9 +1,10 @@
 name: Tests
 
-# Checks formatting, lints with clippy and runs the tests. Runs on every push
-# to main and on pull requests against it, and the release workflow calls it
-# for a commit that hasn't passed on main. The user journeys take another
-# half hour and more, so they only run locally.
+# Checks formatting, lints with clippy and builds the tests once, then runs
+# them in parts at the same time. Runs on every push to main and on pull
+# requests against it, and the release workflow calls it for a commit that has
+# no result on main. The user journeys take another half hour and more, so they
+# only run locally.
 #
 # Everything this workflow runs is pinned:
 #   runner image    macos-26 (Apple Silicon), not macos-latest
@@ -20,8 +21,7 @@ on:
   push:
     branches:
       - main
-    # Minutes on macOS are the most expensive ones in a private repository,
-    # and no test reads any of these.
+    # No test reads any of these.
     paths-ignore: &notes
       - "*.md"
   pull_request:
@@ -51,12 +51,12 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "false"
 
 jobs:
-  test:
-    name: Format, lint and test
+  build:
+    name: Format, lint and build
     # The app only builds on macOS, so the checks run there as well.
     runs-on: macos-26
-    # A run that hangs must not use up the minutes of the month.
-    timeout-minutes: 120
+    # A run that hangs must not keep a runner busy for hours.
+    timeout-minutes: 45
     steps:
       - name: Check out the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,15 +70,6 @@ jobs:
         # GPUI compiles its shaders while it is built. Xcode comes without the
         # compiler for them since version 26, and not every runner has it.
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-
-      - name: Update Git
-        # Git is what Gooey runs for everything, so it's tested with the Git
-        # that Homebrew has now, as on my Mac, and not with an older one that
-        # happens to be on the image. Homebrew only offers the newest one.
-        run: |
-          brew update --quiet
-          brew upgrade --quiet git
-          git --version
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -97,12 +88,70 @@ jobs:
           cargo clippy --locked --test journeys -- -D warnings
 
       - name: Build the tests
+        # All tests are in the library, which makes them a single program.
         run: |
-          cargo test --locked --no-run
-          # The cache is complete now, so it's saved even if a test fails.
-          # One that is saved half built would never be replaced. The cache
-          # action reads this variable at the end of the job.
-          echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+          program=$(cargo test --locked --lib --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.executable and .profile.test) | .executable')
+          cp "$program" "$RUNNER_TEMP/gooey-tests"
+
+      - name: Hand the tests over to the next jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gooey-tests
+          path: ${{ runner.temp }}/gooey-tests
+          if-no-files-found: error
+          # Long enough to run a job that failed once more.
+          retention-days: 3
+          overwrite: true
+
+  test:
+    name: Test ${{ matrix.part }}
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      # One run shows everything that fails, not only the first of it.
+      fail-fast: false
+      matrix:
+        part: [git 1, git 2, everything else]
+    steps:
+      # Some tests read the icon and the source. The program has the path of
+      # this folder built in, which is the same one on every hosted runner.
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update Git
+        # Git is what Gooey runs for everything, so it's tested with the Git
+        # that Homebrew has now, as on my Mac, and not with an older one that
+        # happens to be on the image. Homebrew only offers the newest one.
+        run: |
+          brew update --quiet
+          brew upgrade --quiet git
+          git --version
+
+      - name: Get the tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gooey-tests
+          path: ${{ runner.temp }}
 
       - name: Run the tests
-        run: cargo test --locked
+        env:
+          PART: ${{ matrix.part }}
+          # About half of the time that the tests of src/git take. The other
+          # two parts are what is left, so a new test always runs in one.
+          GIT_1: git::branches git::discarding git::rebasing git::resolving git::stashes
+        run: |
+          case "$PART" in
+            "git 1") filters=($GIT_1) ;;
+            "git 2")
+              filters=(git::)
+              for name in $GIT_1; do filters+=(--skip "$name"); done
+              ;;
+            *) filters=(--skip git::) ;;
+          esac
+          # An artifact forgets that it is a program.
+          chmod +x "$RUNNER_TEMP/gooey-tests"
+          "$RUNNER_TEMP/gooey-tests" "${filters[@]}"

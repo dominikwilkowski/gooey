@@ -1,11 +1,13 @@
 name: Release
 
 # Pushing a tag such as v1.2.3 builds, signs and notarizes Gooey.app and
-# publishes it as a GitHub release, which only people with access to this
-# private repository can see. The tag has to match the version in Cargo.toml.
+# publishes it as a GitHub release. The tag has to match the version in
+# Cargo.toml, and one with a dash, such as v1.2.3-beta1, is a pre-release.
 #
 # Nothing is released unless the tests (testing.yml) have passed for the same
-# commit. If they ran on main, their result counts, otherwise they run here.
+# commit. If they ran on main, their result counts and they don't run again.
+# They only run here if main has no result, such as for a commit that was never
+# pushed there or whose run was cancelled.
 #
 # Everything this workflow runs is pinned:
 #   runner images   macos-26 (Apple Silicon) and ubuntu-26.04, not -latest
@@ -38,7 +40,7 @@ env:
 jobs:
   tested:
     name: Check the tag and look for finished tests
-    # Waiting on Linux costs a tenth of what testing again on macOS does.
+    # Only a few Macs can run at the same time, so the waiting is done on Linux.
     runs-on: ubuntu-26.04
     timeout-minutes: 130
     permissions:
@@ -75,7 +77,8 @@ jobs:
             sleep 30
             result=$(gh run list --workflow testing.yml --event push --branch main \
               --commit "$GITHUB_SHA" --limit 1 --json status,conclusion \
-              --jq '.[0] | if . == null then "none" elif .status == "completed" then .conclusion else "running" end')
+              --jq '.[0] | if . == null then "none" elif .status == "completed" then .conclusion else "running" end') ||
+              result="none" # GitHub didn't answer, which is no reason to give up
             echo "Tests on main: $result"
             case "$result" in
               none) misses=$((misses + 1)) ;;
@@ -83,9 +86,13 @@ jobs:
               *) break ;;
             esac
           done
-          if [ "$result" = "success" ]; then
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          fi
+          case "$result" in
+            success) echo "passed=true" >> "$GITHUB_OUTPUT" ;;
+            failure)
+              echo "::error::The tests of this commit failed on main. Run the failed jobs there again, and this one once they pass"
+              exit 1
+              ;;
+          esac
 
   tests:
     name: Tests
@@ -102,7 +109,7 @@ jobs:
     needs: [tested, tests]
     if: ${{ !cancelled() && (needs.tested.outputs.passed == 'true' || needs.tests.result == 'success') }}
     runs-on: macos-26
-    # A run that hangs must not use up the minutes of the month.
+    # A run that hangs must not keep a runner busy for hours.
     timeout-minutes: 60
     permissions:
       # Creating the release and attaching the app to it.
@@ -201,8 +208,11 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
             gh release edit "$GITHUB_REF_NAME" --draft=false
           else
-            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" \
-              --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            options=(--title "$GITHUB_REF_NAME" --generate-notes --verify-tag)
+            case "$GITHUB_REF_NAME" in
+              *-*) options+=(--prerelease) ;;
+            esac
+            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "${options[@]}"
           fi
 
       - name: Remove the temporary keychain
