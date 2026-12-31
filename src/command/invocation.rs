@@ -241,6 +241,27 @@ impl Invocation {
 		open
 	}
 
+	/// what i would type for it, without anything behind that, such as `git log`
+	pub(super) fn name(&self) -> String {
+		if self.program != Program::Git {
+			let program = self.program.to_string();
+			let name = Path::new(&program).file_name().unwrap_or_default();
+			return name.to_string_lossy().into_owned();
+		}
+		let mut words = self.options.iter().map(|word| word.as_encoded_bytes());
+		while let Some(word) = words.next() {
+			match word {
+				// what git itself is told stands in front of the command, and these have their value as the next word
+				b"-C" | b"-c" | b"--git-dir" | b"--work-tree" => {
+					words.next();
+				}
+				word if word.starts_with(b"-") => {}
+				word => return format!("git {}", String::from_utf8_lossy(word)),
+			}
+		}
+		String::from("git")
+	}
+
 	/// a setting for this command alone, which wins over what any config file says
 	/// it goes to git beside the command and not as one of its words, so its name can hold any sign
 	pub fn setting(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -428,7 +449,7 @@ impl Invocation {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Effect, Invocation, InvocationError},
+		super::{Effect, Invocation, InvocationError, Program},
 		crate::sandbox::Sandbox,
 		std::{fs, path::Path},
 	};
@@ -463,6 +484,25 @@ mod tests {
 	fn arguments_test_a_path_named_like_an_option_stays_behind_the_separator() {
 		let invocation = Invocation::sample().paths(["--cached", "-", "normal file"]);
 		assert_eq!(invocation.arguments(), ["log", "-z", "--", "--cached", "-", "normal file"]);
+	}
+
+	#[test]
+	fn name_test_command_is_found_behind_what_git_itself_is_told_and_nothing_of_mine_is_in_it() {
+		let folder = Path::new("/repository");
+		let hash = "1234567890123456789012345678901234567890";
+		let unpack = Invocation::unpack(folder, &folder.join(".git"), Path::new("/log"), hash).expect("a hash");
+		let login = Invocation::git(Effect::Reads, folder, &["--git-dir=/dev/null", "config", "--list"]);
+		let commit = Invocation::git(Effect::Writes, folder, &["commit"]).option("-m", "my words");
+		for (invocation, name) in [
+			(unpack, "git unpack-file"),
+			(login, "git config"),
+			(commit, "git commit"),
+			(Invocation::conflict_into(folder, Path::new("/log")), "git checkout"),
+			(Invocation::version_of(Path::new("/opt/homebrew/bin/git"), folder), "git"),
+			(Invocation::tool(Program::SshKeygen, Effect::Reads, folder, &["-l"]), "ssh-keygen"),
+		] {
+			assert_eq!(invocation.name(), name);
+		}
 	}
 
 	#[test]

@@ -1173,6 +1173,16 @@ impl Repository {
 		&self.runner
 	}
 
+	/// the same repository, for something that shows already for as long as it goes on
+	pub(crate) fn told_elsewhere(&self) -> Self {
+		Self { runner: Arc::new(self.runner.told_elsewhere()), ..self.clone() }
+	}
+
+	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from
+	pub(crate) fn for_details(&self) -> Self {
+		Self { runner: Arc::new(self.runner.for_details(&self.folder)), ..self.clone() }
+	}
+
 	/// the picture that stands at an address, and nothing where there is none or it can't be had now
 	pub async fn avatar(&self, address: &str) -> Option<Vec<u8>> {
 		self.runner.avatar(&self.folder, address).await

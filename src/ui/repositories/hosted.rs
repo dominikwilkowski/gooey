@@ -201,7 +201,8 @@ impl Hosted {
 		let file = folder.join("github.json");
 		let kept = file.clone();
 		Self {
-			github: GitHub::new(Arc::clone(&runner)),
+			// what is asked shows in the list itself, or as a line of its own where the list is there already
+			github: GitHub::new(Arc::new(runner.told_elsewhere())),
 			pictures: Repository::new(folder.to_path_buf(), runner),
 			file,
 			order: settings.newest().hosted_order,

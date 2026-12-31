@@ -444,7 +444,7 @@ impl Changeset {
 		if let Some(tree) = &self.tree {
 			tree.update(cx, |tree, cx| tree.show(Some(commit.clone()), None, cx));
 		}
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).details.clone();
 		let images = cx.new(|_| MessageImages::new(repository.clone()));
 		let (asked, of_stashes) = (OsString::from(&commit), self.of_stashes);
 		let reading = cx.spawn(async move |this, cx| {

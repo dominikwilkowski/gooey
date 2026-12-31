@@ -1,10 +1,12 @@
 use {
-	super::{ActivityLog, Effect, Invocation, LogError, Program},
+	super::{ActivityLog, Effect, Invocation, LogError, Program, Report, report::Told},
 	crate::settings::UndoKept,
 	nix::sys::signal::SigSet,
 	rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group},
 	smol::{
-		Timer, future,
+		Timer,
+		channel::Sender,
+		future,
 		io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
 		lock::Semaphore,
 		process::{Child, Command, Stdio},
@@ -19,7 +21,7 @@ use {
 		pin::pin,
 		process::{self, Output},
 		sync::{
-			Arc, PoisonError, RwLock,
+			Arc, OnceLock, PoisonError, RwLock,
 			atomic::{AtomicU64, Ordering},
 		},
 		thread,
@@ -148,6 +150,9 @@ pub struct Runner {
 	/// for how many seconds what was done can be undone, shared like the git, because the undo entries of every
 	/// repository that is open go by it
 	undo_kept: Arc<AtomicU64>,
+	/// where every copy says what it runs, once somebody listens
+	pub(super) reports: Arc<OnceLock<Sender<Report>>>,
+	pub(super) told: Told,
 	#[cfg(test)]
 	confined_to: PathBuf,
 }
@@ -227,6 +232,8 @@ impl Runner {
 			avatar_slots: Arc::new(Semaphore::new(Self::AVATARS_AT_ONCE)),
 			index: None,
 			undo_kept: Arc::new(AtomicU64::new(UndoKept::default().duration().as_secs())),
+			reports: Arc::default(),
+			told: Told::ByTheRunner,
 			#[cfg(test)]
 			confined_to: PathBuf::new(),
 		};
@@ -273,6 +280,11 @@ impl Runner {
 	/// the same runner, with the same log, whose commands go by an index of the app's own
 	pub fn with_index(&self, index: &Path) -> Self {
 		Self { index: Some(index.to_path_buf()), ..self.clone() }
+	}
+
+	/// the same runner, with the same log, whose commands are told in another way
+	pub(super) fn telling(&self, told: Told) -> Self {
+		Self { told, ..self.clone() }
 	}
 
 	pub fn index(&self) -> Option<&Path> {
@@ -340,6 +352,7 @@ impl Runner {
 		#[cfg(test)]
 		self.stay_in_the_sandbox(&invocation, &program);
 		let started = self.log.started(&invocation).map_err(RunError::Log)?;
+		let _reporting = self.report(&invocation);
 		// an app that is opened hands its environment on, and a git that i start in that terminal has to ask, to open
 		// an editor and to go by my own settings
 		let opens_an_app = invocation.program == Program::Open;

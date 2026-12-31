@@ -1298,10 +1298,16 @@ impl MainWindow {
 
 	/// what the list of repositories calls it, for where it isn't the one on screen
 	pub fn listed_name(session: &Session, cx: &App) -> String {
+		Self::name_of(session.repository.folder(), cx)
+	}
+
+	/// the same for one that is known by its folder alone, which is all that the list needs of it
+	pub fn name_of(folder: &Path, cx: &App) -> String {
 		let settings = Settings::current(cx);
 		let mut listed = settings.repositories.listed().iter();
-		let listed = listed.find(|listed| listed.folder.as_ref() == session.repository.folder());
-		listed.map_or_else(|| Self::name(session), |listed| listed.name.clone())
+		let listed = listed.find(|listed| listed.folder.as_ref() == folder);
+		let name = || folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+		listed.map_or_else(name, |listed| listed.name.clone())
 	}
 
 	/// what is open, in words, without one for a single file

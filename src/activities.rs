@@ -1,5 +1,5 @@
 use {
-	crate::command::Runner,
+	crate::command::{Report, Reported, Runner, Subject},
 	gpui::{App, AppContext, Global, SharedString, Task},
 	gpui_kit_assets::IconName,
 	smol::{
@@ -8,13 +8,15 @@ use {
 		future::{self, FutureExt},
 	},
 	std::{
+		path::PathBuf,
 		sync::Arc,
 		time::{Duration, Instant},
 	},
 };
 
 /// what lets something of the app run a program
-/// only the list of what goes on makes one, so whoever takes one can't run anything that nobody sees
+/// only the list of what goes on makes one, and what runs without one is told by the runner itself, so nothing runs
+/// that nobody can see
 #[derive(Debug)]
 pub struct Work {
 	runner: Arc<Runner>,
@@ -74,6 +76,8 @@ pub struct Activity {
 	pub standing: Standing,
 	pub since: Instant,
 	pub explain: Option<fn(&mut App)>,
+	/// the repository it is about, where it began without a line of its own there
+	pub folder: Option<PathBuf>,
 	stops: Stops,
 	is_stopped: bool,
 	/// ends it, also by going away
@@ -89,11 +93,71 @@ impl Activity {
 	}
 }
 
+/// commands that run for the same reason and right after each other or at once, which i didn't ask for by name
+struct Burst {
+	subject: Subject,
+	since: Instant,
+	/// the ones that run now, each with when it began
+	runs: Vec<(Reported, Instant)>,
+	/// when the last one ended, as long as no other follows
+	quiet_since: Option<Instant>,
+}
+
+impl Burst {
+	/// what is over sooner is not worth a line, because the app reads all the time
+	const SHOWS_AFTER: Duration = Duration::from_millis(500);
+	/// how long the next command can take to follow, because each one waits for what the last one said
+	const GAP: Duration = Duration::from_millis(150);
+
+	fn key(&self) -> SharedString {
+		match &self.subject {
+			Subject::Details(folder) => format!("details {}", folder.display()).into(),
+			Subject::Repository(folder) => format!("reads {}", folder.display()).into(),
+			Subject::Settings => "reads settings".into(),
+			Subject::GitHub => "reads github".into(),
+			Subject::Images => "reads images".into(),
+		}
+	}
+
+	fn icon(&self) -> IconName {
+		match self.subject {
+			Subject::Details(_) => IconName::GitCommitHorizontal,
+			Subject::Repository(_) => IconName::FolderGit,
+			Subject::Settings => IconName::Settings,
+			Subject::GitHub => IconName::Github,
+			Subject::Images => IconName::Image,
+		}
+	}
+
+	fn folder(&self) -> Option<PathBuf> {
+		match &self.subject {
+			Subject::Details(folder) | Subject::Repository(folder) => Some(folder.clone()),
+			Subject::Settings | Subject::GitHub | Subject::Images => None,
+		}
+	}
+
+	/// one command that takes long goes by its name, and many short ones by what they are for
+	fn words(&self, now: Instant) -> String {
+		let mut runs = self.runs.iter();
+		let slow = runs.find(|(_, since)| now.saturating_duration_since(*since) >= Self::SHOWS_AFTER);
+		String::from(match (&self.subject, slow) {
+			(Subject::Details(_), _) => "Getting details about the commit",
+			(Subject::GitHub, _) => "Asking GitHub",
+			(Subject::Images, _) => "Loading images",
+			(Subject::Repository(_) | Subject::Settings, Some((slow, _))) => return format!("Running {}", slow.name),
+			(Subject::Repository(_), None) => "Reading the repository",
+			(Subject::Settings, None) => "Reading your Git settings",
+		})
+	}
+}
+
 /// what goes on in the whole app without a repository around it, and the only way to do such a thing
 #[derive(Default)]
 pub struct Activities {
 	/// the last one that began at the end
 	all: Vec<Activity>,
+	/// what the app runs by itself, most of which is over before it gets a line
+	bursts: Vec<Burst>,
 	/// how many there were, which numbers them
 	tickets: u64,
 }
@@ -136,6 +200,7 @@ impl Activities {
 			standing: Standing::Runs,
 			since,
 			explain,
+			folder: None,
 			stops,
 			is_stopped: false,
 			stop,
@@ -149,7 +214,7 @@ impl Activities {
 			.detach();
 		}
 		cx.refresh_windows();
-		let work = Work { runner: Arc::clone(runner), stopped: stopped.clone() };
+		let work = Work { runner: Arc::new(runner.told_elsewhere()), stopped: stopped.clone() };
 		let working = async move {
 			let _ending = ending;
 			let stopped = async {
@@ -194,6 +259,106 @@ impl Activities {
 		})
 		.detach();
 		cx.spawn(async move |_| told.recv().await.ok().flatten())
+	}
+
+	/// shows whatever a runner and its copies run without a line of its own, once it takes a while
+	pub fn watch(runner: &Runner, cx: &mut App) {
+		let reports = runner.reports();
+		cx.spawn(async move |cx| {
+			while let Ok(report) = reports.recv().await {
+				cx.update(|cx| Self::hear(report, cx));
+			}
+		})
+		.detach();
+	}
+
+	fn hear(report: Report, cx: &mut App) {
+		let now = cx.background_executor().now();
+		let bursts = &mut cx.default_global::<Self>().bursts;
+		let (subject, wait) = match report {
+			Report::Began(command) => {
+				let subject = command.subject.clone();
+				let burst = match bursts.iter().position(|burst| burst.subject == subject) {
+					Some(place) => &mut bursts[place],
+					None => {
+						bursts.push(Burst { subject: subject.clone(), since: now, runs: Vec::new(), quiet_since: None });
+						bursts.last_mut().expect("it was just added")
+					}
+				};
+				burst.quiet_since = None;
+				burst.runs.push((command, now));
+				(subject, Burst::SHOWS_AFTER)
+			}
+			Report::Ended(number) => {
+				let runs = |burst: &Burst| burst.runs.iter().position(|(command, _)| command.number == number);
+				let found = bursts.iter_mut().find_map(|burst| Some((runs(burst)?, burst)));
+				let Some((place, burst)) = found else {
+					return;
+				};
+				burst.runs.remove(place);
+				if !burst.runs.is_empty() {
+					return;
+				}
+				burst.quiet_since = Some(now);
+				(burst.subject.clone(), Burst::GAP)
+			}
+		};
+		cx.spawn(async move |cx| {
+			cx.background_executor().timer(wait).await;
+			cx.update(|cx| Self::look(&subject, cx));
+		})
+		.detach();
+	}
+
+	/// brings the line of a burst up to date, which has none at first and none once it is over
+	fn look(subject: &Subject, cx: &mut App) {
+		let now = cx.background_executor().now();
+		let activities = cx.default_global::<Self>();
+		let Some(place) = activities.bursts.iter().position(|burst| burst.subject == *subject) else {
+			return;
+		};
+		let burst = &activities.bursts[place];
+		let key = burst.key();
+		let shown = activities.all.iter_mut().find(|activity| activity.key == key);
+		if let Some(quiet_since) = burst.quiet_since {
+			// the next command can still follow, and what it was doing until now stays true for that long
+			if now.saturating_duration_since(quiet_since) < Burst::GAP {
+				return;
+			}
+			let had_a_line = shown.is_some();
+			activities.bursts.remove(place);
+			if had_a_line {
+				Self::remove(cx, |activity| activity.key == key);
+			}
+			return;
+		}
+		if now.saturating_duration_since(burst.since) < Burst::SHOWS_AFTER {
+			return;
+		}
+		let words = burst.words(now);
+		match shown {
+			Some(activity) if activity.words == words => return,
+			Some(activity) => activity.words = words,
+			None => {
+				let activity = Activity {
+					// no thing that i began has this number
+					ticket: 0,
+					key,
+					icon: burst.icon(),
+					words,
+					standing: Standing::Runs,
+					since: burst.since,
+					explain: None,
+					folder: burst.folder(),
+					stops: Stops::Never,
+					is_stopped: false,
+					stop: channel::bounded(1).0,
+					ended: channel::bounded(1).1,
+				};
+				activities.all.push(activity);
+			}
+		}
+		cx.refresh_windows();
 	}
 
 	fn change<Changed>(
@@ -264,12 +429,15 @@ impl Activities {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Activities, Job, Standing, Stops, Work},
-		crate::sandbox::Sandbox,
+		super::{Activities, Burst, Job, Standing, Stops, Work},
+		crate::{
+			command::{Effect, Invocation, Report, Reported, Runner, Subject},
+			sandbox::Sandbox,
+		},
 		gpui::{Task, TestAppContext},
 		gpui_kit_assets::IconName,
 		smol::{channel, future},
-		std::{sync::Arc, thread, time::Duration},
+		std::{fs, path::PathBuf, sync::Arc, thread, time::Duration},
 	};
 
 	impl Work {
@@ -308,6 +476,22 @@ mod tests {
 			begin: impl FnOnce(Work) -> Working + Send + 'static,
 		) -> Task<Option<Result<u32, ()>>> {
 			cx.update(|cx| Self::start(job, sandbox.runner(), cx, begin, |count| format!("Counted {count}")))
+		}
+
+		/// takes a report as if the runner had made it
+		pub fn hears(cx: &mut TestAppContext, number: u64, began: Option<(Subject, &str)>) {
+			let report = match began {
+				Some((subject, name)) => Report::Began(Reported { number, subject, name: String::from(name) }),
+				None => Report::Ended(number),
+			};
+			cx.update(|cx| Self::hear(report, cx));
+			cx.run_until_parked();
+		}
+
+		/// what every window says after so many more milliseconds
+		pub fn words_after(cx: &mut TestAppContext, milliseconds: u64) -> Vec<String> {
+			cx.executor().advance_clock(Duration::from_millis(milliseconds));
+			Self::told(cx).into_iter().map(|(words, _)| words).collect()
 		}
 
 		/// what every window says now
@@ -421,5 +605,102 @@ mod tests {
 			assert_eq!(Activities::told(&mut cx), [(String::from("Stopped"), Standing::Over)]);
 			assert_eq!(smol::block_on(answer), Some(Err(())));
 		}
+	}
+
+	impl Burst {
+		fn repository() -> Subject {
+			Subject::Repository(PathBuf::from("/repository"))
+		}
+
+		fn details() -> Subject {
+			Subject::Details(PathBuf::from("/repository"))
+		}
+	}
+
+	#[test]
+	fn hear_test_what_is_over_soon_has_no_line_and_one_slow_command_goes_by_its_name() {
+		let mut cx = TestAppContext::single();
+		Activities::hears(&mut cx, 1, Some((Burst::repository(), "git status")));
+		assert!(Activities::words_after(&mut cx, 499).is_empty());
+		Activities::hears(&mut cx, 1, None);
+		assert!(Activities::words_after(&mut cx, 1000).is_empty());
+		// the time of the one before does not count for the next
+		Activities::hears(&mut cx, 2, Some((Burst::repository(), "git log")));
+		assert!(Activities::words_after(&mut cx, 499).is_empty());
+		assert_eq!(Activities::words_after(&mut cx, 1), ["Running git log"]);
+		assert!(cx.update(|cx| Activities::all(cx).iter().all(|activity| !activity.can_stop())));
+		Activities::hears(&mut cx, 2, None);
+		assert_eq!(Activities::words_after(&mut cx, 149), ["Running git log"]);
+		assert!(Activities::words_after(&mut cx, 1).is_empty());
+	}
+
+	#[test]
+	fn hear_test_short_commands_in_a_row_are_one_line_that_outlasts_the_gaps_between_them() {
+		let mut cx = TestAppContext::single();
+		for number in 1..=5 {
+			Activities::hears(&mut cx, number, Some((Burst::repository(), "git status")));
+			assert!(Activities::words_after(&mut cx, 80).is_empty(), "{number}");
+			Activities::hears(&mut cx, number, None);
+			assert!(Activities::words_after(&mut cx, 10).is_empty(), "{number}");
+		}
+		Activities::hears(&mut cx, 6, Some((Burst::repository(), "git diff")));
+		assert_eq!(Activities::words_after(&mut cx, 80), ["Reading the repository"]);
+		Activities::hears(&mut cx, 7, Some((Burst::repository(), "git log")));
+		assert_eq!(Activities::words_after(&mut cx, 420), ["Running git diff"]);
+		Activities::hears(&mut cx, 6, None);
+		Activities::hears(&mut cx, 7, None);
+		assert!(Activities::words_after(&mut cx, 150).is_empty());
+	}
+
+	#[test]
+	fn hear_test_everything_about_a_commit_is_one_line_beside_the_one_of_its_repository() {
+		let mut cx = TestAppContext::single();
+		for (number, name) in [(1, "curl"), (2, "git cat-file"), (3, "gh")] {
+			Activities::hears(&mut cx, number, Some((Burst::details(), name)));
+		}
+		// what begins at the very same moment has no order
+		assert!(Activities::words_after(&mut cx, 1).is_empty());
+		Activities::hears(&mut cx, 4, Some((Burst::repository(), "git blame")));
+		let both = ["Getting details about the commit", "Running git blame"];
+		assert_eq!(Activities::words_after(&mut cx, 500), both);
+		Activities::hears(&mut cx, 1, None);
+		Activities::hears(&mut cx, 2, None);
+		assert_eq!(Activities::words_after(&mut cx, 1000), both);
+		Activities::hears(&mut cx, 3, None);
+		assert_eq!(Activities::words_after(&mut cx, 150), ["Running git blame"]);
+	}
+
+	#[test]
+	fn watch_test_real_command_that_hangs_gets_a_line_and_one_with_a_line_gets_no_second_one() {
+		let sandbox = Sandbox::with_program(&Sandbox::waits_while(":"));
+		let mut cx = TestAppContext::single();
+		cx.executor().allow_parking();
+		cx.update(|cx| Activities::watch(sandbox.runner(), cx));
+		let hangs = |runner: Arc<Runner>, folder: PathBuf| async move {
+			let hangs = Invocation::git(Effect::Reads, &folder, &["status"]);
+			drop(runner.run(hangs).await);
+			Ok(0)
+		};
+		let folder = sandbox.root().join("repository");
+		fs::create_dir(&folder).expect("a folder");
+		let inside = folder.clone();
+		let shown = Activities::begin_as(Job::counting(Stops::AtOnce), &sandbox, &mut cx, move |work| {
+			hangs(Arc::clone(work.runner()), inside)
+		});
+		let alone = smol::spawn(hangs(Arc::clone(sandbox.runner()), folder));
+		let is_heard = |cx: &mut TestAppContext| {
+			cx.run_until_parked();
+			cx.update(|cx| cx.default_global::<Activities>().bursts.iter().any(|burst| !burst.runs.is_empty()))
+		};
+		while !is_heard(&mut cx) {
+			thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(Activities::words_after(&mut cx, 500), ["Counting", "Running git status"]);
+		drop((shown, alone));
+		cx.update(|cx| Activities::stop("test", cx));
+		while is_heard(&mut cx) {
+			thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(Activities::words_after(&mut cx, 150), ["Stopped"]);
 	}
 }

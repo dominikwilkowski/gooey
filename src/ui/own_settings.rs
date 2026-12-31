@@ -1,11 +1,16 @@
 use {
 	super::{Gooey, preferences::Preferences, setting_changes::SettingChanges},
-	crate::git::{Done, GitError, Setup, Signing, Undoable},
+	crate::{
+		activities::{Activities, Job, Stops, Work},
+		git::{Done, GitError, Setup, Signing, Undoable},
+	},
 	gpui::{
 		App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, SharedString, Styled, Task, Text,
 		Window, div, prelude::*,
 	},
 	gpui_component::{ActiveTheme, Disableable, Sizable, button::Button, v_flex},
+	gpui_kit_assets::IconName,
+	std::sync::Arc,
 };
 
 /// tells every view that my own git settings or the allowed signers are other ones now
@@ -62,7 +67,11 @@ impl OwnSettings {
 
 	/// changes something away from the window, tells every view, and says whether it went through
 	/// the task has to be kept or detached, and only a detached one goes on when the window closes meanwhile
-	pub fn change<Changing>(&mut self, cx: &mut Context<Self>, change: impl FnOnce(Signing) -> Changing) -> Task<bool>
+	pub fn change<Changing>(
+		&mut self,
+		cx: &mut Context<Self>,
+		change: impl FnOnce(Signing) -> Changing + Send + 'static,
+	) -> Task<bool>
 	where
 		Changing: Future<Output = Result<Done, GitError>> + Send + 'static,
 	{
@@ -73,12 +82,23 @@ impl OwnSettings {
 		self.looking = None;
 		self.undoable.entries.clear();
 		cx.notify();
-		let changing = cx.background_spawn(change(signing));
+		let job = Job {
+			key: "own-settings".into(),
+			icon: IconName::Settings,
+			doing: String::from("Changing your Git settings"),
+			failed: String::from("Couldn't change your Git settings"),
+			stops: Stops::Never,
+			// the window that asked for it says why
+			explain: None,
+		};
+		let runner = Arc::clone(&signing.runner);
+		let begin = move |work: Work| change(signing.through(work.runner()));
+		let changing = Activities::start(job, &runner, cx, begin, |_| String::from("Changed your Git settings"));
 		cx.spawn(async move |this, cx| {
 			let changed = changing.await;
-			let went_through = changed.is_ok();
+			let went_through = matches!(changed, Some(Ok(_)));
 			cx.update(|cx| {
-				let mut failure = changed.err();
+				let mut failure = changed.and_then(Result::err);
 				this.update(cx, |this, cx| this.fail(failure.take(), cx)).ok();
 				// a tab that is gone took nothing of it, so the window says it
 				Preferences::tell(failure, cx);

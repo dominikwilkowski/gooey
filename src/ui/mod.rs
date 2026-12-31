@@ -80,6 +80,7 @@ mod worktree_sheet;
 
 use {
 	crate::{
+		activities::Activities,
 		command::{ActivityLog, LogError, Runner},
 		settings::{Settings, SettingsError, SettingsFile},
 	},
@@ -443,6 +444,7 @@ impl Gooey {
 			gooey.open_windows_when_asked(cx);
 			cx.set_global(read);
 			if let Ok(runner) = &gooey.runner {
+				Activities::watch(runner, cx);
 				GhWarning::check(Arc::clone(runner), cx);
 				Updates::begin(Arc::clone(runner), cx);
 			}

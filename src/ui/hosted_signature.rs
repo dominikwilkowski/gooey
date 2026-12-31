@@ -60,7 +60,7 @@ impl HostedSignatures {
 		if holds || asking.is_some() || all.is_some_and(|all| all.rests) {
 			return said;
 		}
-		let github = GitHub::new(Arc::clone(session.repository.runner()));
+		let github = GitHub::new(Arc::clone(session.details.runner()));
 		let pause = cx.background_executor().timer(Self::PAUSE);
 		*asking = Some(cx.spawn(async move |_, cx| {
 			pause.await;

@@ -462,6 +462,8 @@ struct Running {
 /// one open repository and what git last said about it, shared by every view of that repository
 pub struct Session {
 	pub repository: Repository,
+	/// the same one, for what shows of a commit
+	pub details: Repository,
 	pub status: Loaded<Status>,
 	pub references: Loaded<References>,
 	/// under which name the next commit is made
@@ -565,10 +567,13 @@ impl Session {
 	pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
 		let (waiting, asked) = channel::unbounded();
 		let (stop, stopped) = channel::bounded(1);
-		Self::work(repository.clone(), asked, stopped, cx);
+		// each change has its own line
+		Self::work(repository.told_elsewhere(), asked, stopped, cx);
+		let details = repository.for_details();
 		let mut session = Self {
-			signatures: Signatures::new(repository.clone(), cx),
+			signatures: Signatures::new(details.clone(), cx),
 			repository,
+			details,
 			status: Loaded::Loading,
 			references: Loaded::Loading,
 			committer: Loaded::Loading,
@@ -869,7 +874,7 @@ impl Session {
 		let (Some(remotes), None) = (remotes, &self.asking) else {
 			return;
 		};
-		let repository = self.repository.clone();
+		let repository = self.repository.told_elsewhere();
 		let asking = cx.spawn(async move |this, cx| {
 			// it gives way to a change of mine, which must not depend on how busy the window is
 			let asking = smol::spawn(async move { repository.ask_for_defaults(&remotes).await });

@@ -961,6 +961,11 @@ impl Signing {
 		Self { runner, folder }
 	}
 
+	/// the same settings, whose commands run as a part of something that shows
+	pub(crate) fn through(self, runner: &Arc<Runner>) -> Self {
+		Self { runner: Arc::clone(runner), ..self }
+	}
+
 	/// what the names of the kinds begin with that are kept in a device of their own
 	const IN_HARDWARE: &'static str = "sk-";
 

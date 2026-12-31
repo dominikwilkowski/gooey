@@ -134,15 +134,21 @@ impl ActivityLine {
 		self
 	}
 
-	/// what goes on without a repository around it
-	fn of_the_app(cx: &App) -> impl Iterator<Item = Self> {
-		Activities::all(cx).iter().map(|activity| {
+	/// what goes on without a change around it, where all but what is about the repository here goes by its name
+	fn of_the_app(here: Option<&Entity<Session>>, cx: &App) -> impl Iterator<Item = Self> {
+		let here = here.map(|session| session.read(cx).repository.folder());
+		Activities::all(cx).iter().map(move |activity| {
+			let elsewhere = activity.folder.as_deref().filter(|folder| Some(*folder) != here);
+			let words = match elsewhere {
+				Some(folder) => format!("{}: {}", MainWindow::name_of(folder, cx), activity.words),
+				None => activity.words.clone(),
+			};
 			let (stopped, dismissed) = (activity.key.clone(), activity.key.clone());
 			let explain = activity.explain.filter(|_| activity.standing == Standing::Failed);
 			Self {
 				key: activity.key.clone(),
 				icon: activity.icon,
-				words: activity.words.clone().into(),
+				words: words.into(),
 				standing: activity.standing,
 				since: Some(activity.since),
 				stop: activity
@@ -386,7 +392,7 @@ impl RenderOnce for ActivityPanel {
 	fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
 		let mut lines = ActivityLine::of_repositories(self.here.as_ref(), cx);
 		lines.extend(self.more);
-		lines.extend(ActivityLine::of_the_app(cx));
+		lines.extend(ActivityLine::of_the_app(self.here.as_ref(), cx));
 		let rows = window.use_keyed_state("activity-rows", cx, |_, _| Rows::default());
 		let (now, jumps) = (cx.background_executor().now(), cx.reduce_motion());
 		rows.update(cx, |rows, _| rows.take(lines, jumps, now));
@@ -423,10 +429,15 @@ impl RenderOnce for ActivityPanel {
 mod tests {
 	use {
 		super::{ActivityLine, ActivityPanel, Row, Rows, Slide},
-		crate::activities::Standing,
+		crate::{
+			activities::{Activities, Standing},
+			command::Subject,
+			sandbox::Sandbox,
+			ui::session::Session,
+		},
 		gpui::{
-			Context, IntoElement, Modifiers, ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext,
-			Window, div, point, px, size,
+			App, AppContext, Context, Entity, IntoElement, Modifiers, ParentElement, Pixels, Render, Styled, TestAppContext,
+			VisualTestContext, Window, div, point, px, size,
 		},
 		gpui_kit_assets::IconName,
 		std::{
@@ -607,6 +618,32 @@ mod tests {
 		assert_eq!(clock.rows.cut(clock.now(2000)), Some(5. * Row::TALL));
 		clock.at(3000, &keys.map(|key| (key, Standing::Over)));
 		assert_eq!(clock.rows.cut(clock.now(3300)), Some(5. * Row::SMALL));
+	}
+
+	#[test]
+	fn of_the_app_test_what_is_read_in_a_repository_goes_by_its_name_where_that_is_not_the_one_here() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("here", &[("file", b"1\n")]);
+		let repository = sandbox.open(&folder);
+		let mut cx = TestAppContext::single();
+		let session = cx.update(|cx| cx.new(|cx| Session::new(repository, cx)));
+		let elsewhere = sandbox.root().join("elsewhere");
+		let subjects = [Subject::Repository(folder.clone()), Subject::Details(elsewhere), Subject::Settings];
+		for (number, subject) in subjects.into_iter().enumerate() {
+			Activities::hears(&mut cx, number as u64, Some((subject, "git log")));
+			// what begins at the very same moment has no order
+			Activities::words_after(&mut cx, 1);
+		}
+		Activities::words_after(&mut cx, 500);
+		let words = |here: Option<&Entity<Session>>, cx: &App| {
+			let lines = ActivityLine::of_the_app(here, cx);
+			lines.map(|line| line.words.to_string()).collect::<Vec<_>>()
+		};
+		let details = "elsewhere: Getting details about the commit";
+		cx.update(|cx| {
+			assert_eq!(words(Some(&session), cx), ["Running git log", details, "Running git log"]);
+			assert_eq!(words(None, cx), ["here: Running git log", details, "Running git log"]);
+		});
 	}
 
 	/// a sidebar with nothing but the panel at its lower edge

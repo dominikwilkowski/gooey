@@ -62,7 +62,7 @@ impl Avatars {
 	fn known(email: &OsStr, session: &Entity<Session>, cx: &mut App) -> Option<Arc<RenderImage>> {
 		let session = session.read(cx);
 		session.references.ready()?;
-		let repository = session.repository.clone();
+		let repository = session.details.clone();
 		Self::at(Self::address(email)?, &repository, cx)
 	}
 
