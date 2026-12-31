@@ -598,7 +598,8 @@ impl Changeset {
 				Self::field(name, value.in_paint_order(), cx)
 			}
 		});
-		let badges = shown.badges.iter().map(|badge| badge.render(cx));
+		// the list beside this one has the same badges, and a test that looks for one there must not find it here
+		let badges = shown.badges.iter().map(|badge| badge.render(cx).debug_selector(|| String::from("ref")));
 		let refs = (!shown.badges.is_empty()).then(|| {
 			let badges = h_flex().flex_wrap().gap_1().children(badges);
 			Self::field("Refs", badges, cx)

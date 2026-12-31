@@ -921,6 +921,13 @@ mod tests {
 		cx.update(gpui_component::init);
 		let repository = sandbox.open(&folder);
 		let session = cx.update(|cx| cx.new(|cx| Session::new(repository, cx)));
+		// a status that comes while the words are typed has git look for them once more
+		let began = Instant::now();
+		while !session.read_with(&cx, |session, _| session.status.ready().is_some()) {
+			assert!(began.elapsed() < Duration::from_secs(20), "never there");
+			cx.run_until_parked();
+			thread::sleep(Duration::from_millis(5));
+		}
 		let cx = cx.add_empty_window();
 		let view = cx.update(|window, cx| cx.new(|cx| FileTree::new(session.clone(), window, cx)));
 		let picked = Rc::new(RefCell::new(Vec::new()));
