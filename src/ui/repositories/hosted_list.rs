@@ -7,6 +7,7 @@ use {
 		github::{Account, HostedOrder, HostedRepository, Owner, Unanswered},
 		ui::{
 			Gooey, SelectNext, SelectPrevious,
+			activity_panel::ActivityLine,
 			avatars::Avatars,
 			copied::CopyButton,
 			history::{Badge, BadgeKind},
@@ -378,22 +379,9 @@ impl Hosted {
 
 	/// says where running clones show that github is asked about what is on screen already, in the way of the
 	/// lines there
-	pub fn refreshing(&self, cx: &App) -> Option<AnyElement> {
-		let line = h_flex()
-			.h(px(20.))
-			.gap_1p5()
-			.text_sm()
-			.text_color(cx.theme().muted_foreground)
-			.child(Icon::new(IconName::Github).small())
-			.child(div().flex_1().truncate().child("Refreshing GitHub\u{2026}"));
-		let told = v_flex()
-			.debug_selector(|| String::from("refreshing github"))
-			.px_4()
-			.pt_1()
-			.gap_1()
-			.child(line)
-			.child(Self::bar("refreshing-github"));
-		self.refreshes().then(|| told.into_any_element())
+	pub fn refreshing(&self) -> Option<ActivityLine> {
+		let line = || ActivityLine::running("refreshing github", IconName::Github, "Refreshing GitHub\u{2026}");
+		self.refreshes().then(line)
 	}
 }
 

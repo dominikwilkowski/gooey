@@ -3,14 +3,16 @@ mod version;
 
 pub use version::Version;
 use {
-	crate::command::{DownloadError, RunError, Runner},
+	crate::{
+		activities::Work,
+		command::{DownloadError, RunError},
+	},
 	bundle::Bundle,
 	serde::Deserialize,
 	std::{
 		fmt::{self, Display, Formatter},
 		io::{self, ErrorKind},
 		path::{Path, PathBuf},
-		sync::Arc,
 		time::Duration,
 	},
 };
@@ -121,7 +123,6 @@ impl Update {
 /// finds newer versions of the app among its releases on github, and puts them in its place
 #[derive(Debug)]
 pub struct Updater {
-	runner: Arc<Runner>,
 	pub current: Version,
 	/// none where the app runs without its bundle
 	bundle: Option<Bundle>,
@@ -135,8 +136,8 @@ impl Updater {
 	const LARGEST: usize = 300 * 1024 * 1024;
 	const PATIENCE: Duration = Duration::from_secs(15 * 60);
 
-	pub fn new(runner: Arc<Runner>) -> Option<Self> {
-		Some(Self { runner, current: Version::current()?, bundle: Bundle::current() })
+	pub fn new() -> Option<Self> {
+		Some(Self { current: Version::current()?, bundle: Bundle::current() })
 	}
 
 	pub fn has_bundle(&self) -> bool {
@@ -150,35 +151,35 @@ impl Updater {
 		}
 	}
 
-	pub async fn check(&self) -> Result<Option<Update>, UpdateError> {
+	pub async fn check(&self, work: &Work) -> Result<Option<Update>, UpdateError> {
 		let name = Self::REPOSITORY.trim_start_matches("https://github.com/");
 		let address = format!("https://api.github.com/repos/{name}/releases?per_page=100");
-		let answer = self.runner.download(self.folder(), &address).await?;
+		let answer = work.runner().download(Self::folder(work), &address).await?;
 		let releases = serde_json::from_slice::<Vec<Release>>(&answer).map_err(|_| UpdateError::Unreadable)?;
 		let Some(version) = Release::newest(releases, &self.current) else {
 			return Ok(None);
 		};
 		let publisher = match &self.bundle {
-			Some(bundle) => bundle.publisher(&self.runner).await,
+			Some(bundle) => bundle.publisher(work.runner()).await,
 			None => None,
 		};
 		Ok(Some(Update { version, publisher }))
 	}
 
 	/// downloads an update and puts it in the place of this app, and says where that is
-	pub async fn install(&self, update: &Update) -> Result<PathBuf, UpdateError> {
+	pub async fn install(&self, update: &Update, work: &Work) -> Result<PathBuf, UpdateError> {
 		let (Some(bundle), Some(publisher)) = (&self.bundle, &update.publisher) else {
 			return Err(UpdateError::Untrusted);
 		};
 		let address = update.archive();
-		let download = self.runner.fetch(self.folder(), &address, Self::LARGEST, Self::PATIENCE).await?;
-		bundle.replace(&self.runner, &download.file(), publisher, &update.version).await?;
+		let download = work.runner().fetch(Self::folder(work), &address, Self::LARGEST, Self::PATIENCE).await?;
+		bundle.replace(work.runner(), &download.file(), publisher, &update.version).await?;
 		Ok(bundle.path().to_path_buf())
 	}
 
 	/// a folder that is always there, because none of this is about a repository
-	fn folder(&self) -> &Path {
-		self.runner.log().folder()
+	fn folder(work: &Work) -> &Path {
+		work.runner().log().folder()
 	}
 }
 
@@ -186,8 +187,8 @@ impl Updater {
 mod tests {
 	use {
 		super::{Release, Update, UpdateError, Updater, Version, bundle::Bundle},
-		crate::sandbox::Sandbox,
-		std::{fs, sync::Arc},
+		crate::{activities::Work, sandbox::Sandbox},
+		std::fs,
 	};
 
 	impl Update {
@@ -200,7 +201,7 @@ mod tests {
 		/// an app of this version beside the releases that a fake github has
 		pub fn beside(sandbox: &Sandbox, current: &str, releases: &[(&str, &str)]) -> Self {
 			Self::release(sandbox, releases);
-			Self { runner: Arc::clone(sandbox.runner()), current: Version::of(current), bundle: None }
+			Self { current: Version::of(current), bundle: None }
 		}
 
 		/// the releases by their tag and the file that they have
@@ -278,29 +279,29 @@ esac",
 	fn check_test_app_without_a_publisher_hears_of_the_update_and_can_only_download_it() {
 		let sandbox = Sandbox::new();
 		let updater = Updater::beside(&sandbox, "1.0.0", &[("v1.1.0", Updater::ARCHIVE)]);
-		let update = smol::block_on(updater.check()).expect("an answer").expect("an update");
+		let update = smol::block_on(updater.check(&Work::unseen(&sandbox))).expect("an answer").expect("an update");
 		assert_eq!(update, Update::of("1.1.0", None));
 		assert!(!update.can_install());
 		assert_eq!(update.page(), "https://github.com/dominikwilkowski/gooey/releases/tag/v1.1.0");
-		assert_eq!(smol::block_on(updater.install(&update)), Err(UpdateError::Untrusted));
+		assert_eq!(smol::block_on(updater.install(&update, &Work::unseen(&sandbox))), Err(UpdateError::Untrusted));
 	}
 
 	#[test]
 	fn check_test_no_release_no_answer_and_an_answer_that_is_none_are_told_apart() {
 		let sandbox = Sandbox::new();
 		let updater = Updater::beside(&sandbox, "1.0.0", &[]);
-		assert_eq!(smol::block_on(updater.check()), Ok(None));
+		assert_eq!(smol::block_on(updater.check(&Work::unseen(&sandbox))), Ok(None));
 		fs::write(sandbox.root().join("releases"), r#"{"message": "limit"}"#).expect("written");
-		assert_eq!(smol::block_on(updater.check()), Err(UpdateError::Unreadable));
+		assert_eq!(smol::block_on(updater.check(&Work::unseen(&sandbox))), Err(UpdateError::Unreadable));
 		sandbox.set_curl("exit 6");
-		assert_eq!(smol::block_on(updater.check()), Err(UpdateError::Unreachable));
+		assert_eq!(smol::block_on(updater.check(&Work::unseen(&sandbox))), Err(UpdateError::Unreachable));
 	}
 
 	#[test]
 	fn install_test_app_is_replaced_and_no_download_stays() {
 		let sandbox = Sandbox::new();
 		let (updater, update) = Updater::installed(&sandbox);
-		let place = smol::block_on(updater.install(&update)).expect("installed");
+		let place = smol::block_on(updater.install(&update, &Work::unseen(&sandbox))).expect("installed");
 		assert_eq!(place, sandbox.root().join("installed/Gooey.app"));
 		assert_eq!(updater.mark().as_deref(), Some("new"));
 		assert_eq!(sandbox.left_behind(), 0);
@@ -311,7 +312,7 @@ esac",
 		let sandbox = Sandbox::new();
 		let (updater, update) = Updater::installed(&sandbox);
 		sandbox.set_curl("exit 28");
-		assert_eq!(smol::block_on(updater.install(&update)), Err(UpdateError::Unreachable));
+		assert_eq!(smol::block_on(updater.install(&update, &Work::unseen(&sandbox))), Err(UpdateError::Unreachable));
 		assert_eq!(updater.mark().as_deref(), Some("old"));
 		assert_eq!(sandbox.left_behind(), 0);
 	}

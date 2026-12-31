@@ -12,6 +12,7 @@ use {
 		QuickMerge, QuickPull, QuickPush, QuickRebase, Rebase, Refresh, RenameBranch, SaveStash, SelectNext,
 		SelectPrevious, ShowActivity, ShowHeadBranch, ShowHistory, ShowInFinder, ShowStashes, ShowUndoList,
 		ShowWorkingCopy, StageAll, Undo, UnstageAll,
+		activity_panel::{ActivityLine, ActivityPanel},
 		announcement::Announcement,
 		background_fetch::BackgroundFetch,
 		branch_menu::BranchMenu,
@@ -31,7 +32,7 @@ use {
 		},
 		repository_settings::RepositorySettings,
 		row_menu::{Outline, RowMenu},
-		session::{Activity, Deleted, Loaded, NowWaits, Reach, Refreshed, Refused, Renamed, Session},
+		session::{Deleted, Loaded, NowWaits, Refreshed, Refused, Renamed, Session},
 		sidebar::{BranchKind, BranchRow, Mark},
 		signatures::Signatures,
 		stashes::Stashes,
@@ -1652,9 +1653,6 @@ impl MainWindow {
 		}
 	}
 
-	/// how tall what goes on can get before it scrolls, with half a line at the end to show that there are more
-	const ACTIVITY: f32 = 165.;
-
 	fn sidebar(&self, open: &Open, cx: &Context<Self>) -> impl IntoElement + use<> {
 		let theme = cx.theme();
 		let session = open.session.read(cx);
@@ -1680,13 +1678,13 @@ impl MainWindow {
 		let activity = activity.map(|activity| {
 			let (stopped, explained) = (open.session.clone(), open.session.clone());
 			let ticket = activity.ticket;
-			let cancel = move |cx: &mut App| stopped.update(cx, |session, cx| session.cancel_activity(ticket, cx));
+			let stop = move |cx: &mut App| stopped.update(cx, |session, cx| session.cancel_activity(ticket, cx));
 			let explain = move |error: GitError, cx: &mut App| explained.update(cx, |session, cx| session.explain(error, cx));
-			Self::activity(activity, cancel, explain, cx).into_any_element()
+			ActivityLine::of(activity, open.session.entity_id(), stop, explain)
 		});
 		let clones = self.repositories.as_ref();
 		let clones = clones.map(|view| RepositoriesView::clone_lines(view, view.read(cx), cx));
-		let activity = activity.chain(clones.into_iter().flatten());
+		let activity = activity.chain(clones.into_iter().flatten()).collect();
 		// what goes on stays in sight at the bottom, whatever the list above is scrolled to
 		v_flex()
 			.size_full()
@@ -1725,91 +1723,7 @@ impl MainWindow {
 					// last, because it lies on top of the rows
 					.vertical_scrollbar(&self.sidebar.scroll),
 			)
-			.child(
-				v_flex()
-					.flex_none()
-					.pb_3()
-					.border_t_1()
-					.border_color(theme.sidebar_border)
-					.child(Self::heading("Activity", cx))
-					.child(
-						v_flex()
-							.debug_selector(|| String::from("activity"))
-							.max_h(px(Self::ACTIVITY))
-							.overflow_y_scrollbar()
-							.children(activity),
-					),
-			)
-	}
-
-	/// one change: what it is, a bar that moves while it runs, and a button that calls it off, or one that explains
-	/// a failure that nobody was told about
-	pub fn activity<Cancel: Fn(&mut App) + 'static, Explain: Fn(GitError, &mut App) + 'static>(
-		activity: &Activity,
-		cancel: Cancel,
-		explain: Explain,
-		cx: &App,
-	) -> impl IntoElement + use<Cancel, Explain> {
-		let theme = cx.theme();
-		let failed = activity.failed();
-		let icon = match activity.reach {
-			_ if failed => IconName::TriangleAlert,
-			Reach::Fetch | Reach::BackgroundFetch | Reach::Clone => IconName::CloudDownload,
-			Reach::Pull => IconName::ArrowDownToLine,
-			Reach::Push => IconName::ArrowUpFromLine,
-			Reach::CheckOut => IconName::GitBranch,
-			Reach::Local | Reach::Index => IconName::GitCommitHorizontal,
-		};
-		let bar = Progress::new(("activity", activity.ticket))
-			.xsmall()
-			.loading(activity.result.is_none())
-			.value(100.)
-			.when(failed, |bar| bar.color(theme.danger));
-		// the button calls it off, so it is gone once there is nothing left to call off
-		let cancel = activity.result.is_none().then(|| {
-			Button::new(("cancel-activity", activity.ticket))
-				.icon(IconName::CircleX)
-				.accessibility_label("Stop")
-				.custom(Gooey::quiet(cx))
-				.small()
-				.on_click(move |_, _, cx| cancel(cx))
-		});
-		// nothing opens by itself for a failure in the background, so what git said is behind a button, and its
-		// sign is no red bar
-		let unread = match (&activity.result, activity.reach) {
-			(Some(Err(error)), Reach::BackgroundFetch) => Some(error.clone()),
-			_ => None,
-		};
-		let bar = unread.is_none().then_some(bar);
-		let reason = unread.map(|error| {
-			Button::new(("why-it-failed", activity.ticket))
-				.icon(IconName::Info)
-				.accessibility_label("Show why the fetch failed")
-				.custom(Gooey::quiet(cx))
-				.small()
-				.on_click(move |_, _, cx| explain(error.clone(), cx))
-		});
-		v_flex()
-			.px_4()
-			.pt_1()
-			.gap_1()
-			.child(
-				h_flex()
-					.gap_1p5()
-					.text_sm()
-					.text_color(theme.muted_foreground)
-					.child(Icon::new(icon).small().when(failed, |icon| icon.text_color(theme.warning)))
-					.h(px(20.))
-					.child(
-						div()
-							.flex_1()
-							.truncate()
-							.child(Text::new(("activity-summary", activity.ticket).into(), activity.summary().into())),
-					)
-					.children(cancel)
-					.children(reason),
-			)
-			.children(bar)
+			.child(ActivityPanel::new(activity))
 	}
 
 	fn content(&self, open: &Open) -> AnyElement {
@@ -1968,6 +1882,7 @@ mod tests {
 			ui::{
 				CreateNewTag, Fetch, FocusCommit, Gooey, OpenRepository, Pull, Push, Refresh, ShowPreferences, Undo,
 				UndoWindow,
+				activity_panel::ActivityPanel,
 				announcement::Announcement,
 				browser::{BlameWindow, FileHistoryWanted},
 				commit_area::CommitArea,
@@ -3460,11 +3375,12 @@ mod tests {
 		});
 		cx.executor().advance_clock(Duration::from_millis(150));
 		cx.run_until_parked();
+		ActivityPanel::settle(cx);
 		let lines = cx.debug_bounds("activity").expect("lines");
 		fs::write(&goes_on, "").expect("written");
 		// every line is there to scroll to, and what is seen of them ends above the margin at the bottom
 		assert!(lines.size.height > px(800.), "{lines:?}");
-		assert_eq!(lines.top(), px(800. - 12. - MainWindow::ACTIVITY));
+		assert_eq!(lines.top(), px(800. - 12.) - ActivityPanel::tallest());
 	}
 
 	#[test]

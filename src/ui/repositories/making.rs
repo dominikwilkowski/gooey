@@ -9,9 +9,9 @@ use {
 		git::{GitError, Repository},
 		repository::{CreateError, Folder, NewRepository},
 		settings::Settings,
-		ui::{main_window::MainWindow, question::Question, session::Activity},
+		ui::{activity_panel::ActivityLine, question::Question, session::Activity},
 	},
-	gpui::{AnyElement, App, AppContext, Context, Entity, IntoElement, Window},
+	gpui::{App, AppContext, Context, Entity, Window},
 	smol::{
 		Timer,
 		channel::{self, Receiver, Sender},
@@ -170,13 +170,13 @@ impl RepositoriesView {
 
 	/// the clones that are running and a look at github in the background, for the part of a sidebar that says
 	/// what goes on
-	pub fn clone_lines(view: &Entity<Self>, this: &Self, cx: &App) -> Vec<AnyElement> {
+	pub fn clone_lines(view: &Entity<Self>, this: &Self, cx: &App) -> Vec<ActivityLine> {
 		let lines = this.clones.iter().map(|cloning| {
-			let (view, ticket) = (view.clone(), cloning.activity.ticket);
-			let stop = move |cx: &mut App| view.update(cx, |view, cx| view.stop_cloning(ticket, cx));
-			MainWindow::activity(&cloning.activity, stop, |_, _| {}, cx).into_any_element()
+			let (stopped, ticket) = (view.clone(), cloning.activity.ticket);
+			let stop = move |cx: &mut App| stopped.update(cx, |view, cx| view.stop_cloning(ticket, cx));
+			ActivityLine::of(&cloning.activity, view.entity_id(), stop, |_, _| {})
 		});
-		lines.chain(this.hosted.read(cx).refreshing(cx)).collect()
+		lines.chain(this.hosted.read(cx).refreshing()).collect()
 	}
 
 	/// lists a repository that was just made and selects it

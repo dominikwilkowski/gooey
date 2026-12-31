@@ -899,6 +899,7 @@ mod tests {
 			settings::{Settings, SettingsFile},
 			ui::{
 				Gooey,
+				activity_panel::ActivityPanel,
 				gh_warning::GhWarning,
 				repositories::{Wanted, rows::Picked, tests::Shown},
 			},
@@ -2023,6 +2024,7 @@ found() { printf '{"total_count":%s,"items":' "$1"; shift; list "$@"; echo '}'; 
 		assert!(line.right() <= list.left(), "{line:?} {list:?}");
 		sandbox.signal("go");
 		Hosted::settled(&hosted, shown.cx);
+		ActivityPanel::settle(shown.cx);
 		assert_eq!(shown.cx.debug_bounds("refreshing github"), None);
 	}
 

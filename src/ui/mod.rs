@@ -1,5 +1,6 @@
 mod about;
 mod activity;
+mod activity_panel;
 mod activity_preferences;
 mod activity_text;
 mod announcement;

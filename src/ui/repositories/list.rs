@@ -6,7 +6,7 @@ use {
 	},
 	crate::ui::{
 		Gooey, SelectNext, SelectPrevious,
-		main_window::MainWindow,
+		activity_panel::ActivityPanel,
 		open_menu::ContextMenu,
 		row_menu::{Outline, RowMenu},
 	},
@@ -294,17 +294,7 @@ impl RepositoriesView {
 					.child(self.list(cx))
 					.child(div().flex_none().py_2().border_t_1().border_color(theme.sidebar_border).child(github)),
 			)
-			.when(!clones.is_empty(), |side| {
-				side.child(
-					v_flex()
-						.flex_none()
-						.pb_3()
-						.border_t_1()
-						.border_color(theme.sidebar_border)
-						.child(MainWindow::heading("Activity", cx))
-						.children(clones),
-				)
-			})
+			.child(ActivityPanel::new(clones))
 	}
 }
 

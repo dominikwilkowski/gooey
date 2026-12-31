@@ -1,38 +1,36 @@
 use {
 	super::{Gooey, quitting::Quitting, repositories::RepositoriesView},
 	crate::{
+		activities::{Activities, Job},
 		command::Runner,
 		settings::Settings,
 		update::{Update, UpdateError, Updater},
 	},
 	gpui::{
 		AnyElement, App, AppContext, Global, InteractiveElement, IntoElement, ParentElement, Styled, Task, Text, Window,
-		div, prelude::FluentBuilder,
+		div,
 	},
 	gpui_component::{
 		ActiveTheme, Sizable, StyledExt,
 		button::{Button, ButtonVariants},
-		progress::Progress,
 		v_flex,
 	},
+	gpui_kit_assets::IconName,
 	std::{
+		mem,
 		path::PathBuf,
 		sync::Arc,
 		time::{Duration, SystemTime},
 	},
 };
 
-/// how far the app is with a newer version of itself
+/// what there is to say about a newer version of the app, while the sidebar shows what goes on
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Stage {
 	#[default]
 	Quiet,
-	/// i asked, while a check that nobody asked for is never seen
-	Checking,
-	Latest,
 	Unchecked(UpdateError),
 	Found(Update),
-	Installing(Update),
 	NotInstalled(Update, UpdateError),
 	/// the new version is at this place and runs from the next start on
 	Installed(Update, PathBuf),
@@ -41,29 +39,41 @@ enum Stage {
 /// what every window says about a newer version of the app
 #[derive(Debug)]
 pub struct Updates {
+	runner: Arc<Runner>,
 	updater: Arc<Updater>,
 	stage: Stage,
+	/// what went wrong the last time, for whoever asks the sidebar about it
+	trouble: Stage,
+	/// whether i asked for the check that runs, and so want to hear at once why it fails
+	is_asked: bool,
 }
 
 impl Global for Updates {}
 
 impl Updates {
+	/// the name of it all among what goes on, because only one of a check and an update makes sense at a time
+	const KEY: &'static str = "update";
 	/// how old the last answer gets before github is asked again
 	const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 	/// how often it is looked whether it is time, because a mac that sleeps does not count the hours, and one that
 	/// was offline hears of it soon after
 	const LOOKS: Duration = Duration::from_secs(60 * 60);
 
+	fn new(runner: Arc<Runner>, updater: Updater) -> Self {
+		Self { runner, updater: Arc::new(updater), stage: Stage::Quiet, trouble: Stage::Quiet, is_asked: false }
+	}
+
 	/// gets ready to check, and does so by itself when the app starts and once a day, unless i turned that off
 	pub fn begin(runner: Arc<Runner>, cx: &mut App) {
-		let Some(updater) = Updater::new(runner) else {
+		let Some(updater) = Updater::new() else {
 			return;
 		};
 		// one that runs from cargo is no app that an update could take the place of, and the end-to-end tests must
 		// not reach the network
 		let is_app = updater.has_bundle();
-		let updater = Arc::new(updater);
-		cx.set_global(Self { updater: Arc::clone(&updater), stage: Stage::Quiet });
+		let updates = Self::new(runner, updater);
+		let updater = Arc::clone(&updates.updater);
+		cx.set_global(updates);
 		if !is_app {
 			return;
 		}
@@ -76,8 +86,8 @@ impl Updates {
 				// a clock that was set back says nothing about how old the answer is
 				let is_old = answered.is_none_or(|last| last.elapsed().map_or(true, |age| age >= Self::DAY));
 				if is_old && cx.update(|cx| !Settings::current(cx).skips_updates) {
-					let look = cx.update(Self::look);
-					if look.await {
+					let check = cx.update(Self::check);
+					if check.await {
 						answered = Some(SystemTime::now());
 					}
 				}
@@ -87,92 +97,109 @@ impl Updates {
 		.detach();
 	}
 
-	/// checks without a word unless there is something new, and says whether github answered
-	fn look(cx: &mut App) -> Task<bool> {
-		let Some(updater) = Self::updater(cx) else {
+	/// the check of the menu, in a window to work in, because its sidebar is what says how it goes
+	pub fn ask(gooey: &Gooey, cx: &mut App) {
+		gooey.show_window(None, cx);
+		Self::check_as_asked(cx);
+	}
+
+	fn check_as_asked(cx: &mut App) {
+		// the card says already what there is to say
+		if !cx.has_global::<Self>() || matches!(cx.global::<Self>().stage, Stage::Installed(..)) {
+			return;
+		}
+		cx.global_mut::<Self>().is_asked = true;
+		// whatever an earlier check found makes room for the new answer
+		Self::tell(Stage::Quiet, cx);
+		Self::check(cx).detach();
+	}
+
+	/// asks github for a newer version, and says whether there was an answer
+	fn check(cx: &mut App) -> Task<bool> {
+		// one that runs already has the answer soon, and an update that is on its way is the answer
+		if !cx.has_global::<Self>() || Activities::runs(Self::KEY, cx) {
 			return Task::ready(false);
-		};
-		let answer = cx.background_spawn(async move { updater.check().await });
+		}
+		let Self { runner, updater, .. } = cx.global::<Self>();
+		let (runner, updater) = (Arc::clone(runner), Arc::clone(updater));
+		let job = Self::job(String::from("Checking for updates\u{2026}"), String::from("Couldn't check for updates"));
+		let answer = Activities::start(
+			job,
+			&runner,
+			cx,
+			move |work| async move { updater.check(&work).await },
+			|found| match found {
+				Some(update) => format!("Gooey {} is out", update.version),
+				None => String::from("No updates found"),
+			},
+		);
 		cx.spawn(async move |cx| {
 			let answer = answer.await;
-			let is_answered = answer.is_ok();
-			if let Ok(Some(update)) = answer {
-				cx.update(|cx| {
-					// an update that is on its way, or has gone wrong, is not talked over
-					let is_busy =
-						matches!(Self::stage(cx), Some(Stage::Installing(_) | Stage::NotInstalled(..) | Stage::Installed(..)));
-					if !is_busy {
+			let is_answered = matches!(answer, Some(Ok(_)));
+			cx.update(|cx| {
+				let is_asked = mem::take(&mut cx.global_mut::<Self>().is_asked);
+				match answer {
+					// an update that has gone wrong or waits for the restart is not talked over
+					Some(Ok(Some(update)))
+						if !matches!(cx.global::<Self>().stage, Stage::NotInstalled(..) | Stage::Installed(..)) =>
+					{
 						Self::tell(Stage::Found(update), cx);
 					}
-				});
-			}
+					// there is nothing new, and the check that failed before is made up for
+					Some(Ok(None)) if matches!(cx.global::<Self>().stage, Stage::Unchecked(_)) => Self::tell(Stage::Quiet, cx),
+					Some(Err(error)) => Self::went_wrong(Stage::Unchecked(error), is_asked, cx),
+					_ => {}
+				}
+			});
 			is_answered
 		})
 	}
 
-	/// the check of the menu, which always says how it went, in a window to work in
-	pub fn ask(gooey: &Gooey, cx: &mut App) {
-		gooey.show_window(None, cx);
-		Self::check(cx);
-	}
-
-	fn check(cx: &mut App) {
-		let Some(updater) = Self::updater(cx) else {
-			return;
-		};
-		// the card says already what there is to say
-		if let Some(Stage::Checking | Stage::Installing(_) | Stage::Installed(..)) = Self::stage(cx) {
-			return;
-		}
-		Self::tell(Stage::Checking, cx);
-		let answer = cx.background_spawn(async move { updater.check().await });
-		cx.spawn(async move |cx| {
-			let stage = match answer.await {
-				Ok(Some(update)) => Stage::Found(update),
-				Ok(None) => Stage::Latest,
-				Err(error) => Stage::Unchecked(error),
-			};
-			cx.update(|cx| {
-				// the check of the day can have been faster, and i can have gone on from what it found
-				if Self::stage(cx) == Some(&Stage::Checking) {
-					Self::tell(stage, cx);
-				}
-			});
-		})
-		.detach();
-	}
-
 	/// puts the new version in the place of this one and starts it, once every change of mine is over
 	fn install(update: Update, cx: &mut App) {
-		let Some(updater) = Self::updater(cx) else {
-			return;
-		};
 		// a second click can come before the window is drawn anew
-		if matches!(Self::stage(cx), Some(Stage::Installing(_) | Stage::Installed(..))) {
+		if !cx.has_global::<Self>() || Activities::runs(Self::KEY, cx) {
 			return;
 		}
-		Self::tell(Stage::Installing(update.clone()), cx);
-		let wanted = update.clone();
-		let installed = cx.background_spawn(async move { updater.install(&wanted).await });
+		let Self { runner, updater, .. } = cx.global::<Self>();
+		let (runner, updater) = (Arc::clone(runner), Arc::clone(updater));
+		Self::tell(Stage::Quiet, cx);
+		let version = update.version.to_string();
+		let job = Self::job(format!("Downloading Gooey {version}\u{2026}"), format!("Couldn't update to Gooey {version}"));
+		let (wanted, installer) = (update.clone(), Arc::clone(&updater));
+		let installed = Activities::start(
+			job,
+			&runner,
+			cx,
+			move |work| async move { installer.install(&wanted, &work).await },
+			move |_| format!("Installed Gooey {version}"),
+		);
 		cx.spawn(async move |cx| {
 			let installed = installed.await;
 			cx.update(|cx| match installed {
-				Ok(app) => {
+				Some(Ok(app)) => {
 					Self::tell(Stage::Installed(update, app.clone()), cx);
 					Quitting::ask_to_restart(app, cx);
 				}
-				Err(error) => Self::tell(Stage::NotInstalled(update, error), cx),
+				Some(Err(error)) => Self::went_wrong(Stage::NotInstalled(update, error), true, cx),
+				// it can have been stopped with half of the new version unpacked
+				None => cx.background_spawn(async move { updater.clean_up() }).detach(),
 			});
 		})
 		.detach();
 	}
 
-	fn updater(cx: &App) -> Option<Arc<Updater>> {
-		cx.try_global::<Self>().map(|updates| Arc::clone(&updates.updater))
+	fn job(doing: String, failed: String) -> Job {
+		let explain = |cx: &mut App| Self::tell(cx.global::<Self>().trouble.clone(), cx);
+		Job { key: Self::KEY, icon: IconName::CloudDownload, doing, failed, explain }
 	}
 
-	fn stage(cx: &App) -> Option<&Stage> {
-		cx.try_global::<Self>().map(|updates| &updates.stage)
+	/// keeps the reason for whoever asks the sidebar, and says it at once where i wait for it
+	fn went_wrong(trouble: Stage, is_told: bool, cx: &mut App) {
+		cx.global_mut::<Self>().trouble = trouble.clone();
+		if is_told {
+			Self::tell(trouble, cx);
+		}
 	}
 
 	/// no window watches this, so each of them is drawn anew
@@ -183,6 +210,12 @@ impl Updates {
 		}
 	}
 
+	/// takes the card away, and what the sidebar has about the same failure
+	fn dismiss(cx: &mut App) {
+		Self::tell(Stage::Quiet, cx);
+		Activities::dismiss(Self::KEY, cx);
+	}
+
 	fn button(id: &'static str, label: &'static str, click: impl Fn(&mut App) + 'static) -> Button {
 		let button = Button::new(id).debug_selector(move || String::from(id)).label(label).small();
 		button.on_click(move |_, _: &mut Window, cx| click(cx))
@@ -190,10 +223,9 @@ impl Updates {
 
 	/// how it stands as one of the cards over the lower edge of a window, with what can be done about it
 	pub fn card(cx: &App) -> Option<AnyElement> {
-		let Self { updater, stage } = cx.try_global::<Self>()?;
+		let Self { updater, stage, .. } = cx.try_global::<Self>()?;
 		let current = &updater.current;
-		let away =
-			|label| Self::button("dismiss-update", label, |cx| Self::tell(Stage::Quiet, cx)).custom(Gooey::quiet(cx));
+		let away = |label| Self::button("dismiss-update", label, Self::dismiss).custom(Gooey::quiet(cx));
 		let news = |update: &Update| {
 			let page = update.page();
 			Self::button("show-update", "What's New", move |cx| cx.open_url(&page))
@@ -204,14 +236,10 @@ impl Updates {
 		};
 		let (title, words, buttons) = match stage {
 			Stage::Quiet => return None,
-			Stage::Checking => (String::from("Checking for updates\u{2026}"), None, Vec::new()),
-			Stage::Latest => {
-				(String::from("You have the latest version"), Some(format!("Gooey {current}")), vec![away("Dismiss")])
-			}
 			Stage::Unchecked(error) => (
 				String::from("Couldn't check for updates"),
-				Some(error.to_string()),
-				vec![away("Dismiss"), Self::button("check-again", "Try Again", Self::check)],
+				error.to_string(),
+				vec![away("Dismiss"), Self::button("check-again", "Try Again", Self::check_as_asked)],
 			),
 			Stage::Found(update) => {
 				let title = format!("Gooey {} is out", update.version);
@@ -223,12 +251,11 @@ impl Updates {
 					words.push_str(". This is a local build, so it can't update itself");
 					buttons.push(news(update).label("Download").primary());
 				}
-				(title, Some(words), buttons)
+				(title, words, buttons)
 			}
-			Stage::Installing(update) => (format!("Downloading Gooey {}\u{2026}", update.version), None, Vec::new()),
 			Stage::NotInstalled(update, error) => (
 				format!("Couldn't update to Gooey {}", update.version),
-				Some(error.to_string()),
+				error.to_string(),
 				vec![away("Dismiss"), news(update), install("Try Again", update)],
 			),
 			Stage::Installed(update, app) => {
@@ -236,23 +263,20 @@ impl Updates {
 				let restart = move |cx: &mut App| Quitting::ask_to_restart(app.clone(), cx);
 				(
 					format!("Gooey {} is installed", update.version),
-					Some(String::from("It runs once Gooey restarts")),
+					String::from("It runs once Gooey restarts"),
 					vec![Self::button("restart", "Restart", restart).primary()],
 				)
 			}
 		};
 		let is_wrong = matches!(stage, Stage::Unchecked(_) | Stage::NotInstalled(..));
-		let is_busy = matches!(stage, Stage::Checking | Stage::Installing(_));
 		let theme = cx.theme();
 		let color = if is_wrong { theme.danger } else { theme.muted_foreground };
-		let words = words.map(|words| div().text_color(color).child(Text::new("update-words".into(), words.into())));
 		let said = v_flex()
 			.flex_1()
 			.min_w_0()
 			.gap_1()
 			.child(div().font_medium().child(Text::new("update".into(), title.into())))
-			.children(words)
-			.when(is_busy, |said| said.child(Progress::new("updating").xsmall().loading(true).value(100.)));
+			.child(div().text_color(color).child(Text::new("update-words".into(), words.into())));
 		let card = RepositoriesView::card(cx).w_full().debug_selector(|| String::from("update card"));
 		Some(card.child(said).children(buttons).into_any_element())
 	}
@@ -263,11 +287,12 @@ mod tests {
 	use {
 		super::{Stage, Updates},
 		crate::{
+			activities::{Activities, Standing},
 			sandbox::Sandbox,
-			ui::{CheckForUpdates, Gooey, main_window::MainWindow, preferences::Preferences},
+			ui::{CheckForUpdates, Gooey, activity_panel::ActivityPanel, main_window::MainWindow, preferences::Preferences},
 			update::{UpdateError, Updater},
 		},
-		gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext},
+		gpui::{App, AppContext, Modifiers, TestAppContext, VisualTestContext},
 		gpui_component::Root,
 		std::{cell::Cell, rc::Rc, sync::Arc},
 	};
@@ -280,7 +305,7 @@ mod tests {
 			app.update(|cx| {
 				gpui_component::init(cx);
 				cx.bind_keys(Gooey::keys());
-				cx.set_global(Self { updater: Arc::new(updater), stage: Stage::Quiet });
+				cx.set_global(Self::new(Arc::clone(sandbox.runner()), updater));
 				gooey.open_windows_when_asked(cx);
 			});
 			let (_, cx) = app.add_window_view(|window, cx| {
@@ -291,12 +316,13 @@ mod tests {
 		}
 
 		fn now(cx: &mut VisualTestContext) -> Stage {
-			cx.update(|_, cx| Self::stage(cx).cloned().expect("updates"))
+			cx.update(|_, cx| cx.global::<Self>().stage.clone())
 		}
 
 		/// how it stands once whatever runs is over
 		fn settled(cx: &mut VisualTestContext) -> Stage {
-			Preferences::until(cx, |cx| !matches!(Self::now(cx), Stage::Checking | Stage::Installing(_)));
+			Preferences::until(cx, |cx| !cx.update(|_, cx| Activities::runs(Self::KEY, cx)));
+			cx.run_until_parked();
 			Self::now(cx)
 		}
 
@@ -307,7 +333,17 @@ mod tests {
 			Self::settled(cx)
 		}
 
+		/// what the sidebar says about it
+		fn told(cx: &mut VisualTestContext) -> Option<(String, Standing)> {
+			let words = |cx: &App| {
+				let activity = Activities::all(cx).last()?;
+				Some((activity.words.clone(), activity.standing))
+			};
+			cx.update(|_, cx| words(cx))
+		}
+
 		fn click(button: &'static str, cx: &mut VisualTestContext) {
+			ActivityPanel::settle(cx);
 			let button = cx.debug_bounds(button).expect("a button");
 			cx.simulate_click(button.center(), Modifiers::none());
 			cx.run_until_parked();
@@ -320,7 +356,7 @@ mod tests {
 
 		/// the check that nobody asked for
 		fn looked(cx: &mut VisualTestContext) -> bool {
-			let look = cx.update(|_, cx| Self::look(cx));
+			let look = cx.update(|_, cx| Self::check(cx));
 			let answered = Rc::new(Cell::new(None));
 			let told = Rc::clone(&answered);
 			cx.update(|_, cx| cx.spawn(async move |_| told.set(Some(look.await))).detach());
@@ -335,14 +371,18 @@ mod tests {
 		let mut app = TestAppContext::single();
 		let updater = Updater::beside(&sandbox, "1.1.0", &[("v1.1.0", "Gooey.zip")]);
 		let cx = Updates::started(&sandbox, updater, &mut app);
-		assert!(!Updates::is_shown(cx));
-		assert_eq!(Updates::asked(cx), Stage::Latest);
-		assert!(Updates::is_shown(cx));
-		Updates::click("dismiss-update", cx);
-		assert_eq!(Updates::now(cx), Stage::Quiet);
+		assert_eq!(Updates::told(cx), None);
+		assert_eq!(Updates::asked(cx), Stage::Quiet);
+		assert_eq!(Updates::told(cx), Some((String::from("No updates found"), Standing::Over)));
 		assert!(!Updates::is_shown(cx));
 		sandbox.set_curl("exit 6");
-		assert_eq!(Updates::asked(cx), Stage::Unchecked(UpdateError::Unreachable));
+		let failed = Stage::Unchecked(UpdateError::Unreachable);
+		assert_eq!(Updates::asked(cx), failed);
+		// what the card and the sidebar say is one failure, so it goes from both
+		Updates::click("dismiss-update", cx);
+		assert_eq!((Updates::now(cx), Updates::told(cx)), (Stage::Quiet, None));
+		assert!(!Updates::is_shown(cx));
+		assert_eq!(Updates::asked(cx), failed);
 		// and once github is back, the button of the card is enough
 		Updater::release(&sandbox, &[("v1.2.0", "Gooey.zip")]);
 		Updates::click("check-again", cx);
@@ -350,7 +390,7 @@ mod tests {
 	}
 
 	#[test]
-	fn look_test_check_of_the_day_only_speaks_up_when_there_is_something_new() {
+	fn check_test_one_that_nobody_asked_for_leaves_it_to_the_sidebar_unless_there_is_something_new() {
 		let sandbox = Sandbox::new();
 		let mut app = TestAppContext::single();
 		let updater = Updater::beside(&sandbox, "1.0.0", &[("v1.0.0", "Gooey.zip")]);
@@ -360,6 +400,10 @@ mod tests {
 		sandbox.set_curl("exit 6");
 		assert!(!Updates::looked(cx));
 		assert!(!Updates::is_shown(cx));
+		assert_eq!(Updates::told(cx), Some((String::from("Couldn't check for updates"), Standing::Failed)));
+		Updates::click("explain update", cx);
+		assert_eq!(Updates::now(cx), Stage::Unchecked(UpdateError::Unreachable));
+		Updates::click("dismiss-update", cx);
 		Updater::release(&sandbox, &[("v1.1.0", "Gooey.zip")]);
 		assert!(Updates::looked(cx));
 		assert!(Updates::is_shown(cx));
@@ -385,7 +429,7 @@ mod tests {
 		cx.run_until_parked();
 		let (app, arguments) = restarted.try_recv().expect("an app that restarts").expect("a restart");
 		assert_eq!((app, arguments.len()), (Some(place), 0));
-		let updater = cx.update(|_, cx| Updates::updater(cx)).expect("an updater");
+		let updater = cx.update(|_, cx| Arc::clone(&cx.global::<Updates>().updater));
 		assert_eq!(updater.mark().as_deref(), Some("new"));
 	}
 
@@ -404,6 +448,42 @@ mod tests {
 		assert!(Updates::looked(cx));
 		assert_eq!(Updates::now(cx), failed);
 		assert!(Updates::is_shown(cx));
+		assert!(matches!(restarted.try_recv(), Ok(None)), "nothing was installed");
+	}
+
+	#[test]
+	fn check_test_stop_ends_one_that_hangs_and_counts_as_no_answer() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let updater = Updater::beside(&sandbox, "1.0.0", &[]);
+		let cx = Updates::started(&sandbox, updater, &mut app);
+		sandbox.set_curl("sleep 60");
+		let check = cx.update(|_, cx| Updates::check(cx));
+		let answered = Rc::new(Cell::new(None));
+		let told = Rc::clone(&answered);
+		cx.update(|_, cx| cx.spawn(async move |_| told.set(Some(check.await))).detach());
+		cx.run_until_parked();
+		assert_eq!(Updates::told(cx), Some((String::from("Checking for updates\u{2026}"), Standing::Runs)));
+		Updates::click("stop update", cx);
+		assert_eq!(Updates::settled(cx), Stage::Quiet);
+		assert_eq!(Updates::told(cx), Some((String::from("Stopped"), Standing::Over)));
+		assert_eq!(answered.get(), Some(false));
+	}
+
+	#[test]
+	fn install_test_stop_leaves_the_app_as_it_is() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let (updater, update) = Updater::installed(&sandbox);
+		let cx = Updates::started(&sandbox, updater, &mut app);
+		let mut restarted = cx.expect_restart();
+		sandbox.set_curl("sleep 60");
+		cx.update(|_, cx| Updates::install(update, cx));
+		cx.run_until_parked();
+		Updates::click("stop update", cx);
+		assert_eq!(Updates::settled(cx), Stage::Quiet);
+		let updater = cx.update(|_, cx| Arc::clone(&cx.global::<Updates>().updater));
+		assert_eq!(updater.mark().as_deref(), Some("old"));
 		assert!(matches!(restarted.try_recv(), Ok(None)), "nothing was installed");
 	}
 }
