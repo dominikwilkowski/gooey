@@ -8,31 +8,33 @@ use {
 /// the keys that github signs the commits with that it makes itself, as for a merge on its site or for a bot
 /// git can't check such a signature while the key is in no keyring of mine, and once a gpg of mine has fetched
 /// the key by itself, git only says that nobody confirmed whose key it is
-/// so the app holds both keys and has gpgv check against them, which knows nothing but the keys of the one file
+/// so the app holds these keys and has gpgv check against them, which knows nothing but the keys of the one file
 /// that it is given: no keyring and no settings of mine, no trust and no key server
 pub(super) struct GitHubKeys;
 
 impl GitHubKeys {
-	/// both public keys of github's user web-flow without their armor, as https://github.com/web-flow.gpg held
-	/// them on 2026-12-27, where `gh api users/web-flow/gpg_keys` listed the same two
-	/// when github signs with a new key, save that file here without its armor, as `gpg --dearmor` writes it, and
-	/// name the fingerprint of the new key below, which a test then looks for in the file
+	/// all public keys of github's user web-flow without their armor, as https://github.com/web-flow.gpg holds them
+	/// .github/workflows/github-key.yml compares the two every week, and when github changes its keys it opens a
+	/// pull request with the new file and the fingerprints that belong to it, which a test looks for in the file
 	const FILE: &'static [u8] = include_bytes!("../../assets/github-web-flow.gpg");
-	const CURRENT: &'static str = "968479A1AFF927E37D1A566BB5690EEEBB952194";
+	/// the keys whose signatures count as made by github, with the newest one first
+	/// the workflow writes this line, so it stays a single one however many keys there are
+	#[rustfmt::skip]
+	const CURRENT: &'static [&'static str] = &["968479A1AFF927E37D1A566BB5690EEEBB952194"];
 	/// expired on 2024-01-16, when github replaced it because others may have seen its private half
 	const OLD: &'static str = "5DE3E0509C47EA3CF04A42D34AEE18F83AFDEB23";
 	/// the words of which gpgv says one about each signature
 	const VERDICTS: [&'static [u8]; 6] = [b"GOODSIG", b"EXPSIG", b"EXPKEYSIG", b"REVKEYSIG", b"BADSIG", b"ERRSIG"];
 
-	/// whether what git calls the key of a signature is the end of one of the two fingerprints
+	/// whether what git calls the key of a signature is the end of one of the fingerprints
 	/// this only picks the commits that are checked again, and what the check says goes by the whole fingerprint
 	fn names(key: &str) -> bool {
-		let mut fingerprints = [Self::CURRENT, Self::OLD].into_iter();
+		let mut fingerprints = Self::CURRENT.iter().chain([&Self::OLD]);
 		key.len() >= 16 && fingerprints.any(|fingerprint| fingerprint.ends_with(key))
 	}
 
 	/// whether the keys of the app are asked about a signature, which they are where git calls it neither good
-	/// nor bad and its key is one of the two
+	/// nor bad and its key is one of these
 	/// a key of my keyring is known by its whole fingerprint, because anybody can make a key that ends like
 	/// another one, and the end only counts where git found no key and has no more than what the signature names
 	/// what git calls good is a key that I trust myself, and bad is also a key that my keyring knows as revoked
@@ -41,7 +43,7 @@ impl GitHubKeys {
 	fn is_asked(signed: &SignedBy, fingerprint: &str) -> bool {
 		match signed.signature {
 			Signature::KeyMissing => Self::names(&signed.key),
-			Signature::Unverified | Signature::Expired => [Self::CURRENT, Self::OLD].contains(&fingerprint),
+			Signature::Unverified | Signature::Expired => Self::CURRENT.contains(&fingerprint) || fingerprint == Self::OLD,
 			_ => false,
 		}
 	}
@@ -85,7 +87,7 @@ impl GitHubKeys {
 	}
 
 	/// what the lines that gpgv writes for programs say about one signature, and nothing where they say something
-	/// else than that it fits one of the two keys or does not fit
+	/// else than that it fits one of the keys or does not fit
 	/// whose key it was is said by the whole fingerprint alone, never by the short key or by the name behind it,
 	/// and two verdicts are none, as for git
 	fn parse(said: &[u8]) -> Option<Signature> {
@@ -106,8 +108,8 @@ impl GitHubKeys {
 		let is_by = |fingerprint: &str| fingerprints == [fingerprint.as_bytes()];
 		match verdict {
 			b"BADSIG" => Some(Signature::Bad),
-			b"GOODSIG" if is_by(Self::CURRENT) => Some(Signature::GitHub),
-			// the day decides which of the two gpgv says about a key that has an end
+			b"GOODSIG" if Self::CURRENT.iter().any(|current| is_by(current)) => Some(Signature::GitHub),
+			// the day decides which of these gpgv says about a key that has an end
 			b"GOODSIG" | b"EXPKEYSIG" if is_by(Self::OLD) => Some(Signature::OldGitHub),
 			_ => None,
 		}
@@ -192,7 +194,7 @@ mod tests {
 	};
 
 	impl GitHubKeys {
-		/// a commit of a bot in a public repository as git stores it, which github signed with its current key
+		/// a commit of a bot in a public repository as git stores it, which github signed with the key that it got in 2024
 		const SIGNED: &str = "tree d6318736c2c51f2d51f3c3b6ec454a2794305703\n\
 			parent c5161524980522320c7d3425e714cc0965a869a5\n\
 			author dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com> 1793502156 +0000\n\
@@ -230,6 +232,8 @@ mod tests {
 			...\n\
 			\n\
 			Signed-off-by: dependabot[bot] <support@github.com>";
+		/// the key that signed it, which stays the same when github gets a new one
+		const SIGNER: &str = "968479A1AFF927E37D1A566BB5690EEEBB952194";
 		/// one of 2021 from the same repository, signed with the key that github had then
 		const SIGNED_BEFORE: &str = "tree 35914a951abbdb3a3b97487f1a9e95b3abcb3bf5\n\
 			parent db45181c8874e47d973ff50b2d577e6ae351af0d\n\
@@ -317,7 +321,7 @@ mod tests {
 		/// that the current key of github signed it, so whatever reaches that gpgv shows as signed by github
 		fn vouched_for(&self, folder: &Path, said: &[&str]) -> String {
 			let said = said.iter().map(|line| format!("gpg: [GNUPG:] {line}"));
-			let good = GitHubKeys::good("GOODSIG", GitHubKeys::CURRENT);
+			let good = GitHubKeys::good("GOODSIG", GitHubKeys::SIGNER);
 			let good = good.lines().map(|line| format!("gpgv: {line}"));
 			let lines = [String::from("subject"), String::new()].into_iter();
 			let lines = lines.chain(said).chain(good).collect::<Vec<_>>();
@@ -399,24 +403,24 @@ mod tests {
 	}
 
 	#[test]
-	fn check_against_github_test_file_of_keys_holds_the_two_that_the_fingerprints_name_and_no_other() {
+	fn check_against_github_test_file_of_keys_holds_the_ones_that_the_fingerprints_name_and_no_other() {
 		let sandbox = Sandbox::new();
 		// the well-known sum of three letters, so that an empty answer is no fingerprint
 		assert_eq!(sandbox.sha1(b"abc".to_vec()), "A9993E364706816ABA3E25717850C26C9CD0D89D");
 		let mut held = sandbox.fingerprints(GitHubKeys::FILE);
 		held.sort();
-		let mut named = [GitHubKeys::CURRENT, GitHubKeys::OLD];
+		let mut named = [GitHubKeys::CURRENT, &[GitHubKeys::OLD]].concat();
 		named.sort();
 		assert_eq!(held, named);
 		// what git says in place of each
-		for (fingerprint, short) in [GitHubKeys::CURRENT, GitHubKeys::OLD].iter().zip(GitHubKeys::SHORT) {
+		for (fingerprint, short) in [GitHubKeys::SIGNER, GitHubKeys::OLD].iter().zip(GitHubKeys::SHORT) {
 			assert!(fingerprint.ends_with(short));
 		}
 	}
 
 	#[test]
-	fn names_test_only_the_end_of_one_of_the_two_fingerprints_picks_a_commit() {
-		for key in [GitHubKeys::SHORT[0], GitHubKeys::SHORT[1], GitHubKeys::CURRENT, GitHubKeys::OLD] {
+	fn names_test_only_the_end_of_one_of_the_fingerprints_picks_a_commit() {
+		for key in [GitHubKeys::SHORT[0], GitHubKeys::SHORT[1], GitHubKeys::SIGNER, GitHubKeys::OLD] {
 			assert!(GitHubKeys::names(key), "{key}");
 		}
 		for key in [
@@ -437,7 +441,7 @@ mod tests {
 
 	#[test]
 	fn parse_test_only_a_fitting_signature_with_the_whole_fingerprint_of_a_key_of_github_counts() {
-		let (current, old) = (GitHubKeys::CURRENT, GitHubKeys::OLD);
+		let (current, old) = (GitHubKeys::SIGNER, GitHubKeys::OLD);
 		let good = GitHubKeys::good;
 		let stranger = "0123456789ABCDEF0123456789ABCDEFB5690EEEBB952194";
 		let cases = [
@@ -707,7 +711,7 @@ mod tests {
 		let folder = sandbox.committed("asked", &[("file", b"1\n")]);
 		sandbox.obedient_gnupg();
 		let vouched_for = |said: &[&str]| sandbox.vouched_for(&folder, said);
-		let [current, old] = [GitHubKeys::CURRENT, GitHubKeys::OLD].map(GitHubKeys::valid);
+		let [current, old] = [GitHubKeys::SIGNER, GitHubKeys::OLD].map(GitHubKeys::valid);
 		let fits = "GOODSIG B5690EEEBB952194 GitHub <noreply@github.com>";
 		let ended = "EXPKEYSIG 4AEE18F83AFDEB23 GitHub <noreply@github.com>";
 		let unknown = vouched_for(&["ERRSIG 1111222233334444 1 8 00 1700000000 9 -"]);
@@ -797,7 +801,7 @@ mod tests {
 		let asked = Invocation::git(Effect::Reads, &folder, &options);
 		let asked = commits.iter().try_fold(asked, |asked, commit| asked.operand(*commit));
 		let said = sandbox.run(asked.expect("hashes")).output;
-		assert_eq!(String::from_utf8_lossy(&said), format!("U {}\nY {}\nB \n", GitHubKeys::CURRENT, GitHubKeys::OLD));
+		assert_eq!(String::from_utf8_lossy(&said), format!("U {}\nY {}\nB \n", GitHubKeys::SIGNER, GitHubKeys::OLD));
 		// without gpgv that is all there is to say
 		assert_eq!(sandbox.signatures_of(&folder, &commits), [Signature::Unverified, Signature::Expired, Signature::Bad]);
 		sandbox.installed_gpgv();
@@ -850,16 +854,16 @@ mod tests {
 		// keys of strangers that end like the keys of github, which is all that the short key says
 		let ends_alike = |fingerprint: &str| vouched_for(&[fits, &GitHubKeys::valid(fingerprint), unconfirmed]);
 		let alike = ends_alike("0123456789ABCDEF01234567B5690EEEBB952194");
-		let longer = ends_alike(&format!("00{}", GitHubKeys::CURRENT));
-		let shorter = ends_alike(&GitHubKeys::CURRENT[2..]);
-		let lower = ends_alike(&GitHubKeys::CURRENT.to_lowercase());
+		let longer = ends_alike(&format!("00{}", GitHubKeys::SIGNER));
+		let shorter = ends_alike(&GitHubKeys::SIGNER[2..]);
+		let lower = ends_alike(&GitHubKeys::SIGNER.to_lowercase());
 		let old_alike = vouched_for(&[
 			"EXPKEYSIG 4AEE18F83AFDEB23 GitHub <noreply@github.com>",
 			&GitHubKeys::valid("0123456789ABCDEF012345674AEE18F83AFDEB23"),
 		]);
 		// a key of a stranger that names the key of github as the one above it
 		let below =
-			format!("VALIDSIG 0123456789ABCDEF01234567B5690EEEBB952194 2026-11-01 1 0 4 0 1 8 00 {}", GitHubKeys::CURRENT);
+			format!("VALIDSIG 0123456789ABCDEF01234567B5690EEEBB952194 2026-11-01 1 0 4 0 1 8 00 {}", GitHubKeys::SIGNER);
 		let below = vouched_for(&[fits, &below, unconfirmed]);
 		assert_eq!(
 			sandbox.signatures_of(&folder, &[&stranger, &alike, &longer, &shorter, &lower, &old_alike, &below]),
@@ -882,7 +886,7 @@ mod tests {
 		);
 		assert_eq!(sandbox.gpgv_runs(), [""; 0]);
 		// the gpgv of this test does call a commit signed by github once it is asked, as for the key itself
-		let github = ends_alike(GitHubKeys::CURRENT);
+		let github = ends_alike(GitHubKeys::SIGNER);
 		assert_eq!(sandbox.signatures_of(&folder, &[&alike, &github]), [Signature::Unverified, Signature::GitHub]);
 		assert_eq!(sandbox.gpgv_runs().len(), 1);
 	}
@@ -968,11 +972,11 @@ mod tests {
 		};
 		// the gpgv of this test calls both signed by github once it is asked, as the real one does with a copy
 		// of the keys from before the day on which github revoked one
-		let current = revoked("GOODSIG", GitHubKeys::CURRENT);
+		let current = revoked("GOODSIG", GitHubKeys::SIGNER);
 		let old = revoked("EXPKEYSIG", GitHubKeys::OLD);
 		// git has a letter of its own for both and names the whole key, so nothing but the rule keeps them
 		// from gpgv
-		for (commit, fingerprint) in [(&current, GitHubKeys::CURRENT), (&old, GitHubKeys::OLD)] {
+		for (commit, fingerprint) in [(&current, GitHubKeys::SIGNER), (&old, GitHubKeys::OLD)] {
 			let options = ["log", "-1", "--format=%G? %GF"];
 			let asked = Invocation::git(Effect::Reads, &folder, &options);
 			let said = sandbox.run(asked.operand(commit).expect("a hash")).output;

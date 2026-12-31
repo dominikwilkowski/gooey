@@ -1,0 +1,147 @@
+name: GitHub signing key
+
+# GitHub signs the commits that it makes itself, such as a merge on its site.
+# Gooey holds the public keys for that in assets/github-web-flow.gpg. Once a
+# week this compares them with the ones that GitHub shows online. If they
+# changed, it opens a pull request with the new file and the new fingerprints
+# in src/git/github_keys.rs. While one is open it does nothing.
+#
+# It needs no checkout, no toolchain and no action of anybody, only a few
+# requests to GitHub. That's also why it has no cache: getting one back takes
+# longer than the 3 KB that it would save.
+#
+# It needs the setting "Allow GitHub Actions to create and approve pull
+# requests", under Actions, General in the settings of the repository.
+
+on:
+  schedule:
+    # Mondays, and not on the hour, when GitHub has the most to do.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+# Nothing is allowed unless a job asks for it.
+permissions: {}
+
+concurrency:
+  group: github-key
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Compare the keys
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      # Making the branch with the new keys.
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      KEYS: assets/github-web-flow.gpg
+      CODE: src/git/github_keys.rs
+      BRANCH: github-signing-key
+    steps:
+      - name: Look for an open pull request
+        id: open
+        run: |
+          # Anybody can name a branch of a fork like this one, so only those of
+          # this repository count.
+          url=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[]
+            | select(.head.repo.full_name == env.REPO and (.head.ref | startswith(env.BRANCH + "-")))
+            | .html_url')
+          if [ -n "$url" ]; then
+            echo "::notice::Already open: $url"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compare the keys and open a pull request if they changed
+        if: steps.open.outputs.found != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          fingerprints() {
+            gpg --batch --quiet --with-colons --show-keys "$1" | awk -F: '$1 == "pub" { is_key = 1 } $1 == "fpr" && is_key { print $10; is_key = 0 }'
+          }
+
+          stored() {
+            gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/$1?ref=$GITHUB_SHA"
+          }
+          upload() {
+            base64 -w 0 < "$1" | gh api "repos/$REPO/git/blobs" -F content=@- -f encoding=base64 --jq .sha
+          }
+
+          stored "$KEYS" > ours
+          curl --fail --silent --show-error --location --retry 3 https://github.com/web-flow.gpg | gpg --batch --quiet --dearmor > theirs
+          if cmp --silent ours theirs; then
+            echo "Nothing changed"
+            exit 0
+          fi
+
+          fingerprints ours > ours.txt
+          fingerprints theirs > theirs.txt
+          if [ ! -s theirs.txt ]; then
+            echo "::error::What GitHub sent holds no key"
+            exit 1
+          fi
+
+          grep -vxFf ours.txt theirs.txt > new.txt || true
+          grep -vxFf theirs.txt ours.txt > gone.txt || true
+          grep -xFf ours.txt theirs.txt > same.txt || true
+
+          # New keys go to the front of CURRENT, and the ones that are gone
+          # leave it. Everything else about them is for a person to decide.
+          stored "$CODE" > code.rs
+          line="const CURRENT: &'static \[&'static str\] = &\["
+          if [ "$(grep -c "$line" code.rs)" != 1 ]; then
+            echo "::error::$CODE has no line with the current keys that this workflow knows"
+            exit 1
+          fi
+          grep "$line" code.rs | grep -oE '[0-9A-F]{40,}' | grep -vxFf gone.txt > kept.txt || true
+          list=$(cat new.txt kept.txt | sed 's/.*/"&"/' | paste -s -d , - | sed 's/,/, /g')
+          sed "s/\($line\).*/\1$list];/" code.rs > new.rs
+
+          {
+            echo "The keys at https://github.com/web-flow.gpg are not the ones in \`$KEYS\` anymore. This replaces the file and updates the fingerprints in \`$CODE\`."
+            echo
+            echo "| Fingerprint | |"
+            echo "|---|---|"
+            while read -r key; do echo "| \`$key\` | **new** |"; done < new.txt
+            while read -r key; do echo "| \`$key\` | **gone** |"; done < gone.txt
+            while read -r key; do echo "| \`$key\` | same as before |"; done < same.txt
+            echo
+            echo "## Before merging"
+            echo
+            echo "- **Check that GitHub announced the change.** Whoever has a key in this file can make commits that Gooey shows as signed by GitHub."
+            if [ -s new.txt ] && [ -s kept.txt ]; then
+              echo "- **Find out why there is a new key.** This keeps the key before it in \`CURRENT\`, so its commits still show as verified. If it was replaced because it leaked, they shouldn't, as with \`OLD\`."
+            fi
+            if [ -s gone.txt ]; then
+              echo "- **A key is gone, so some tests will fail.** Commits signed with it won't show as verified anymore. If it's the one in \`OLD\`, remove it from the code. Tests that use a commit signed with it need another one."
+            fi
+            echo "- **Start the tests** with \"Approve workflows to run\" below. GitHub waits for that on a pull request that a workflow opened."
+            echo
+            echo "If you close this without merging, a new one comes with the next check on Monday."
+          } > body.md
+
+          # The branch is named after the keys and made last, so one that is
+          # already there is complete and nothing on it is ever written over.
+          branch="$BRANCH-$(sha256sum theirs | cut -c 1-12)"
+          if ! gh api "repos/$REPO/git/ref/heads/$branch" > /dev/null 2>&1; then
+            keys=$(upload theirs)
+            code=$(upload new.rs)
+            base=$(gh api "repos/$REPO/git/commits/$GITHUB_SHA" --jq .tree.sha)
+            tree=$(gh api "repos/$REPO/git/trees" -f base_tree="$base" \
+              -f "tree[][path]=$KEYS" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$keys" \
+              -f "tree[][path]=$CODE" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$code" --jq .sha)
+            commit=$(gh api "repos/$REPO/git/commits" -f message="Update the signing keys of GitHub" \
+              -f tree="$tree" -f "parents[]=$GITHUB_SHA" --jq .sha)
+            gh api "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent
+          fi
+          gh api "repos/$REPO/pulls" -f title="Update the signing keys of GitHub" \
+            -f head="$branch" -f base=main -F body=@body.md --jq .html_url
