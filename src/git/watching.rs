@@ -442,26 +442,35 @@ mod tests {
 			let (disk, told) = channel::unbounded();
 			let (changed, changes) = channel::unbounded();
 			let file = top.join("file");
+			let began = Instant::now();
 			// on a thread of its own, because the tests beside this one keep the shared one busy
 			let writer = thread::spawn(move || {
+				let (mut pauses, mut last) = (0, Instant::now());
 				for _ in 0..writes {
 					let event = Event::new(EventKind::Any).add_path(file.clone());
+					let now = Instant::now();
 					disk.try_send(Ok(event)).expect("somebody listens");
+					pauses += usize::from(last.elapsed() >= Watching::SETTLES);
+					last = now;
 					thread::sleep(gap);
 				}
+				pauses
 			});
 			smol::block_on(watching.listen(told, changed));
-			writer.join().expect("written");
-			iter::from_fn(|| changes.try_recv().ok()).count()
+			// a busy computer pauses the writer for so long that it settles, and each time is rightly a word more
+			let pauses = writer.join().expect("written");
+			let waits = began.elapsed().as_millis() / Watching::SHOWS_AT_LAST.as_millis();
+			let most = 1 + pauses + usize::try_from(waits).expect("a few");
+			(iter::from_fn(|| changes.try_recv().ok()).count(), most)
 		};
 		// a second of writing, which was a word for each time that it settled
-		// a busy computer can pause the writer for longer than that, so one calm run is enough
-		assert!((0..5).any(|_| words(30) == 1));
+		let (heard, most) = words(30);
+		assert!((1..=most).contains(&heard), "{heard} of {most}");
 		// and one that goes on for twice as long as anybody waits is not kept back until its end, nor heard as
 		// often as it would settle
 		let long = 2 * Watching::SHOWS_AT_LAST.as_millis() / gap.as_millis();
-		let heard = words(u32::try_from(long).expect("a few"));
-		assert!((2..=5).contains(&heard), "{heard}");
+		let (heard, most) = words(u32::try_from(long).expect("a few"));
+		assert!((2..=most).contains(&heard), "{heard} of {most}");
 	}
 
 	#[test]
