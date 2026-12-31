@@ -138,7 +138,8 @@ impl RenderOnce for ToolbarButton {
 			.role(Role::Button)
 			.aria_label(self.label)
 			// tab goes from button to button, and return or space clicks
-			.when(takes_focus, |button| button.track_focus(&focus.tab_stop(self.on_click.is_some())))
+			// they come after everything else, or all of them would be on the way to the files
+			.when(takes_focus, |button| button.track_focus(&focus.tab_index(1).tab_stop(self.on_click.is_some())))
 			.border_1()
 			.border_color(transparent_black())
 			.focus_visible(|button| button.border_color(cx.theme().ring))
@@ -3898,9 +3899,9 @@ mod tests {
 		MainWindow::until(&window, cx, |this, cx| this.undo_button(cx).is_some());
 		window.update_in(cx, |this, window, cx| this.focus.focus(window, cx));
 		cx.run_until_parked();
-		// all but the two of the stashes, as nothing has changed and nothing is put aside
-		for _ in ["Open", "Fetch", "Pull", "Push", "Merge", "Rebase", "Finder", "Terminal", "Activity", "Undo"] {
-			BarOfThree::press("tab", cx);
+		// the bar comes last, so the way back from the start leads over refresh to undo
+		for _ in ["Refresh", "Undo"] {
+			BarOfThree::press("shift-tab", cx);
 		}
 		let branches = ["branch", "--format=%(refname:short)"];
 		for left in ["main\none", "main"] {
