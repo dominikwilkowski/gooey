@@ -4,7 +4,7 @@ use {
 		App, AppContext, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
 		Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
 	},
-	gpui_component::{ActiveTheme, h_flex, v_flex},
+	gpui_component::{ActiveTheme, h_flex, link::Link, v_flex},
 };
 
 /// the window that says what this app is, which may be as silly as its name
@@ -20,7 +20,7 @@ impl AboutWindow {
 			return;
 		}
 		let options = WindowOptions {
-			window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(440.), px(330.)), cx))),
+			window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(440.), px(265.)), cx))),
 			titlebar: Some(TitlebarOptions { appears_transparent: true, ..TitlebarOptions::default() }),
 			is_resizable: false,
 			is_minimizable: false,
@@ -56,8 +56,14 @@ impl Render for AboutWindow {
 			.border_color(theme.border)
 			.bg(theme.muted)
 			.text_center()
-			.child("It's how you say GUI out loud. That's the whole joke.")
-			.child("We'd like to thank our Beta Tester. There's only one, who also files all the bugs.")
+			.child("The gooey GUI for git and jj")
+			.child(
+				h_flex().gap_1().child("Report bugs in").child(
+					Link::new("repository")
+						.href(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"))
+						.child(env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/")),
+				),
+			)
 			.child(
 				div().text_xs().text_color(theme.muted_foreground).child(concat!("Released under ", env!("CARGO_PKG_LICENSE"))),
 			);
