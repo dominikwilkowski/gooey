@@ -122,7 +122,7 @@ impl Burst {
 	fn icon(&self) -> IconName {
 		match self.subject {
 			Subject::Details(_) => IconName::GitCommitHorizontal,
-			Subject::Repository(_) => IconName::FolderGit,
+			Subject::Repository(_) => IconName::FolderGit2,
 			Subject::Settings => IconName::Settings,
 			Subject::GitHub => IconName::Github,
 			Subject::Images => IconName::Image,

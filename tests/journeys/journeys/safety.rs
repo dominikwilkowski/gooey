@@ -211,8 +211,8 @@ impl Journey {
 					app.click(Words::FETCH_IN_BAR)?;
 					app.click("Fetch")?;
 					app.must_say("Fetching origin")?;
-					// the push stands above it
-					app.click("Stop#2")?;
+					// it is the newest, so it stands above the push
+					app.click("Stop#1")?;
 					app.must_not_say("Fetching origin")?;
 					app.let_go()
 				})
