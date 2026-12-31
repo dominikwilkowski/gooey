@@ -54,7 +54,7 @@ use {
 		AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
 		IntoElement, ListSizingBehavior, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Pixels, Render,
 		RenderOnce, Role, SharedString, Stateful, Styled, Subscription, Task, Text, Window, div, prelude::*, px, rgb, size,
-		white,
+		transparent_black, white,
 	},
 	gpui_base::{ScrollBounce, TextSelection},
 	gpui_component::{
@@ -127,18 +127,27 @@ impl ToolbarButton {
 }
 
 impl RenderOnce for ToolbarButton {
-	fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+	fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+		let focus = window.use_keyed_state(self.label, cx, |_, cx| cx.focus_handle()).read(cx).clone();
+		// undo rests while it works, and a button that let go of the focus then would send the keyboard back to the
+		// start of the bar
+		let takes_focus = self.on_click.is_some() || focus.is_focused(window);
 		let button = v_flex()
 			.id(self.label)
 			.debug_selector(|| format!("toolbar {}", self.label))
 			.role(Role::Button)
 			.aria_label(self.label)
+			// tab goes from button to button, and return or space clicks
+			.when(takes_focus, |button| button.track_focus(&focus.tab_stop(self.on_click.is_some())))
+			.border_1()
+			.border_color(transparent_black())
+			.focus_visible(|button| button.border_color(cx.theme().ring))
 			.items_center()
 			.justify_center()
 			.gap_0p5()
 			// as wide as its name, so that the names stand evenly, and never less than that
 			.flex_none()
-			.px(px(3.))
+			.px(px(2.))
 			.h(px(40.))
 			.rounded_md()
 			.text_xs()
@@ -1898,10 +1907,10 @@ mod tests {
 			},
 		},
 		gpui::{
-			AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-			Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem, ParentElement, Pixels, Point, Render,
-			StatefulInteractiveElement, Styled, SystemNotificationResponse, TestAppContext, TestDispatcher,
-			VisualTestContext, WeakEntity, Window, div, point, px, size,
+			AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
+			IntoElement, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
+			ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, SystemNotificationResponse,
+			TestAppContext, TestDispatcher, VisualTestContext, WeakEntity, Window, div, point, px, size,
 		},
 		gpui_base::TextSelection,
 		gpui_component::{
@@ -3819,6 +3828,91 @@ mod tests {
 		let beside = cx.update(|window, _| window.viewport_size());
 		double_click(point(beside.width - px(5.), beside.height - px(5.)), cx);
 		assert_eq!((button.get(), around.get()), (2, 2));
+	}
+
+	/// a bar of three buttons that say when they are clicked, of which the second has nothing to do, and the third
+	/// has nothing to do anymore after one click
+	struct BarOfThree {
+		focus: FocusHandle,
+		clicked: Rc<RefCell<Vec<&'static str>>>,
+	}
+
+	impl BarOfThree {
+		/// a key that goes down and comes up again
+		fn press(key: &'static str, cx: &mut VisualTestContext) {
+			cx.simulate_keystrokes(key);
+			cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse(key).expect("a key") });
+			cx.run_until_parked();
+		}
+	}
+
+	impl Render for BarOfThree {
+		fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+			let buttons = ["Open", "Push", "Undo"].map(|label| {
+				let clicked = Rc::clone(&self.clicked);
+				let button = ToolbarButton::new(label, IconName::Undo2, move |_, window, _| {
+					clicked.borrow_mut().push(label);
+					window.refresh();
+				});
+				button.enabled(label == "Open" || label == "Undo" && !self.clicked.borrow().contains(&label))
+			});
+			div().size_full().track_focus(&self.focus).children(buttons)
+		}
+	}
+
+	#[test]
+	fn toolbar_button_test_tab_goes_past_a_dimmed_one_and_one_that_its_click_dimmed_keeps_its_place() {
+		let clicked = Rc::new(RefCell::new(Vec::new()));
+		let mut app = TestAppContext::single();
+		app.update(gpui_component::init);
+		let (_, cx) = app.add_window_view(|window, cx| {
+			let focus = cx.focus_handle();
+			focus.focus(window, cx);
+			let bar = BarOfThree { focus, clicked: Rc::clone(&clicked) };
+			Root::new(cx.new(|_| bar), window, cx)
+		});
+		cx.run_until_parked();
+		// the last key but one is for a button that has nothing to do anymore
+		for key in ["tab", "space", "tab", "enter", "enter", "shift-tab", "enter"] {
+			BarOfThree::press(key, cx);
+		}
+		assert_eq!(clicked.take(), ["Open", "Undo", "Open"]);
+	}
+
+	#[test]
+	fn toolbar_test_keyboard_reaches_undo_and_takes_back_one_action_after_the_other_from_there() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("by keyboard", &[("file", b"1\n")]);
+		for name in ["one", "two"] {
+			let branch = Action::CreateBranch(NewBranch {
+				name: OsString::from(name),
+				start: OsString::from("main"),
+				tracks: false,
+				checks_out: false,
+			});
+			sandbox.apply(&folder, branch).expect("a branch");
+		}
+		let mut app = TestAppContext::single();
+		let (window, mut cx) = MainWindow::opened(&sandbox, &folder, &mut app);
+		let cx = &mut cx;
+		MainWindow::until(&window, cx, |this, cx| this.undo_button(cx).is_some());
+		window.update_in(cx, |this, window, cx| this.focus.focus(window, cx));
+		cx.run_until_parked();
+		// all but the two of the stashes, as nothing has changed and nothing is put aside
+		for _ in ["Open", "Fetch", "Pull", "Push", "Merge", "Rebase", "Finder", "Terminal", "Activity", "Undo"] {
+			BarOfThree::press("tab", cx);
+		}
+		let branches = ["branch", "--format=%(refname:short)"];
+		for left in ["main\none", "main"] {
+			BarOfThree::press("space", cx);
+			MainWindow::until(&window, cx, |this, cx| {
+				let is_done = left == "main" || this.undo_button(cx).is_some();
+				is_done && sandbox.text(&folder, &branches) == left
+			});
+		}
+		// and a shortcut still arrives, though the button has nothing left to take back
+		cx.simulate_keystrokes("cmd-2");
+		window.read_with(cx, |this, _| assert_eq!(this.section, Section::History));
 	}
 
 	/// a bar with a search field in it, which counts the double clicks that are its own
