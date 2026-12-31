@@ -46,10 +46,11 @@ cargo test --test journeys
 
 - drives the real app headless in a temporary folder
 - all of it takes about half an hour
-- run specific one via `cargo test --test journeys -- "merge in conflict"` or multiple with `cargo test --test journeys -- "push" "push with SHA-256"`
 
 ```sh
-cargo clippy --test journeys -- -D warnings
+cargo test --test journeys -- "push"                                  # run a single journey
+cargo test --test journeys -- "push with SHA-256"                     # some journeys have a sha-256 version of it
+cargo test --test journeys -- "merge in conflict" "push with SHA-256" # run multiple
 ```
 
 _(The tests create temporary repositories and a temporary home folder, one whole run writes several gigabytes of temporary files)_
