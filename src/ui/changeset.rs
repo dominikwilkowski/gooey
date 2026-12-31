@@ -444,7 +444,9 @@ impl Changeset {
 		if let Some(tree) = &self.tree {
 			tree.update(cx, |tree, cx| tree.show(Some(commit.clone()), None, cx));
 		}
+		Session::ask_again(&self.session, cx);
 		let repository = self.session.read(cx).details.clone();
+		let details = repository.clone();
 		let images = cx.new(|_| MessageImages::new(repository.clone()));
 		let (asked, of_stashes) = (OsString::from(&commit), self.of_stashes);
 		let reading = cx.spawn(async move |this, cx| {
@@ -463,7 +465,7 @@ impl Changeset {
 				}
 				Ok::<_, GitError>(content)
 			};
-			let content = cx.background_spawn(read).await;
+			let content = cx.background_spawn(details.until_stopped(read)).await.unwrap_or(Err(GitError::Stopped));
 			// the view may be gone by the time git answers
 			this
 				.update(cx, |this, cx| {
@@ -1135,6 +1137,10 @@ impl Render for Changeset {
 		}
 		match &shown.content {
 			Loaded::Loading => pane.child(message(String::from("Loading the commit\u{2026}"), theme.muted_foreground)),
+			// nothing was changed by reading, so the words for a change that was stopped would be wrong
+			Loaded::Failed(GitError::Stopped) => {
+				pane.child(message(String::from("Stopped. Click the commit again to load it."), theme.muted_foreground))
+			}
 			Loaded::Failed(error) => pane.child(message(error.to_string(), theme.danger)),
 			Loaded::Ready(content) => {
 				let all = match shown.shows_all {
@@ -2850,13 +2856,15 @@ mod tests {
 	}
 
 	impl Changeset {
+		/// whether git said everything about the commit that shows
+		pub fn is_read(&self) -> bool {
+			self.shown.as_ref().is_some_and(|shown| shown.content.ready().is_some())
+		}
+
 		/// waits until something with an image is selected, and tries whether the image is let go with the view
 		fn lets_go_of_images(view: &Entity<Self>, cx: &mut VisualTestContext, hide: impl FnOnce(&mut Window, &mut App)) {
 			let began = Instant::now();
-			while !view.read_with(cx, |view, _| {
-				let shown = view.shown.as_ref();
-				shown.is_some_and(|shown| shown.content.ready().is_some())
-			}) {
+			while !view.read_with(cx, |view, _| view.is_read()) {
 				assert!(began.elapsed() < Duration::from_secs(20), "no commit was read");
 				cx.run_until_parked();
 				thread::sleep(Duration::from_millis(5));

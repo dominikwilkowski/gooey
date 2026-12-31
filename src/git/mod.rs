@@ -1183,6 +1183,14 @@ impl Repository {
 		Self { runner: Arc::new(self.runner.for_details(&self.folder)), ..self.clone() }
 	}
 
+	/// does something for the details of a commit, with no answer where i call them off
+	pub(crate) fn until_stopped<Working: Future>(
+		&self,
+		working: Working,
+	) -> impl Future<Output = Option<Working::Output>> + use<Working> {
+		self.runner.until_stopped(working)
+	}
+
 	/// the picture that stands at an address, and nothing where there is none or it can't be had now
 	pub async fn avatar(&self, address: &str) -> Option<Vec<u8>> {
 		self.runner.avatar(&self.folder, address).await

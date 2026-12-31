@@ -139,6 +139,14 @@ impl Burst {
 		}
 	}
 
+	/// a view without the rest of its details is still a view, while anything else would be left half empty
+	fn stops(&self) -> Stops {
+		match self.subject {
+			Subject::Details(_) => Stops::AtOnce,
+			Subject::Repository(_) | Subject::Settings | Subject::GitHub | Subject::Images => Stops::Never,
+		}
+	}
+
 	/// one command that takes long goes by its name, and many short ones by what they are for
 	fn words(&self, now: Instant) -> String {
 		let mut runs = self.runs.iter();
@@ -163,6 +171,8 @@ pub struct Activities {
 	bursts: Vec<Burst>,
 	/// how many there were, which numbers them
 	tickets: u64,
+	/// the one whose commands show here, for calling off what has no work of its own
+	watched: Option<Runner>,
 }
 
 impl Global for Activities {}
@@ -267,6 +277,7 @@ impl Activities {
 	/// shows whatever a runner and its copies run without a line of its own, once it takes a while
 	pub fn watch(runner: &Runner, cx: &mut App) {
 		let reports = runner.reports();
+		cx.default_global::<Self>().watched = Some(runner.clone());
 		cx.spawn(async move |cx| {
 			while let Ok(report) = reports.recv().await {
 				cx.update(|cx| Self::hear(report, cx));
@@ -277,7 +288,7 @@ impl Activities {
 
 	fn hear(report: Report, cx: &mut App) {
 		let now = cx.background_executor().now();
-		let bursts = &mut cx.default_global::<Self>().bursts;
+		let Self { bursts, all, .. } = cx.default_global::<Self>();
 		let (subject, wait) = match report {
 			Report::Began(command) => {
 				let subject = command.subject.clone();
@@ -290,6 +301,11 @@ impl Activities {
 				};
 				burst.quiet_since = None;
 				burst.runs.push((command, now));
+				// what begins after i stopped the ones before it can be stopped as well
+				let key = burst.key();
+				if let Some(line) = all.iter_mut().find(|activity| activity.key == key) {
+					line.is_stopped = false;
+				}
 				(subject, Burst::SHOWS_AFTER)
 			}
 			Report::Ended(number) => {
@@ -353,7 +369,7 @@ impl Activities {
 					since: burst.since,
 					explain: None,
 					folder: burst.folder(),
-					stops: Stops::Never,
+					stops: burst.stops(),
 					is_stopped: false,
 					stop: channel::bounded(1).0,
 					ended: channel::bounded(1).1,
@@ -382,14 +398,19 @@ impl Activities {
 
 	/// calls off what runs under this name
 	pub fn stop(key: &str, cx: &mut App) {
-		Self::change(
+		let folder = Self::change(
 			cx,
 			|activity| activity.key == key && activity.can_stop(),
 			|activity| {
 				activity.stop.try_send(()).ok();
 				activity.is_stopped = true;
+				activity.folder.clone()
 			},
 		);
+		// only what the app runs by itself has a folder, and nobody waits there for the word above
+		if let (Some(folder), Some(runner)) = (folder.flatten(), &cx.default_global::<Self>().watched) {
+			runner.stop_details(&folder);
+		}
 	}
 
 	/// whether i called off what goes on under this name, or did a moment ago
@@ -432,7 +453,7 @@ impl Activities {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Activities, Burst, Job, Standing, Stops, Work},
+		super::{Activities, Activity, Burst, Job, Standing, Stops, Work},
 		crate::{
 			command::{Effect, Invocation, Report, Reported, Runner, Subject},
 			sandbox::Sandbox,
@@ -440,7 +461,13 @@ mod tests {
 		gpui::{Task, TestAppContext},
 		gpui_kit_assets::IconName,
 		smol::{channel, future},
-		std::{fs, path::PathBuf, sync::Arc, thread, time::Duration},
+		std::{
+			fs,
+			path::{Path, PathBuf},
+			sync::Arc,
+			thread,
+			time::Duration,
+		},
 	};
 
 	impl Work {
@@ -671,6 +698,27 @@ mod tests {
 		assert_eq!(Activities::words_after(&mut cx, 1000), both);
 		Activities::hears(&mut cx, 3, None);
 		assert_eq!(Activities::words_after(&mut cx, 150), ["Running git blame"]);
+	}
+
+	#[test]
+	fn stop_test_details_that_i_stopped_can_be_stopped_again_once_more_of_them_begin() {
+		let sandbox = Sandbox::new();
+		let mut cx = TestAppContext::single();
+		cx.update(|cx| Activities::watch(sandbox.runner(), cx));
+		let can_stop = |cx: &mut TestAppContext| cx.update(|cx| Activities::all(cx).iter().any(Activity::can_stop));
+		let details = sandbox.runner().for_details(Path::new("/repository"));
+		let hangs = details.until_stopped(future::pending::<()>());
+		Activities::hears(&mut cx, 1, Some((Burst::details(), "curl")));
+		assert_eq!(Activities::words_after(&mut cx, 500), ["Getting details about the commit"]);
+		assert!(can_stop(&mut cx));
+		cx.update(|cx| Activities::stop("details /repository", cx));
+		assert_eq!(smol::block_on(hangs), None);
+		assert!(!can_stop(&mut cx));
+		Activities::hears(&mut cx, 2, Some((Burst::details(), "curl")));
+		assert!(can_stop(&mut cx));
+		Activities::hears(&mut cx, 1, None);
+		Activities::hears(&mut cx, 2, None);
+		assert!(Activities::words_after(&mut cx, 150).is_empty());
 	}
 
 	#[test]

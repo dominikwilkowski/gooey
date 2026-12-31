@@ -1,5 +1,8 @@
 use {
-	super::{ActivityLog, Effect, Invocation, LogError, Program, Report, report::Told},
+	super::{
+		ActivityLog, Effect, Invocation, LogError, Program, Report,
+		report::{Told, UntilStopped},
+	},
 	crate::settings::UndoKept,
 	nix::sys::signal::SigSet,
 	rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group},
@@ -21,7 +24,7 @@ use {
 		pin::pin,
 		process::{self, Output},
 		sync::{
-			Arc, OnceLock, PoisonError, RwLock,
+			Arc, Mutex, OnceLock, PoisonError, RwLock,
 			atomic::{AtomicU64, Ordering},
 		},
 		thread,
@@ -153,6 +156,7 @@ pub struct Runner {
 	/// where every copy says what it runs, once somebody listens
 	pub(super) reports: Arc<OnceLock<Sender<Report>>>,
 	pub(super) told: Told,
+	pub(super) details: Arc<Mutex<UntilStopped>>,
 	#[cfg(test)]
 	confined_to: PathBuf,
 }
@@ -234,6 +238,7 @@ impl Runner {
 			undo_kept: Arc::new(AtomicU64::new(UndoKept::default().duration().as_secs())),
 			reports: Arc::default(),
 			told: Told::ByTheRunner,
+			details: Arc::default(),
 			#[cfg(test)]
 			confined_to: PathBuf::new(),
 		};

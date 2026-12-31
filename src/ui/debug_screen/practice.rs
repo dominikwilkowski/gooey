@@ -378,13 +378,29 @@ impl Bench {
 		self.write("ignored.log", "nobody sees this\n")
 	}
 
+	/// who wrote a commit of a long history, where a few people write half of it and many others the rest
+	/// each of them is a picture that github is asked for, so there are enough to wait for and far fewer than commits
+	fn author(commit: usize) -> String {
+		const REGULARS: [&str; 3] = ["Debra Bugg", "Patch Adams", "Mo Dem"];
+		const FIRST: [&str; 15] = [
+			"Ada", "Bo", "Cleo", "Dev", "Edda", "Finn", "Gita", "Hugo", "Ines", "Jun", "Kai", "Lena", "Milo", "Nora", "Otis",
+		];
+		const LAST: [&str; 10] =
+			["Branch", "Cherry", "Fork", "Hook", "Merge", "Patch", "Rebase", "Stash", "Tagg", "Woodtree"];
+		let turn = commit / 2;
+		match commit % 2 {
+			0 => String::from(REGULARS[turn % REGULARS.len()]),
+			_ => format!("{} {}", FIRST[turn % FIRST.len()], LAST[turn / FIRST.len() % LAST.len()]),
+		}
+	}
+
 	async fn long_history(&self) -> Result<(), GitError> {
 		const COMMITS: usize = 3_000;
 		let mut stream = String::new();
 		for commit in 1..=COMMITS {
 			let (words, day) = (format!("Commit number {commit}"), 1_700_000_000 + commit * 9_000);
-			// each email is a picture that github is asked for
-			let (author, email) = [("Debra Bugg", "debra"), ("Patch Adams", "patch"), ("Mo Dem", "mo")][commit % 3];
+			let author = Self::author(commit);
+			let email = author.to_lowercase().replace(' ', ".");
 			stream.push_str(&format!(
 				"commit refs/heads/main\nmark :{commit}\ncommitter {author} <{email}@example.com> {day} +0100\ndata {}\n{words}\n",
 				words.len()
@@ -490,7 +506,7 @@ mod tests {
 			ui::image_heading::ImageHeading,
 		},
 		gpui::ImageFormat,
-		std::{fs, sync::Arc},
+		std::{collections::BTreeSet, fs, sync::Arc},
 	};
 
 	#[test]
@@ -522,6 +538,12 @@ mod tests {
 			let asks = matches!(smol::block_on(repository.check_programs()), Err(GitError::NamesPrograms(_)));
 			assert_eq!(asks, practice == Practice::Programs, "{practice:?}");
 		}
+	}
+
+	#[test]
+	fn author_test_long_history_has_many_people_in_it_and_far_fewer_than_commits() {
+		let authors = (1..=3_000).map(Bench::author).collect::<BTreeSet<_>>();
+		assert_eq!(authors.len(), 153);
 	}
 
 	#[test]

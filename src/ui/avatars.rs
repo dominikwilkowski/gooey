@@ -18,6 +18,8 @@ use {
 pub(super) struct Avatars {
 	/// by the address that a picture comes from, with nothing where it is on its way or can't be had
 	known: HashMap<String, Option<Arc<RenderImage>>>,
+	/// the addresses of those that i called off
+	stopped: Vec<String>,
 }
 
 impl Global for Avatars {}
@@ -73,26 +75,37 @@ impl Avatars {
 		if let Some(image) = known.and_then(|avatars| avatars.known.get(&address)) {
 			return image.clone();
 		}
-		let (repository, renderer) = (repository.clone(), cx.svg_renderer());
+		let (asking, renderer) = (repository.clone(), cx.svg_renderer());
 		let asked = address.clone();
-		let image = cx.background_spawn(async move {
-			let bytes = repository.avatar(&asked).await?;
+		let image = cx.background_spawn(repository.until_stopped(async move {
+			let bytes = asking.avatar(&asked).await?;
 			let left = AtomicU64::new(Self::PIXELS);
 			let format = MessageImages::format(&bytes)?;
-			MessageImages::decode(&repository, format, bytes, renderer, &left).await
-		});
+			MessageImages::decode(&asking, format, bytes, renderer, &left).await
+		}));
 		let avatars = cx.default_global::<Self>();
 		avatars.known.insert(address.clone(), None);
-		cx.spawn(async move |cx| {
-			if let Some(image) = image.await {
-				cx.update(|cx| {
-					let avatars = cx.default_global::<Self>();
-					avatars.known.insert(address, Some(image));
-				});
-			}
+		cx.spawn(async move |cx| match image.await {
+			Some(Some(image)) => cx.update(|cx| {
+				let avatars = cx.default_global::<Self>();
+				avatars.known.insert(address, Some(image));
+			}),
+			Some(None) => {}
+			None => cx.update(|cx| cx.default_global::<Self>().stopped.push(address)),
 		})
 		.detach();
 		None
+	}
+
+	/// has the pictures that i called off fetched when they are next drawn
+	pub fn ask_again(cx: &mut App) {
+		// whoever shows pictures is drawn again after every change
+		if cx.try_global::<Self>().is_some_and(|avatars| !avatars.stopped.is_empty()) {
+			let Self { known, stopped } = cx.default_global::<Self>();
+			for address in stopped.drain(..) {
+				known.remove(&address);
+			}
+		}
 	}
 
 	/// the picture of a person as a square of this size, and a plain figure as long as there is none
@@ -130,10 +143,11 @@ mod tests {
 			sandbox::Sandbox,
 			ui::{
 				history::History,
+				preferences::Preferences,
 				session::{Loaded, Session},
 			},
 		},
-		gpui::{AppContext, TestAppContext, VisualTestContext},
+		gpui::{AppContext, TestAppContext, VisualTestContext, px, size},
 		std::{
 			collections::HashMap,
 			ffi::{OsStr, OsString},
@@ -255,6 +269,43 @@ esac"#,
 		// the next start asks for none of them again
 		fs::remove_file(sandbox.root().join("curl")).expect("removed");
 		Avatars::check(&sandbox, &folder, &expected);
+	}
+
+	#[test]
+	fn ask_again_test_pictures_that_i_called_off_come_back_with_a_scroll_and_not_with_every_drawing() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.repository("many people");
+		for number in 0..20 {
+			let commit = Invocation::git(Effect::Writes, &folder, &["commit", "--quiet", "--allow-empty"]);
+			let commit = commit
+				.option("--author", format!("a <{number}+a@users.noreply.github.com>"))
+				.option("--message", number.to_string());
+			assert!(sandbox.run(commit).succeeded());
+		}
+		sandbox.set_curl(&Sandbox::waits_while(":"));
+		let mut app = TestAppContext::single();
+		let (history, mut cx) = History::in_window(&sandbox, &folder, &mut app);
+		let requests = |cx: &mut VisualTestContext| Avatars::asked(&sandbox, cx).len();
+		let stopped = |cx: &mut VisualTestContext| {
+			cx.run_until_parked();
+			cx.update(|_, cx| cx.try_global::<Avatars>().map_or(0, |avatars| avatars.stopped.len()))
+		};
+		// a commit that was stopped too would be read again with the next refresh, which counts as asking again
+		Preferences::until(&mut cx, |cx| history.read_with(cx, |history, cx| history.changeset().read(cx).is_read()));
+		// the others wait until one of the first is through
+		Preferences::until(&mut cx, |cx| requests(cx) == 4);
+		sandbox.runner().stop_details(&folder);
+		Preferences::until(&mut cx, |cx| stopped(cx) > 4);
+		for _ in 0..5 {
+			history.update(&mut cx, |_, cx| cx.notify());
+			cx.run_until_parked();
+			thread::sleep(Duration::from_millis(20));
+		}
+		assert_eq!(requests(&mut cx), 4);
+		// fewer rows are in sight, as after a scroll other ones are
+		cx.simulate_resize(size(px(1000.), px(400.)));
+		Preferences::until(&mut cx, |cx| requests(cx) == 8);
+		assert_eq!(stopped(&mut cx), 0);
 	}
 
 	#[test]

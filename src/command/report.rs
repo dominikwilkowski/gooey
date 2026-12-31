@@ -1,9 +1,16 @@
 use {
 	super::{Invocation, Program, Runner},
-	smol::channel::{self, Receiver, Sender},
+	smol::{
+		channel::{self, Receiver, Sender},
+		future,
+	},
 	std::{
+		collections::HashMap,
 		path::{Path, PathBuf},
-		sync::atomic::{AtomicU64, Ordering},
+		sync::{
+			PoisonError,
+			atomic::{AtomicU64, Ordering},
+		},
 	},
 };
 
@@ -49,6 +56,9 @@ pub(super) enum Told {
 	Elsewhere,
 }
 
+/// for the folder of each repository what closes once i call off the details of its commits
+pub(super) type UntilStopped = HashMap<PathBuf, (Sender<()>, Receiver<()>)>;
+
 /// says that a command has ended as soon as it goes, which it also does with a command that is called off
 pub(super) struct Reporting {
 	number: u64,
@@ -79,6 +89,39 @@ impl Runner {
 	/// the same runner, for what shows of a commit of the repository in this folder
 	pub(crate) fn for_details(&self, folder: &Path) -> Self {
 		self.telling(Told::AsDetails(folder.to_path_buf()))
+	}
+
+	/// does something for the details of a commit that ends as soon as i call them off, and has no answer then
+	/// what still waits for its turn ends too, or the next ones would begin in the place of those that were stopped
+	/// letting go of the work ends every program that it runs, but gh, which is not told to end
+	pub(crate) fn until_stopped<Working: Future>(
+		&self,
+		working: Working,
+	) -> impl Future<Output = Option<Working::Output>> + use<Working> {
+		let stopped = match &self.told {
+			Told::AsDetails(folder) => {
+				let mut details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
+				let (_, stopped) = details.entry(folder.clone()).or_insert_with(|| channel::bounded(1));
+				Some(stopped.clone())
+			}
+			Told::ByTheRunner | Told::Elsewhere => None,
+		};
+		async move {
+			let Some(stopped) = stopped else {
+				return Some(working.await);
+			};
+			let is_over = async {
+				stopped.recv().await.ok();
+				None
+			};
+			future::or(is_over, async { Some(working.await) }).await
+		}
+	}
+
+	/// calls off whatever is on its way for the details of the commits in this folder, and nothing that begins later
+	pub(crate) fn stop_details(&self, folder: &Path) {
+		// nothing is ever sent, and what waits hears that nobody could anymore
+		self.details.lock().unwrap_or_else(PoisonError::into_inner).remove(folder);
 	}
 
 	/// says that a command begins, unless something else does or nobody listens
@@ -224,6 +267,25 @@ mod tests {
 			("ui/session.rs", 2),
 		];
 		assert_eq!(quiet, shown.map(|(name, times)| (String::from(name), times)));
+	}
+
+	#[test]
+	fn until_stopped_test_only_what_is_on_its_way_for_the_commits_of_that_folder_ends() {
+		let sandbox = Sandbox::new();
+		let runner = sandbox.runner();
+		let (here, there) = (Path::new("/here"), Path::new("/there"));
+		let hangs = |runner: &Runner| runner.until_stopped(future::pending::<()>());
+		let ended = hangs(&runner.for_details(here));
+		let others = [hangs(&runner.for_details(there)), hangs(runner), hangs(&runner.for_details(here).told_elsewhere())];
+		// another copy of the runner is as good as the one that it began with
+		runner.for_details(there).stop_details(here);
+		let later = hangs(&runner.for_details(here));
+		assert_eq!(smol::block_on(ended), None);
+		for (number, goes_on) in others.into_iter().chain([later]).enumerate() {
+			assert_eq!(smol::block_on(future::poll_once(goes_on)), None, "{number}");
+		}
+		let done = runner.for_details(here).until_stopped(future::ready(7));
+		assert_eq!(smol::block_on(done), Some(7));
 	}
 
 	#[test]

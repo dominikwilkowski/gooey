@@ -455,6 +455,8 @@ pub struct History {
 	kind: Kind,
 	words: Entity<InputState>,
 	scroll: UniformListScrollHandle,
+	/// the rows that were drawn last
+	in_sight: Range<usize>,
 	split: Entity<ResizableState>,
 	/// the arrow keys only walk the list while it has the focus, so that they still move the cursor in the search field
 	focus: FocusHandle,
@@ -497,6 +499,7 @@ impl History {
 			kind: Kind::Message,
 			words,
 			scroll: UniformListScrollHandle::new(),
+			in_sight: 0..0,
 			split: cx.new(|_| ResizableState::default()),
 			focus: cx.focus_handle(),
 			visible: false,
@@ -1003,6 +1006,11 @@ impl History {
 				let commits = commits.skip(range.start).take(range.len());
 				// a list draws its first row alone to measure it, also where that one is out of sight
 				if range.len() > 1 || this.commits.len() == 1 {
+					// what i called off comes back once i scroll, and not with whatever else draws the rows again
+					if this.in_sight != range {
+						this.in_sight = range.clone();
+						Session::ask_again(&this.session, cx);
+					}
 					let in_sight = commits.clone().map(|(_, listed)| &listed.commit.hash);
 					let signatures = this.session.read(cx).signatures.clone();
 					signatures.update(cx, |signatures, cx| signatures.look_at(in_sight, cx));

@@ -31,6 +31,8 @@ pub struct Signatures {
 	/// one check at a time, because each starts a program for every commit that is signed
 	checking: Option<Task<()>>,
 	reasons: HashMap<String, Reason>,
+	/// the commits whose check i called off
+	stopped: Vec<String>,
 }
 
 impl Signatures {
@@ -38,7 +40,14 @@ impl Signatures {
 		cx.new(|cx| {
 			// another key can count now
 			cx.observe_global::<OwnSettingsChanged>(Self::forget).detach();
-			Self { repository, known: HashMap::new(), wanted: Vec::new(), checking: None, reasons: HashMap::new() }
+			Self {
+				repository,
+				known: HashMap::new(),
+				wanted: Vec::new(),
+				checking: None,
+				reasons: HashMap::new(),
+				stopped: Vec::new(),
+			}
 		})
 	}
 
@@ -49,7 +58,17 @@ impl Signatures {
 		self.wanted.clear();
 		self.checking = None;
 		self.reasons.clear();
+		self.stopped.clear();
 		cx.notify();
+	}
+
+	/// has the checks that i called off done when they are next drawn
+	pub fn ask_again(&mut self, cx: &mut Context<Self>) {
+		for commit in self.stopped.drain(..) {
+			self.known.remove(&commit);
+			self.reasons.remove(&commit);
+			cx.notify();
+		}
 	}
 
 	/// asks away from the window about the commits that are in sight, as far as nobody asked before
@@ -70,22 +89,27 @@ impl Signatures {
 	}
 
 	/// asks git about the commits that are wanted, and nothing where none are
-	fn check(&self, cx: &Context<Self>) -> Option<Task<(Vec<String>, Checked)>> {
+	fn check(&self, cx: &Context<Self>) -> Option<Task<(Vec<String>, Option<Checked>)>> {
 		if self.wanted.is_empty() {
 			return None;
 		}
 		let (repository, asked) = (self.repository.clone(), self.wanted.clone());
 		Some(cx.background_spawn(async move {
-			let checked = repository.signatures(&asked).await;
+			let checked = repository.until_stopped(repository.signatures(&asked)).await;
 			(asked, checked)
 		}))
 	}
 
 	/// a commit that git could not say anything about is not asked about again, or it would be forever
-	fn take_in(&mut self, asked: Vec<String>, checked: Checked, cx: &mut Context<Self>) {
+	/// what i called off waits together with the rows that were next, or those would go on right away
+	fn take_in(&mut self, mut asked: Vec<String>, checked: Option<Checked>, cx: &mut Context<Self>) {
+		if checked.is_none() {
+			asked.append(&mut self.wanted);
+			self.stopped.extend_from_slice(&asked);
+		}
 		let nothing = asked.into_iter().map(|commit| (commit, None));
 		self.known.extend(nothing);
-		let checked = checked.into_iter().flatten();
+		let checked = checked.into_iter().flatten().flatten();
 		self.known.extend(checked.map(|(commit, signature)| (commit, Some(signature))));
 		// other rows can have come into sight meanwhile
 		self.wanted.retain(|commit| !self.known.contains_key(commit));
@@ -128,10 +152,14 @@ impl Signatures {
 		}
 		let (repository, commit) = (self.repository.clone(), String::from(commit));
 		let asked = commit.clone();
-		let signed = cx.background_spawn(async move { repository.signed_by(&asked).await });
+		let signed = cx.background_spawn(async move { repository.until_stopped(repository.signed_by(&asked)).await });
 		let answered = commit.clone();
 		let asking = cx.spawn(async move |this, cx| {
-			let words = match signed.await {
+			let Some(signed) = signed.await else {
+				this.update(cx, |this, _| this.stopped.push(answered)).ok();
+				return;
+			};
+			let words = match signed {
 				Ok(signed) if signed.signature == Signature::Unsigned => return,
 				Ok(signed) => [signed.to_string(), signed.key],
 				Err(error) => [format!("Couldn't be checked. {error}"), String::new()],
@@ -161,7 +189,7 @@ mod tests {
 			sandbox::Sandbox,
 			ui::{history::History, own_settings::OwnSettingsChanged, preferences::Preferences},
 		},
-		gpui::{Entity, TestAppContext, VisualTestContext},
+		gpui::{Context, Entity, TestAppContext, VisualTestContext},
 		std::{
 			fs,
 			path::{Path, PathBuf},
@@ -183,6 +211,12 @@ mod tests {
 		#[track_caller]
 		fn settle(this: &Entity<Self>, cx: &mut VisualTestContext) {
 			Preferences::until(cx, |cx| this.read_with(cx, |this, _| !this.known.is_empty() && this.wanted.is_empty()));
+		}
+
+		/// what is still to be checked once these rows were drawn
+		fn wanted(&mut self, commits: &[String], cx: &mut Context<Self>) -> Vec<String> {
+			self.look_at(commits.iter(), cx);
+			self.wanted.clone()
 		}
 
 		fn known(this: &Entity<Self>, commit: &str, cx: &VisualTestContext) -> Option<Signature> {
@@ -255,6 +289,27 @@ mod tests {
 		sandbox.configured_for_me("gpg.ssh.allowedSignersFile", sandbox.root().join("nobody"));
 		cx.update(|_, cx| cx.set_global(OwnSettingsChanged));
 		Preferences::until(&mut cx, |cx| known(&mine, cx) == Some(Signature::Unverified));
+	}
+
+	#[test]
+	fn ask_again_test_checks_that_i_called_off_wait_for_a_word_together_with_the_ones_behind_them() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("called off", &[("file", b"start\n")]);
+		let mut app = TestAppContext::single();
+		let (history, mut cx) = History::in_window(&sandbox, &folder, &mut app);
+		let signatures = History::signatures(&history, &cx);
+		Signatures::settle(&signatures, &mut cx);
+		let commits = ["1", "2"].map(|sign| sign.repeat(40));
+		signatures.update(&mut cx, |signatures, cx| {
+			// the second one came into sight while the first was checked
+			signatures.wanted = vec![commits[1].clone()];
+			signatures.take_in(vec![commits[0].clone()], None, cx);
+			for _ in 0..2 {
+				assert!(signatures.wanted(&commits, cx).is_empty());
+			}
+			signatures.ask_again(cx);
+			assert_eq!(signatures.wanted(&commits, cx), commits);
+		});
 	}
 
 	#[test]

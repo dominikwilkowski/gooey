@@ -5,6 +5,7 @@ use {
 	super::{
 		Gooey,
 		announcement::Announcement,
+		avatars::Avatars,
 		own_settings::OwnSettingsChanged,
 		question::{Answer, Question},
 		signatures::Signatures,
@@ -1316,6 +1317,13 @@ impl Session {
 			this.update(cx, |this, cx| this.forget_activity(ticket, cx)).ok();
 		})
 		.detach();
+	}
+
+	/// has what i called off about the commits in sight looked up when it is next drawn
+	pub fn ask_again(this: &Entity<Self>, cx: &mut App) {
+		Avatars::ask_again(cx);
+		let signatures = this.read(cx).signatures.clone();
+		signatures.update(cx, Signatures::ask_again);
 	}
 
 	/// takes a change that is over out of the list

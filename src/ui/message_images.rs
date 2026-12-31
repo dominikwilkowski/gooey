@@ -251,15 +251,16 @@ impl MessageImages {
 			let (repository, address) = (self.repository.clone(), address.clone());
 			let (renderer, slots) = (cx.svg_renderer(), Arc::clone(&slots));
 			let left = Arc::clone(&left);
-			let image = cx.background_spawn(async move {
+			let image = cx.background_spawn(self.repository.until_stopped(async move {
 				let _slot = slots.acquire().await;
 				let bytes = repository.download(&address).await.ok()?;
 				let format = Self::format(&bytes)?;
 				Self::decode(&repository, format, bytes, renderer, &left).await
-			});
+			}));
 			// each shows as soon as it is there, whatever a slow server does with another one
 			cx.spawn(async move |this, cx| {
-				let image = image.await;
+				// one that i called off is missing like one that failed, and the button gets both
+				let image = image.await.flatten();
 				// the commit may be gone by the time an image is there
 				this
 					.update(cx, |this, cx| {
