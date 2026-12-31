@@ -158,6 +158,13 @@ impl Render for GeneralPreferences {
 				let asks = *asks;
 				this.change(|settings| settings.lines_unasked = !asks, cx)
 			}));
+		let updates = Checkbox::new("check-for-updates")
+			.label("Check for updates once a day")
+			.checked(!settings.skips_updates)
+			.on_click(cx.listener(|this, checks: &bool, _, cx| {
+				let checks = *checks;
+				this.change(|settings| settings.skips_updates = !checks, cx)
+			}));
 		let told = |kind: Notification| {
 			Checkbox::new(SharedString::from(kind.to_string()))
 				.label(kind.to_string())
@@ -197,6 +204,7 @@ impl Render for GeneralPreferences {
 					.debug_selector(|| String::from("undo-kept")),
 			))
 			.child(Preferences::row("Working copy:", Preferences::line(asks).debug_selector(|| String::from("asks"))))
+			.child(Preferences::row("Updates:", Preferences::line(updates).debug_selector(|| String::from("updates"))))
 			.child(Preferences::row("Notifications:", Preferences::lines(notifies)))
 	}
 }

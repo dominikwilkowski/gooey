@@ -58,6 +58,7 @@ _(The tests create temporary repositories and a temporary home folder, one whole
 
 - Push a tag starting with `v` and a version to trigger `.github/workflows/release.yml`
 - Signs, staples, zips and releases the app to the release tab
+- Gooey checks for updates automatically via the GitHub releases
 
 Required secrets:
 

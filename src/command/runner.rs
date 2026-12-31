@@ -327,6 +327,7 @@ impl Runner {
 			Program::Sips => self.sips.clone(),
 			Program::Open => self.open.clone(),
 			Program::Trash => self.trash.clone(),
+			Program::Codesign | Program::Ditto => Path::new("/usr/bin").join(invocation.program.to_string()),
 			// found by its name in the folders of the command's own search path, where git finds it too, unless i chose one
 			other => {
 				let name = PathBuf::from(other.to_string());

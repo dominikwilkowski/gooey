@@ -8,3 +8,4 @@ mod sandbox;
 pub mod settings;
 pub mod ui;
 pub mod undo;
+pub mod update;

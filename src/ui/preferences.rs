@@ -539,6 +539,7 @@ mod tests {
 				("Fetch in the background:", First::Whole("interval")),
 				("Keep undo history:", First::Whole("undo-kept")),
 				("Working copy:", First::Whole("asks")),
+				("Updates:", First::Whole("updates")),
 				("Notifications:", First::Text),
 			],
 		);

@@ -247,6 +247,9 @@ pub struct Settings {
 	/// whether i ticked that i don't want to be asked again before lines of a diff are thrown away
 	#[serde(default)]
 	pub lines_unasked: bool,
+	/// whether i ticked off that the app looks for a newer version of itself
+	#[serde(default)]
+	pub skips_updates: bool,
 	/// the repositories that the app lists, and the folder that new ones go into
 	#[serde(default)]
 	pub repositories: Repositories,

@@ -69,7 +69,7 @@ mod tests {
 		super::Assets,
 		gpui::AssetSource,
 		gpui_kit_assets::IconName,
-		std::{collections::BTreeSet, fs, path::Path},
+		std::{borrow::Cow, collections::BTreeSet, fs, path::Path},
 	};
 
 	/// every icon that the code in a folder names
@@ -99,7 +99,8 @@ mod tests {
 		let missing = IconName::ALL
 			.iter()
 			.filter(|icon| named.contains(&format!("{icon:?}")))
-			.filter(|icon| !matches!(Assets.load(&icon.path()), Ok(Some(_))))
+			// one that is read from the disk is owned, and only there on the computer that built the app
+			.filter(|icon| !matches!(Assets.load(&icon.path()), Ok(Some(Cow::Borrowed(_)))))
 			.collect::<Vec<_>>();
 		assert!(missing.is_empty(), "{missing:?}");
 	}

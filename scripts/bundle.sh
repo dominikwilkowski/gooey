@@ -28,6 +28,7 @@ iconutil --convert icns --output "$app/Contents/Resources/Gooey.icns" "$iconset"
 rm -rf "$iconset"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+# an update is only installed over an app with the same identifier, so a new one would cut off every copy out there
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,7 +39,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleDisplayName</key>
 	<string>Gooey</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.gooey</string>
+	<string>com.dominikwilkowski.gooey</string>
 	<key>CFBundleExecutable</key>
 	<string>Gooey</string>
 	<key>CFBundleIconFile</key>

@@ -37,6 +37,7 @@ use {
 		stashes::Stashes,
 		tree::TreeKind,
 		undo_list::Front,
+		updates::Updates,
 		working_copy::{Picked, Remember, WorkingCopy},
 	},
 	crate::{
@@ -1120,7 +1121,7 @@ impl MainWindow {
 		let cards = repositories.and_then(|view| view.update(cx, |view, cx| view.cards(cx)));
 		let report = self.report(cx).map(IntoElement::into_any_element);
 		// what stays until i put it away is on top, so that what comes and goes keeps its place
-		let reports = warning.into_iter().chain(cards).chain(report);
+		let reports = warning.into_iter().chain(Updates::card(cx)).chain(cards).chain(report);
 		let reports = reports.collect::<Vec<_>>();
 		let foot = match (&self.open, self.section) {
 			(Some(Loaded::Ready(open)), Section::WorkingCopy) => open.working_copy.read(cx).foot(cx),
@@ -1845,9 +1846,12 @@ impl Render for MainWindow {
 				self.with_report(repositories.unwrap_or_else(|| div().into_any_element()), cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Loading)) => Self::message(String::from("Opening…"), cx).into_any_element(),
-			(Ok(_), Some(Loaded::Failed(GitError::NamesPrograms(asked)))) => self.permission(asked, cx).into_any_element(),
+			(Ok(_), Some(Loaded::Failed(GitError::NamesPrograms(asked)))) => {
+				self.with_report(self.permission(asked, cx).into_any_element(), cx).into_any_element()
+			}
 			(Ok(_), Some(Loaded::Failed(error))) => {
-				Self::message(format!("Couldn't open this folder: {error}"), cx).into_any_element()
+				let message = Self::message(format!("Couldn't open this folder: {error}"), cx);
+				self.with_report(message.into_any_element(), cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Ready(open))) if let Some(asked) = open.session.read(cx).asks_for() => {
 				self.with_report(self.permission(asked, cx).into_any_element(), cx).into_any_element()

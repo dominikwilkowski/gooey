@@ -71,6 +71,7 @@ mod tall_list;
 mod text_pane;
 mod tree;
 mod undo_list;
+mod updates;
 mod whitespace;
 mod working_copy;
 mod worktree_removal;
@@ -112,6 +113,7 @@ use {
 		sync::Arc,
 	},
 	undo_list::UndoWindow,
+	updates::Updates,
 };
 
 actions!(
@@ -119,6 +121,7 @@ actions!(
 	[
 		Quit,
 		ShowAbout,
+		CheckForUpdates,
 		ShowPreferences,
 		ManageIdentities,
 		ChooseGit,
@@ -326,6 +329,7 @@ impl Gooey {
 		[
 			Menu::new("Gooey").items([
 				MenuItem::action("About Gooey", ShowAbout),
+				MenuItem::action("Check for Updates…", CheckForUpdates),
 				MenuItem::separator(),
 				MenuItem::action("Preferences…", ShowPreferences),
 				MenuItem::separator(),
@@ -439,6 +443,7 @@ impl Gooey {
 			cx.set_global(read);
 			if let Ok(runner) = &gooey.runner {
 				GhWarning::check(Arc::clone(runner), cx);
+				Updates::begin(Arc::clone(runner), cx);
 			}
 			let clicked = gooey.clone();
 			Announcement::when_clicked(cx, move |folder, cx| clicked.show_window(Some(folder), cx));
@@ -457,6 +462,11 @@ impl Gooey {
 		cx.on_action(move |_: &Quit, cx| {
 			let gooey = quits.clone();
 			cx.defer(move |cx| Quitting::ask_and_show(&gooey, cx));
+		});
+		let updates = self.clone();
+		cx.on_action(move |_: &CheckForUpdates, cx| {
+			let gooey = updates.clone();
+			cx.defer(move |cx| Updates::ask(&gooey, cx));
 		});
 		let activity = self.clone();
 		cx.on_action(move |_: &ShowActivity, cx| {

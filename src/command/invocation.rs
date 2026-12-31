@@ -56,6 +56,9 @@ pub enum Program {
 	Open,
 	/// the one of macos that moves files to the trash
 	Trash,
+	Codesign,
+	/// the one of macos that unpacks an app without breaking its signature
+	Ditto,
 }
 
 impl Display for Program {
@@ -70,6 +73,8 @@ impl Display for Program {
 			Self::Sips => "sips",
 			Self::Open => "open",
 			Self::Trash => "trash",
+			Self::Codesign => "codesign",
+			Self::Ditto => "ditto",
 		})
 	}
 }
@@ -163,6 +168,28 @@ impl Invocation {
 		let whole = files.iter().map(|file| folder.join(file).into());
 		trash.options.extend(whole);
 		trash
+	}
+
+	/// asks what an app has to be signed as to count as the same one, by its whole path
+	pub fn signature_of(folder: &Path, app: &Path) -> Self {
+		let mut asked = Self::tool(Program::Codesign, Effect::Reads, folder, &["-d", "-r-"]);
+		asked.options.push(app.into());
+		asked
+	}
+
+	/// a command that only ends well where an app is signed as it should be and nothing in it was changed since
+	pub fn is_signed_as(folder: &Path, app: &Path, wanted: &str) -> Self {
+		let mut check = Self::tool(Program::Codesign, Effect::Reads, folder, &["--verify", "--deep", "--strict"]);
+		check = check.option("-R", wanted);
+		check.options.push(app.into());
+		check
+	}
+
+	/// a command that unpacks an archive into a folder, both by their whole path
+	pub fn unzip(folder: &Path, archive: &Path, into: &Path) -> Self {
+		let mut unzip = Self::tool(Program::Ditto, Effect::Writes, folder, &["-x", "-k"]);
+		unzip.options.extend([archive.into(), into.into()]);
+		unzip
 	}
 
 	/// asks a program that may be a git which git it is, in a folder that has no say in the answer

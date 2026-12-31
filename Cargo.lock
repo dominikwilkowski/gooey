@@ -1855,6 +1855,7 @@ dependencies = [
  "nix",
  "notify",
  "raw-window-handle",
+ "rust-embed",
  "rustix",
  "serde",
  "serde_json",

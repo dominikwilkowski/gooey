@@ -7,6 +7,7 @@ use {
 	crate::git::{Done, GitError},
 	gpui::{App, Entity, Global, InteractiveElement, IntoElement, ParentElement, Styled, Task, Text, WeakEntity, div},
 	gpui_component::{ActiveTheme, Sizable, StyledExt, button::Button, h_flex, v_flex},
+	std::path::PathBuf,
 };
 
 /// what the app does about a quit that i asked for
@@ -32,6 +33,8 @@ pub struct Quitting {
 	/// whether i said that the quit need not wait for those
 	leaves_others: bool,
 	asked: Asked,
+	/// the app that starts once this one has quit, as after an update
+	restarts: Option<PathBuf>,
 }
 
 impl Global for Quitting {}
@@ -84,7 +87,18 @@ impl Quitting {
 
 	/// quits at once where no change of mine is under way, and otherwise once the last one is over
 	fn ask(cx: &mut App) {
-		cx.default_global::<Self>().asked = Asked::Waits;
+		Self::ask_for(None, cx);
+	}
+
+	/// the same, and has the app at this place start after it, which is a newer one by then
+	pub fn ask_to_restart(app: PathBuf, cx: &mut App) {
+		Self::ask_for(Some(app), cx);
+	}
+
+	fn ask_for(restarts: Option<PathBuf>, cx: &mut App) {
+		let quitting = cx.default_global::<Self>();
+		quitting.asked = Asked::Waits;
+		quitting.restarts = restarts;
 		Self::go_on(cx);
 	}
 
@@ -106,8 +120,15 @@ impl Quitting {
 			return;
 		}
 		if Self::waits_for(cx).is_empty() {
-			cx.default_global::<Self>().asked = Asked::Quits;
-			cx.quit();
+			let quitting = cx.default_global::<Self>();
+			quitting.asked = Asked::Quits;
+			match quitting.restarts.take() {
+				Some(app) => {
+					cx.set_restart_path(app);
+					cx.restart();
+				}
+				None => cx.quit(),
+			}
 		}
 		// the notice lists other changes now, or is gone
 		cx.refresh_windows();
@@ -163,6 +184,10 @@ impl Quitting {
 		if quitting.asked != Asked::Waits {
 			return None;
 		}
+		let (says, stays, stops) = match quitting.restarts {
+			Some(_) => ("Gooey restarts as soon as this is done:", "Don't Restart", "Stop and Restart"),
+			None => ("Gooey quits as soon as this is done:", "Don't Quit", "Stop and Quit"),
+		};
 		let theme = cx.theme();
 		let lines = Self::waits_for(cx).into_iter().enumerate();
 		let lines = lines.map(|(place, line)| {
@@ -170,12 +195,12 @@ impl Quitting {
 		});
 		let stay = Button::new("do-not-quit")
 			.debug_selector(|| String::from("do not quit"))
-			.label("Don't Quit")
+			.label(stays)
 			.small()
 			.on_click(|_, _, cx| Self::call_off(cx));
 		let stop = Button::new("stop-and-quit")
 			.debug_selector(|| String::from("stop and quit"))
-			.label("Stop and Quit")
+			.label(stops)
 			.small()
 			.on_click(|_, _, cx| Self::stop(cx));
 		Some(
@@ -190,9 +215,7 @@ impl Quitting {
 					v_flex()
 						.flex_1()
 						.min_w_0()
-						.child(
-							div().font_medium().child(Text::new("quit-notice".into(), "Gooey quits as soon as this is done:".into())),
-						)
+						.child(div().font_medium().child(Text::new("quit-notice".into(), says.into())))
 						.children(lines),
 				)
 				.child(stay)
@@ -303,6 +326,29 @@ mod tests {
 		assert_eq!(Quitting::asked(&mut opened), Asked::Quits);
 		assert_eq!(Quitting::count(&sandbox, &folder), "2");
 		assert!(opened.cx.update(|cx| Quitting::notice(cx).is_none()));
+	}
+
+	#[test]
+	fn ask_to_restart_test_commit_is_made_first_and_a_quit_meanwhile_starts_nothing_again() {
+		for quits in [false, true] {
+			let sandbox = Sandbox::new();
+			let (mut opened, folder, goes_on) = Quitting::held_up(&sandbox, "restarted");
+			let commit = Quitting::commits(&sandbox, &mut opened);
+			let mut restarted = opened.cx.expect_restart();
+			let app = PathBuf::from("/Applications/Gooey.app");
+			opened.cx.update(|cx| Quitting::ask_to_restart(app.clone(), cx));
+			assert_eq!(Quitting::asked(&mut opened), Asked::Waits);
+			assert!(matches!(restarted.try_recv(), Ok(None)), "the commit is not made yet");
+			if quits {
+				opened.cx.update(Quitting::ask);
+			}
+			fs::write(goes_on, "0").expect("written");
+			assert!(matches!(opened.result(commit), Ok(Done::Committed(_))));
+			assert_eq!(Quitting::asked(&mut opened), Asked::Quits);
+			assert_eq!(Quitting::count(&sandbox, &folder), "2");
+			let started = restarted.try_recv().expect("an app that ends").and_then(|(app, _)| app);
+			assert_eq!(started, (!quits).then_some(app));
+		}
 	}
 
 	#[test]

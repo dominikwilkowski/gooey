@@ -3,6 +3,7 @@ name = "gooey"
 version = "1.0.0-beta1"
 edition = "2024"
 license = "GPL-3.0-only"
+repository = "https://github.com/dominikwilkowski/gooey"
 description = "A native macOS Git app, pronounced like GUI"
 publish = false
 
@@ -33,6 +34,9 @@ unicode-segmentation = "=1.14.0"
 futures-channel = "=0.3.34"
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 raw-window-handle = "=0.6.2"
+# puts the icons into the tests as into the app, which else read them from the folder of cargo, and github runs
+# the tests on a computer that has none
+rust-embed = { version = "=8.14.0", features = ["debug-embed"] }
 # the clock of a single thread, which measures the code and not how busy the mac is
 rustix = { version = "1", features = ["time"] }
 

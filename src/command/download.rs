@@ -7,6 +7,7 @@ use {
 		path::{Path, PathBuf},
 		process,
 		sync::atomic::{AtomicU64, Ordering},
+		time::Duration,
 	},
 };
 
@@ -39,6 +40,11 @@ impl Passage {
 
 	pub(crate) fn folder(&self) -> &Path {
 		&self.folder
+	}
+
+	/// the file that a download goes into
+	pub(crate) fn file(&self) -> PathBuf {
+		self.folder.join("file")
 	}
 
 	/// what a program wrote, unless that is nothing or too much, which is asked for first and never read
@@ -74,10 +80,22 @@ impl Runner {
 	}
 
 	/// what stands at an address of the web, where the activity log explains a failure
-	/// a download that is no longer waited for ends, and leaves nothing on the disk
 	pub async fn download(&self, folder: &Path, address: &str) -> Result<Vec<u8>, DownloadError> {
+		let download = self.fetch(folder, address, Passage::LIMIT, Duration::from_secs(30)).await?;
+		Passage::read(&download.file()).ok_or(DownloadError::Failed)
+	}
+
+	/// the same as a file, of up to so many bytes and for up to that long
+	/// a download that is no longer waited for ends, and leaves nothing on the disk
+	pub(crate) async fn fetch(
+		&self,
+		folder: &Path,
+		address: &str,
+		limit: usize,
+		patience: Duration,
+	) -> Result<Passage, DownloadError> {
 		/// only from the web, also after a redirect, without my config, a name or a password, and never for long
-		const OPTIONS: [&str; 17] = [
+		const OPTIONS: [&str; 15] = [
 			// curl only listens to this one as the first
 			"-q",
 			"--silent",
@@ -94,22 +112,20 @@ impl Runner {
 			"5",
 			"--connect-timeout",
 			"10",
-			"--max-time",
-			"30",
 		];
 		/// how curl says that nothing stands at an address, whatever the language of the system
 		const NOT_THERE: &[u8] = b"error: 404";
 		let failed = DownloadError::Failed;
 		let download = Passage::within(&self.downloads()).map_err(|_| failed)?;
-		let file = download.folder.join("file");
 		let fetch = Invocation::tool(Program::Curl, Effect::Reads, folder, &OPTIONS)
-			.option("--max-filesize", Passage::LIMIT.to_string())
-			.option("--output", &file)
+			.option("--max-time", patience.as_secs().to_string())
+			.option("--max-filesize", limit.to_string())
+			.option("--output", download.file())
 			.option("--url", address);
 		let outcome = self.run(fetch).await.map_err(|_| failed)?;
 		let says = |words: &[u8]| outcome.errors.trim_ascii_end().ends_with(words);
 		match outcome.succeeded() {
-			true => Passage::read(&file).ok_or(failed),
+			true => Ok(download),
 			false if says(NOT_THERE) => Err(DownloadError::NotThere),
 			false => Err(failed),
 		}
