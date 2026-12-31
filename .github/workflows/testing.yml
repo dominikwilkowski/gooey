@@ -1,10 +1,10 @@
 name: Tests
 
-# Checks formatting, lints with clippy and builds the tests once, then runs
-# them in parts at the same time. Runs on every push to main and on pull
-# requests against it, and the release workflow calls it for a commit that has
-# no result on main. The user journeys take another half hour and more, so they
-# only run locally.
+# Checks formatting and lints with clippy. Next to that it builds the tests once
+# and then runs them in parts at the same time. Runs on every push to main and
+# on pull requests against it, and the release workflow calls it for a commit
+# that has no result on main. The user journeys take another half hour and more,
+# so they only run locally.
 #
 # Everything this workflow runs is pinned:
 #   runner image    macos-26 (Apple Silicon), not macos-latest
@@ -51,32 +51,38 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "false"
 
 jobs:
-  build:
-    name: Format, lint and build
-    # The app only builds on macOS, so the checks run there as well.
+  lint:
+    name: Format and lint
+    # The app only builds on macOS, so the checks run there as well. No other
+    # job waits for this one, but the run fails with it all the same.
     runs-on: macos-26
     # A run that hangs must not keep a runner busy for hours.
     timeout-minutes: 45
     steps:
-      - name: Check out the code
+      - &code
+        name: Check out the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install the pinned Rust toolchain
+      - &rust
+        name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
 
-      - name: Install the Metal toolchain
+      - &metal
+        name: Install the Metal toolchain
         # GPUI compiles its shaders while it is built. Xcode comes without the
         # compiler for them since version 26, and not every runner has it.
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Cache Rust dependencies
+      - &cache
+        name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: test-v0
           # Tags and pull requests read the cache of main, but nothing else
-          # can read theirs, so they don't fill the storage with one.
+          # can read theirs, so they don't fill the storage with one. Each job
+          # has its own, because clippy and a build leave different files.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
@@ -86,6 +92,16 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --test journeys -- -D warnings
+
+  build:
+    name: Build the tests
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *code
+      - *rust
+      - *metal
+      - *cache
 
       - name: Build the tests
         # All tests are in the library, which makes them a single program.
@@ -113,14 +129,13 @@ jobs:
       # One run shows everything that fails, not only the first of it.
       fail-fast: false
       matrix:
-        part: [git 1, git 2, everything else]
+        # GitHub runs five Macs at the same time and no more. Another number
+        # here is all that it takes to split the tests differently.
+        part: [1, 2, 3, 4, 5]
     steps:
       # Some tests read the icon and the source. The program has the path of
       # this folder built in, which is the same one on every hosted runner.
-      - name: Check out the code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *code
 
       - name: Update Git
         # Git is what Gooey runs for everything, so it's tested with the Git
@@ -140,18 +155,17 @@ jobs:
       - name: Run the tests
         env:
           PART: ${{ matrix.part }}
-          # About half of the time that the tests of src/git take. The other
-          # two parts are what is left, so a new test always runs in one.
-          GIT_1: git::branches git::discarding git::rebasing git::resolving git::stashes
+          PARTS: ${{ strategy.job-total }}
         run: |
-          case "$PART" in
-            "git 1") filters=($GIT_1) ;;
-            "git 2")
-              filters=(git::)
-              for name in $GIT_1; do filters+=(--skip "$name"); done
-              ;;
-            *) filters=(--skip git::) ;;
-          esac
+          tests="$RUNNER_TEMP/gooey-tests"
           # An artifact forgets that it is a program.
-          chmod +x "$RUNNER_TEMP/gooey-tests"
-          "$RUNNER_TEMP/gooey-tests" "${filters[@]}"
+          chmod +x "$tests"
+          # Every fifth test of the list, which spreads the slow ones evenly
+          # and leaves none out, however many there are.
+          names=$("$tests" --list --format terse |
+            sed -n 's/: test$//p' |
+            awk -v part="$PART" -v parts="$PARTS" 'NR % parts == part % parts')
+          # Without a name the program would run all of them. No name has a
+          # space in it, so each one becomes a word of its own.
+          test -n "$names"
+          "$tests" --exact $names
