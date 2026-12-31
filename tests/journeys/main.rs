@@ -14,10 +14,11 @@ use {
 	journey::Journey,
 	stage::Stage,
 	std::{
-		env, iter,
+		env, io, iter,
 		process::ExitCode,
 		sync::atomic::{AtomicUsize, Ordering},
 		thread,
+		time::Instant,
 	},
 	world::Hash,
 };
@@ -26,6 +27,7 @@ use {
 const TOGETHER: usize = 8;
 
 fn main() -> ExitCode {
+	let start = Instant::now();
 	if env::var_os(App::ROLE).is_some() {
 		Stage::run();
 		return ExitCode::SUCCESS;
@@ -38,32 +40,49 @@ fn main() -> ExitCode {
 			iter::once((journey, Hash::Sha1)).chain(again)
 		})
 		.collect::<Vec<_>>();
+
 	for name in &picked {
 		if !journeys.iter().any(|(journey, hash)| journey.title(*hash) == *name) {
 			println!("no journey is called {name:?}");
 			return ExitCode::FAILURE;
 		}
 	}
+
 	journeys.retain(|(journey, hash)| picked.is_empty() || picked.contains(&journey.title(*hash)));
+
 	let (next, passed, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+	let (done, total) = (AtomicUsize::new(0), journeys.len());
+	println!("0/{total}");
+
 	thread::scope(|scope| {
 		for _ in 0..TOGETHER {
 			scope.spawn(|| {
 				while let Some((journey, hash)) = journeys.get(next.fetch_add(1, Ordering::Relaxed)) {
+					let mut failures = String::new();
 					for (step, found) in journey.travel(*hash) {
-						let (count, sign, words) = match found {
-							Ok(words) => (&passed, "ok    ", words),
-							Err(failure) => (&failed, "FAILED", failure.0),
-						};
+						let count = if found.is_ok() { &passed } else { &failed };
 						count.fetch_add(1, Ordering::Relaxed);
-						println!("{sign} {}, {step}: {words}", journey.title(*hash));
+						if let Err(failure) = found {
+							failures.push_str(&format!("\n       {step}: {}", failure.0));
+						}
 					}
+					let sign = match failures.is_empty() {
+						true => "\x1B[42m\x1B[37m OK \x1B[0m    ",
+						false => "\x1B[41m\x1B[37m FAILED \x1B[0m",
+					};
+					// one journey at a time, or the tally could count backwards
+					let _alone = io::stdout().lock();
+					let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+					println!("\x1B[1A\x1B[2K{sign} {}{failures}\n{done}/{total}", journey.title(*hash));
 				}
 			});
 		}
 	});
+
 	let (passed, failed) = (passed.into_inner(), failed.into_inner());
-	println!("{passed} steps passed, {failed} failed");
+
+	println!("{passed} steps passed, {failed} failed, finished in {}s", Instant::now().duration_since(start).as_secs());
+
 	match failed == 0 && passed > 0 {
 		true => ExitCode::SUCCESS,
 		false => ExitCode::FAILURE,
