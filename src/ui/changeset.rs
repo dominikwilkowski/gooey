@@ -15,6 +15,7 @@ use {
 		row_menu::{Outline, RowMenu},
 		row_selection::{DrawnRow, SelectedRows, Spot},
 		session::{Loaded, Session},
+		sideways::Sideways,
 		stashes::DraggedStash,
 		sticky::StickyHeading,
 		syntax::Shades,
@@ -243,6 +244,8 @@ struct Shown {
 	/// the part that the rows have in the selection of the window, where the fields and the message have theirs
 	selection: TextSelectionHandle,
 	scroll: ScrollHandle,
+	/// of the lines of all files together
+	sideways: Sideways,
 	_reading: Task<()>,
 }
 
@@ -500,6 +503,7 @@ impl Changeset {
 				cx,
 			),
 			scroll: ScrollHandle::new(),
+			sideways: Sideways::default(),
 			_reading: reading,
 		});
 	}
@@ -553,6 +557,7 @@ impl Changeset {
 				let up = (offset.y + above.max(px(0.))).min(px(0.));
 				shown.scroll.set_offset(point(offset.x, up));
 			}
+			shown.sideways.forget();
 			shown.lay_out();
 			cx.notify();
 		}
@@ -566,6 +571,7 @@ impl Changeset {
 				true => BTreeSet::new(),
 				false => BTreeSet::from_iter(0..files.unwrap_or_default()),
 			};
+			shown.sideways.forget();
 			shown.lay_out();
 			cx.notify();
 		}
@@ -852,7 +858,7 @@ impl Changeset {
 					}
 				}
 				let drawn = line
-					.render(index, false, words, theme)
+					.render(index, false, words, &shown.sideways, theme)
 					.debug_selector(|| format!("line {file}:{row}"))
 					.cursor_text()
 					.font_family(theme.mono_font_family.clone())
@@ -1161,14 +1167,9 @@ impl Render for Changeset {
 						false => details.child(Self::summary(shown, content, cx)).child(Self::files(shown, cx)),
 					})
 					.child(div().flex_none().h(px(Gooey::ROOM)));
-				pane.child(
-					div()
-						.relative()
-						.flex_1()
-						.min_h_0()
-						.child(TextPane::new(&shown.scroll, details.contain_text_selection("details")))
-						.vertical_scrollbar(&shown.scroll),
-				)
+				let details = TextPane::new(&shown.scroll, details.contain_text_selection("details"));
+				let details = shown.sideways.pane(div().relative().flex_1().min_h_0(), details);
+				pane.child(details.vertical_scrollbar(&shown.scroll))
 			}
 		}
 	}
@@ -1729,6 +1730,53 @@ mod tests {
 		assert_eq!(Changeset::drag(&[last, first], &mut cx), expected);
 		// and a click anywhere ends it
 		assert_eq!(Changeset::drag(&[last], &mut cx), "");
+	}
+
+	#[test]
+	fn files_test_long_line_scrolls_sideways_and_what_is_selected_then_is_what_is_seen() {
+		let sandbox = Sandbox::new();
+		let long = (0..100).map(|number| format!("word{number:03} ")).collect::<String>();
+		let folder = sandbox.committed("long", &[("file", format!("short\n{long}\n").as_bytes())]);
+		let mut app = TestAppContext::single();
+		let (view, mut cx) = Changeset::in_window(&sandbox, &folder, &mut app);
+		let swipe = |across: f32, cx: &mut VisualTestContext| {
+			cx.simulate_event(ScrollEvent {
+				position: point(px(350.), px(400.)),
+				delta: ScrollDelta::Pixels(point(px(across), px(0.))),
+				..ScrollEvent::default()
+			});
+			cx.run_until_parked();
+		};
+		view.update(&mut cx, |view, cx| view.toggle_all(cx));
+		cx.run_until_parked();
+		let lefts = |cx: &VisualTestContext| {
+			Changeset::read(&view, cx, |shown| {
+				let rows = shown.drawn.rows.iter();
+				rows.map(|row| (row.index, row.words.bounds().left())).collect::<Vec<_>>()
+			})
+		};
+		let before = lefts(&cx);
+		swipe(-100_000., &mut cx);
+		let after = lefts(&cx);
+		// the name of the file and the headings of its lines stay, and both of its lines go to the left together
+		let moved = before.iter().zip(&after).map(|((_, before), (_, after))| *before - *after);
+		let moved = moved.collect::<Vec<_>>();
+		let [.., short, long_line] = moved[..] else {
+			panic!("{moved:?}");
+		};
+		assert!(short > px(100.) && short == long_line, "{moved:?}");
+		assert!(moved[..moved.len() - 2].iter().all(|moved| *moved == px(0.)), "{moved:?}");
+		// the end of the long line is in sight now
+		let line = Changeset::place(String::from("line 0:3"), &mut cx);
+		let end = point(line.right() - px(1.), line.center().y);
+		let selected = Changeset::drag(&[point(px(400.), line.center().y), end], &mut cx);
+		assert!(!selected.is_empty() && long.ends_with(&selected), "{selected}");
+		// a closed file leaves nothing to scroll to
+		view.update(&mut cx, |view, cx| view.toggle(0, cx));
+		cx.run_until_parked();
+		view.update(&mut cx, |view, cx| view.toggle(0, cx));
+		cx.run_until_parked();
+		assert_eq!(lefts(&cx), before);
 	}
 
 	#[test]

@@ -14,6 +14,7 @@ use {
 		resolving::Resolving,
 		row_menu::{Outline, RowMenu},
 		session::{Finished, Loaded, NowWaits, Refreshed, Session},
+		sideways::Sideways,
 		stashes::Stashes,
 	},
 	crate::{
@@ -197,6 +198,7 @@ struct Selection {
 	image: ShownImage,
 	picked: Picked<Place>,
 	scroll: UniformListScrollHandle,
+	sideways: Sideways,
 	/// goes on while the same diff is read again
 	coloring: Option<Task<()>>,
 	_reading: Task<()>,
@@ -211,6 +213,7 @@ impl Selection {
 			image: ShownImage::Unread { is_named: false },
 			picked: Picked::default(),
 			scroll: UniformListScrollHandle::new(),
+			sideways: Sideways::default(),
 			coloring: None,
 			_reading: reading,
 		}
@@ -488,6 +491,7 @@ impl WorkingCopy {
 					(_, new) => {
 						// picked lines are places in one diff, and mean other lines in the next one
 						selection.picked = Picked::default();
+						selection.sideways.forget();
 						selection.coloring = new.as_ref().ok().and_then(|new| {
 							// there are two where a link or a submodule took the place of a file
 							let [file] = &new.files[..] else {
@@ -1225,7 +1229,7 @@ impl WorkingCopy {
 	) -> impl IntoElement + use<> {
 		let picked = row.place().is_some_and(|place| selection.picked.keys.contains(&place));
 		let words = ColoredRows::words(row.words(), diff.rows.shades(index), None, cx.theme());
-		let drawn = row.render(index, picked, words, cx.theme());
+		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme());
 		match *row {
 			DiffRow::Line { place: Some(place), .. } if !diff.untracked => {
 				drawn.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| this.pick(place, event.modifiers(), cx)))
@@ -1390,11 +1394,8 @@ impl WorkingCopy {
 					.size_full()
 					.font_family(theme.mono_font_family.clone())
 					.text_size(px(12.));
-				let rows = div()
-					.relative()
-					.w_full()
-					.child(ScrollBounce::new("bounce", &selection.scroll, rows))
-					.vertical_scrollbar(&selection.scroll);
+				let rows = ScrollBounce::new("bounce", &selection.scroll, rows);
+				let rows = selection.sideways.pane(div().relative().w_full(), rows).vertical_scrollbar(&selection.scroll);
 				let rows = match image {
 					// the lines of an svg leave half of the room to it
 					Some(_) => rows.flex_none().h(all_rows).max_h(relative(0.5)),
@@ -1435,7 +1436,9 @@ mod tests {
 				syntax::Shade,
 			},
 		},
-		gpui::{AppContext, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px},
+		gpui::{
+			AppContext, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px,
+		},
 		std::{
 			cell::{Cell, RefCell},
 			collections::BTreeSet,
@@ -2022,6 +2025,41 @@ mod tests {
 		// a new image has nothing to differ from
 		show("new.png", &["New: 40"], cx);
 		assert_eq!(toggle(cx), Some(400));
+	}
+
+	#[test]
+	fn diff_test_long_line_scrolls_sideways_until_another_file_shows() {
+		let sandbox = Sandbox::new();
+		// only blanks that differ have signs, and only where the rest of the line is mostly the same
+		let long = "long ".repeat(1_000);
+		let folder = sandbox.committed("long", &[("file", format!("    {long}\n").as_bytes()), ("other", b"1\n")]);
+		fs::write(folder.join("file"), format!("\t{long}\n")).expect("written");
+		fs::write(folder.join("other"), "2\n").expect("written");
+		let mut app = TestAppContext::single();
+		let mut window = main_window::Shown::new(&sandbox, &folder, &mut app);
+		let (file, other) = (window.place("file file"), window.place("file other"));
+		let cx = window.cx;
+		let signs = |cx: &mut VisualTestContext| {
+			let spaces = cx.debug_bounds("signs \u{b7}\u{b7}\u{b7}\u{b7}")?;
+			let tab = cx.debug_bounds("signs \u{2192}   ")?;
+			assert_eq!(spaces.left(), tab.left());
+			Some(tab)
+		};
+		cx.simulate_click(file, Modifiers::none());
+		let place = WorkingCopy::awaited(cx, signs);
+		cx.simulate_event(ScrollEvent {
+			position: place.center(),
+			delta: ScrollDelta::Pixels(point(px(-20.), px(0.))),
+			touch_phase: TouchPhase::Started,
+			..ScrollEvent::default()
+		});
+		cx.run_until_parked();
+		let moved = signs(cx).map(|signs| place.left() - signs.left());
+		assert!(moved.is_some_and(|moved| (moved - px(20.)).abs() <= px(1.)), "{moved:?}");
+		cx.simulate_click(other, Modifiers::none());
+		WorkingCopy::awaited(cx, |cx| signs(cx).is_none().then_some(()));
+		cx.simulate_click(file, Modifiers::none());
+		assert_eq!(WorkingCopy::awaited(cx, signs), place);
 	}
 
 	#[test]

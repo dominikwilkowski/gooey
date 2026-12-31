@@ -10,6 +10,7 @@ use {
 		open_menu::{ContextMenu, OpenMenu},
 		row_selection::{DrawnRow, SelectedRows, Spot},
 		session::{Loaded, Session},
+		sideways::Sideways,
 		sticky::StickyHeading,
 		syntax::{Shades, Shading},
 		text_pane::TextPane,
@@ -288,6 +289,7 @@ pub struct BlameView {
 	/// whether the words of the field are to be gone to in the file that is still read
 	goes: bool,
 	scroll: UniformListScrollHandle,
+	sideways: Sideways,
 	focus: FocusHandle,
 	reading: Option<Task<()>>,
 	/// whether the same file was asked for while it was read, as a refresh does
@@ -318,6 +320,7 @@ impl BlameView {
 			hits: Hits::default(),
 			goes: false,
 			scroll: UniformListScrollHandle::new(),
+			sideways: Sideways::default(),
 			focus: cx.focus_handle().tab_stop(true),
 			reading: None,
 			asked_again: false,
@@ -472,7 +475,7 @@ impl BlameView {
 	/// shows another file from its top, or none
 	fn replace(&mut self, file: Option<PathBuf>, shown: Loaded<Shown>, cx: &mut Context<Self>) {
 		(self.of, self.at, self.is_marked) = (file, None, false);
-		self.scroll = UniformListScrollHandle::new();
+		(self.scroll, self.sideways) = (UniformListScrollHandle::new(), Sideways::default());
 		self.set(shown, cx);
 	}
 
@@ -480,6 +483,7 @@ impl BlameView {
 		self.shown = shown;
 		// a place in other lines can end in the middle of a letter, in what was found and in what is selected
 		self.hits = Hits::default();
+		self.sideways.forget();
 		self.selectable = Selectable::new(cx);
 		let goes = mem::take(&mut self.goes);
 		self.look(goes, cx);
@@ -542,8 +546,13 @@ impl BlameView {
 		}
 	}
 
+	/// scrolls to a line, and to the side as well where the place that was gone to last is in it
 	fn go_to(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
 		if let Some(line) = line {
+			let hit = self.hits.places.get(self.hits.at);
+			if let Some((_, part)) = hit.filter(|(found, _)| *found == line) {
+				self.sideways.reveal(line, part.clone());
+			}
 			self.scroll.scroll_to_item(line, ScrollStrategy::Center);
 			(self.at, self.is_marked) = (Some(line), true);
 			cx.notify();
@@ -865,9 +874,8 @@ impl BlameView {
 					.cursor_text()
 					.font_family(theme.mono_font_family.clone())
 					.text_size(px(12.))
-					.whitespace_nowrap()
 					.child(number)
-					.child(text),
+					.child(self.sideways.text(index, &words, div().child(text))),
 			);
 		if !self.has_authors {
 			return Some((words, line.into_any_element()));
@@ -1006,6 +1014,9 @@ impl Render for BlameView {
 			_ => None,
 		};
 		let content = div()
+			.relative()
+			.flex_1()
+			.min_h_0()
 			.id("file-content")
 			.key_context("Lines")
 			.track_focus(&self.focus)
@@ -1015,12 +1026,8 @@ impl Render for BlameView {
 				if let Some(line) = this.at.filter(|_| this.is_marked) {
 					this.show_commit(line, cx);
 				}
-			}))
-			.relative()
-			.flex_1()
-			.min_h_0()
-			.child(self.content(cx))
-			.vertical_scrollbar(&self.scroll);
+			}));
+		let content = self.sideways.pane(content, self.content(cx)).vertical_scrollbar(&self.scroll);
 		pane.child(self.heading(name, cx)).children(note).child(content)
 	}
 }
@@ -1727,6 +1734,48 @@ mod tests {
 		assert_eq!(state(cx), (3, 1, Some(2)));
 		show("b", &["\u{fc}"], cx);
 		assert_eq!(state(cx), (0, 0, None));
+	}
+
+	#[test]
+	fn go_to_test_place_far_to_the_right_comes_into_sight_and_another_file_starts_at_the_left() {
+		let sandbox = Sandbox::new();
+		let long = format!("{}needle", "hay ".repeat(500));
+		let content = format!("short\n{long}\nneedle\n");
+		let folder = sandbox.committed("far", &[("far", content.as_bytes()), ("other", content.as_bytes())]);
+		let mut app = TestAppContext::single();
+		let (_, view, mut cx) = BlameView::in_window(&sandbox, &folder, &mut app);
+		let show = |name: &str, cx: &mut VisualTestContext| {
+			view.update(cx, |view, cx| view.show(None, String::from(name), Some(name.into()), cx));
+			BlameView::waits_until(&view, cx, |view| view.of.as_deref() == Some(Path::new(name)) && view.is_blamed());
+		};
+		show("far", &mut cx);
+		let (origin, _, left) = BlameView::columns(&view, &mut cx);
+		cx.update(|window, cx| {
+			view.update(cx, |view, cx| view.find_words(String::from("needle"), window, cx));
+		});
+		BlameView::waits_until(&view, &mut cx, |view| view.at == Some(1));
+		let (still, _, far) = BlameView::columns(&view, &mut cx);
+		assert_eq!(still, origin);
+		let (start, end) = view.read_with(&cx, |view, _| {
+			let (_, words) = view.selectable.drawn.iter().find(|(line, _)| *line == 1).expect("a line");
+			let line = &words.line_layouts()[0].unwrapped_layout;
+			let at = |byte| words.bounds().left() + line.x_for_index(byte);
+			(at(long.len() - "needle".len()), at(long.len()))
+		});
+		assert!(far < left && left <= start && end <= px(900.), "{start:?} {end:?}");
+		// the next place is at the start of its line
+		view.update(&mut cx, |view, cx| {
+			let line = view.hits.step(true);
+			view.go_to(line, cx);
+		});
+		assert_eq!(BlameView::columns(&view, &mut cx).2, left);
+		view.update(&mut cx, |view, cx| {
+			let line = view.hits.step(false);
+			view.go_to(line, cx);
+		});
+		assert_eq!(BlameView::columns(&view, &mut cx).2, far);
+		show("other", &mut cx);
+		assert_eq!(BlameView::columns(&view, &mut cx).2, left);
 	}
 
 	#[test]

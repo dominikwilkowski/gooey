@@ -2,6 +2,7 @@ use {
 	super::{
 		Gooey,
 		changed_image::ImageChange,
+		sideways::Sideways,
 		whitespace::{Signs, Whitespace},
 	},
 	crate::git::{Body, Commit, FileDiff, Hunk, LineId, LineKind},
@@ -225,7 +226,14 @@ impl DiffRow {
 	}
 
 	/// how the row looks with its words, to which the diff pane adds what a click on it does
-	pub fn render(&self, index: usize, picked: bool, words: StyledText, theme: &Theme) -> Stateful<Div> {
+	pub fn render(
+		&self,
+		index: usize,
+		picked: bool,
+		words: StyledText,
+		sideways: &Sideways,
+		theme: &Theme,
+	) -> Stateful<Div> {
 		let row =
 			h_flex().id(index).role(Role::ListItem).aria_label(Self::in_sight(self.words())).h(px(Self::HEIGHT)).w_full();
 		match self {
@@ -265,11 +273,13 @@ impl DiffRow {
 					})
 					.child(number(*old))
 					.child(number(*new));
-				let signs = signs.over(words.layout().clone(), theme.muted_foreground);
-				row
-					.bg(Self::ground(*kind, theme))
-					.child(numbers)
-					.child(div().relative().whitespace_nowrap().child(words).children(signs))
+				let layout = words.layout().clone();
+				let signs = signs.over(layout.clone(), theme.muted_foreground);
+				row.bg(Self::ground(*kind, theme)).child(numbers).child(sideways.text(
+					index,
+					&layout,
+					div().child(words).children(signs),
+				))
 			}
 		}
 	}
