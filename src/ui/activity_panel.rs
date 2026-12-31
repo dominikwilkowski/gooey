@@ -200,6 +200,8 @@ struct Row {
 	came: Option<Instant>,
 	/// whether nobody knows about it anymore, so that it is only here to fold away
 	is_gone: bool,
+	/// whether i closed it, which goes for the line that i saw and for no later one of the same name
+	is_dismissed: bool,
 	slide: Slide,
 }
 
@@ -239,7 +241,8 @@ impl Row {
 			Standing::Runs if self.is_gone => 0.,
 			Standing::Runs if self.waits_for_its_bar(now) => Self::SMALL,
 			Standing::Runs => Self::TALL,
-			Standing::Over | Standing::Failed if self.is_gone && !is_held => 0.,
+			// one that i closed has to be seen to go, also while the pointer is still on it
+			Standing::Over | Standing::Failed if self.is_gone && (self.is_dismissed || !is_held) => 0.,
 			Standing::Over | Standing::Failed => Self::SMALL,
 		}
 	}
@@ -266,11 +269,12 @@ impl Rows {
 		}
 		for line in lines {
 			if let Some(row) = self.all.iter_mut().find(|row| row.line.key == line.key) {
-				(row.line, row.is_gone) = (line, false);
+				(row.line, row.is_gone, row.is_dismissed) = (line, false, false);
 				continue;
 			}
 			let slide = Slide { from: 0., to: 0., since: now };
-			self.all.insert(0, Row { line, came: self.is_drawn.then_some(now), is_gone: false, slide });
+			let came = self.is_drawn.then_some(now);
+			self.all.insert(0, Row { line, came, is_gone: false, is_dismissed: false, slide });
 		}
 		// what went on before the panel came on screen is no news
 		let jumps = jumps || !self.is_drawn;
@@ -279,6 +283,12 @@ impl Rows {
 		}
 		self.all.retain(|row| !(row.is_gone && row.slide.at(now) == 0.));
 		self.is_drawn = true;
+	}
+
+	fn dismiss(&mut self, key: &SharedString) {
+		if let Some(row) = self.all.iter_mut().find(|row| row.line.key == *key) {
+			row.is_dismissed = true;
+		}
 	}
 
 	/// whether the next frame looks different from this one, whatever happens until then
@@ -330,7 +340,7 @@ impl ActivityPanel {
 	}
 
 	/// what it is, a bar that moves while it runs, and what can be done about it
-	fn row(row: &Row, now: Instant, cx: &App) -> impl IntoElement + use<> {
+	fn row(rows: &Entity<Rows>, row: &Row, now: Instant, cx: &App) -> impl IntoElement + use<> {
 		let theme = cx.theme();
 		let line = &row.line;
 		let (key, height) = (&line.key, row.slide.at(now));
@@ -346,7 +356,14 @@ impl ActivityPanel {
 		let stop = stop.map(|stop| button("stop", IconName::CircleX, "Stop", stop));
 		let explain = line.explain.as_ref();
 		let explain = explain.map(|explain| button("explain", IconName::Info, "Show why it failed", explain));
-		let dismiss = line.dismiss.as_ref().map(|dismiss| button("dismiss", IconName::Close, "Dismiss", dismiss));
+		let dismiss = line.dismiss.clone().map(|dismiss| {
+			let (rows, key) = (rows.clone(), key.clone());
+			let dismiss = Rc::new(move |window: &mut Window, cx: &mut App| {
+				rows.update(cx, |rows, _| rows.dismiss(&key));
+				dismiss(window, cx);
+			});
+			button("dismiss", IconName::Close, "Dismiss", &(dismiss as Act))
+		});
 		let time = row.ran(now).map(|ran| {
 			let is_long = ran >= Row::LONG_AFTER;
 			div()
@@ -414,7 +431,7 @@ impl RenderOnce for ActivityPanel {
 					.debug_selector(|| String::from("activity"))
 					.when_some(shown.cut(now), |list, height| list.max_h(px(height)))
 					.overflow_y_scrollbar()
-					.children(shown.all.iter().map(|row| Self::row(row, now, cx))),
+					.children(shown.all.iter().map(|row| Self::row(&rows, row, now, cx))),
 			)
 			.on_hover(move |is_held, _, cx| {
 				rows.update(cx, |rows, cx| {
@@ -599,6 +616,24 @@ mod tests {
 	}
 
 	#[test]
+	fn dismiss_test_line_that_i_closed_goes_under_the_pointer_and_the_next_one_of_its_name_waits_again() {
+		let mut clock = Clock::new();
+		let failed = [("mine", Standing::Failed), ("other", Standing::Failed)];
+		clock.at(0, &failed);
+		clock.at(500, &failed);
+		clock.rows.is_held = true;
+		clock.rows.dismiss(&"mine".into());
+		// the other one goes by itself at the same time
+		clock.at(1000, &[]);
+		assert_eq!(clock.at(1300, &[]), [(String::from("other"), Row::SMALL)]);
+		clock.rows.dismiss(&"other".into());
+		// it failed once more before it was drawn without a line
+		clock.at(2000, &failed[1..]);
+		clock.at(3000, &[]);
+		assert_eq!(clock.at(9000, &[]), [(String::from("other"), Row::SMALL)]);
+	}
+
+	#[test]
 	fn cut_test_there_is_room_for_five_lines_however_high_they_are() {
 		let mut clock = Clock::new();
 		let keys = ["a", "b", "c", "d", "e", "f"];
@@ -654,6 +689,32 @@ mod tests {
 			let panel = ActivityPanel::new(None, self.0.clone());
 			div().size_full().flex().flex_col().justify_end().child(panel)
 		}
+	}
+
+	#[test]
+	fn row_test_click_that_closes_a_failure_folds_it_away_while_the_pointer_stays() {
+		let mut app = TestAppContext::single();
+		app.update(gpui_component::init);
+		let (side, cx) = app.add_window_view(|_, _| Side(Vec::new()));
+		cx.simulate_resize(size(px(280.), px(400.)));
+		let shown = side.clone();
+		let dismiss = move |_: &mut Window, cx: &mut App| {
+			shown.update(cx, |side, cx| {
+				side.0.clear();
+				cx.notify();
+			})
+		};
+		let line = ActivityLine { dismiss: Some(Rc::new(dismiss)), ..ActivityLine::told("a", Standing::Failed) };
+		side.update(cx, |side, cx| {
+			side.0 = vec![line];
+			cx.notify();
+		});
+		ActivityPanel::settle(cx);
+		let button = cx.debug_bounds("dismiss a").expect("a button").center();
+		cx.simulate_mouse_move(button, None, Modifiers::none());
+		cx.simulate_click(button, Modifiers::none());
+		ActivityPanel::settle(cx);
+		assert!(cx.debug_bounds("a").is_none());
 	}
 
 	#[test]
