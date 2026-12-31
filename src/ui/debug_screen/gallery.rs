@@ -146,22 +146,36 @@ impl Controls {
 /// everything that is typed or chosen in
 pub struct Fields {
 	line: Entity<InputState>,
+	/// one state for each, because fields that share one also share the focus and what is switched off
 	filled: Entity<InputState>,
+	long: Entity<InputState>,
+	search: Entity<InputState>,
+	read_only: Entity<InputState>,
+	disabled: Entity<InputState>,
 	lines: Entity<TextareaState>,
 	few: Picker,
 	many: Picker,
+	switched_off: Picker,
 	folder: Option<PathBuf>,
 }
 
 impl Fields {
 	pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-		let words = "A value that is so long that it doesn't fit into the field, so that you can see where it goes";
+		let mut filled = |words: String| cx.new(|cx| InputState::new(window, cx).default_value(words));
+		let long = "This one is so long that it doesn't fit, so you can see where it goes. ".repeat(4);
+		let (long, read_only) = (filled(long), filled(String::from("Read only, but you can select and copy it")));
+		let (filled, disabled) = (filled(String::from("Change me")), filled(String::from("Disabled")));
 		Self {
 			line: cx.new(|cx| InputState::new(window, cx).placeholder("Message (optional)")),
-			filled: cx.new(|cx| InputState::new(window, cx).default_value(words)),
+			filled,
+			long,
+			search: cx.new(|cx| InputState::new(window, cx).placeholder("Search")),
+			read_only,
+			disabled,
 			lines: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("Several lines")),
 			few: DebugWindow::picker(["main", "topic", "feature/login"].map(String::from), window, cx),
 			many: DebugWindow::picker((1..=500).map(|branch| format!("feature/number-{branch}")), window, cx),
+			switched_off: DebugWindow::picker(["main"].map(String::from), window, cx),
 			folder: None,
 		}
 	}
@@ -188,20 +202,23 @@ impl Render for Fields {
 		let folder = self.folder.as_ref().map(|folder| SharedString::from(folder.to_string_lossy().into_owned()));
 		let folder = FolderField::shown("folder", folder, "No folder chosen", window, cx);
 		let choose = FolderField::choose("choose").on_click(cx.listener(|this, _, window, cx| this.choose(window, cx)));
+		let search = Input::new(&self.search).small().prefix(Icon::new(IconName::Search).xsmall()).cleanable(true);
 		div()
 			.child(
 				DebugWindow::section("One Line", "", cx)
 					.child(Input::new(&self.line).aria_label("Empty"))
 					.child(Input::new(&self.filled).aria_label("Filled"))
-					.child(Input::new(&self.filled).aria_label("Read only").readonly(true))
-					.child(Input::new(&self.filled).aria_label("Disabled").disabled(true)),
+					.child(Input::new(&self.long).aria_label("Long"))
+					.child(search)
+					.child(Input::new(&self.read_only).aria_label("Read only").readonly(true))
+					.child(Input::new(&self.disabled).aria_label("Disabled").disabled(true)),
 			)
 			.child(DebugWindow::section("Several Lines", "", cx).child(Textarea::new(&self.lines)))
 			.child(
 				DebugWindow::section("Lists to Choose From", "Type to search in them.", cx)
 					.child(Select::new(&self.few).accessibility_label("Few"))
 					.child(Select::new(&self.many).accessibility_label("Many"))
-					.child(Select::new(&self.few).accessibility_label("Disabled").disabled(true)),
+					.child(Select::new(&self.switched_off).accessibility_label("Disabled").disabled(true)),
 			)
 			.child(DebugWindow::section("A Folder", "A long path shows its end.", cx).child(FolderField::row(folder, choose)))
 	}

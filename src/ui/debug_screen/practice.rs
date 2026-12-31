@@ -383,9 +383,10 @@ impl Bench {
 		let mut stream = String::new();
 		for commit in 1..=COMMITS {
 			let (words, day) = (format!("Commit number {commit}"), 1_700_000_000 + commit * 9_000);
-			let author = ["Debra Bugg", "Patch Adams", "Mo Dem"][commit % 3];
+			// each email is a picture that github is asked for
+			let (author, email) = [("Debra Bugg", "debra"), ("Patch Adams", "patch"), ("Mo Dem", "mo")][commit % 3];
 			stream.push_str(&format!(
-				"commit refs/heads/main\nmark :{commit}\ncommitter {author} <{commit}@example.com> {day} +0100\ndata {}\n{words}\n",
+				"commit refs/heads/main\nmark :{commit}\ncommitter {author} <{email}@example.com> {day} +0100\ndata {}\n{words}\n",
 				words.len()
 			));
 			if commit > 1 {
