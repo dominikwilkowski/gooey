@@ -6,6 +6,7 @@ use {
 		changeset::Changeset,
 		commit_area::CommitArea,
 		conflicts::{Side as ConflictSide, Waits},
+		copied::Copied,
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::{DiffRow, Place},
 		file_row::{FileRow, Meant, Shown},
@@ -14,6 +15,7 @@ use {
 		question::Question,
 		resolving::Resolving,
 		row_menu::{Outline, RowMenu},
+		row_selection::{SelectableRows, SelectedRows, Spot},
 		session::{Finished, Loaded, NowWaits, Refreshed, Session},
 		sideways::Sideways,
 		stashes::Stashes,
@@ -27,10 +29,11 @@ use {
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
-		IntoElement, Modifiers, ParentElement, Pixels, Render, Role, ScrollStrategy, SharedString, Styled, Subscription,
-		Task, Text, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative, rgb, uniform_list, white,
+		IntoElement, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Role, ScrollStrategy,
+		SharedString, Styled, Subscription, Task, Text, TextLayout, UniformListScrollHandle, WeakEntity, Window, div,
+		prelude::*, px, relative, rgb, uniform_list, white,
 	},
-	gpui_base::ScrollBounce,
+	gpui_base::{GlobalState, ScrollBounce},
 	gpui_component::{
 		ActiveTheme, Icon, ResizableState, Selectable, Sizable,
 		button::{Button, ButtonGroup, ButtonVariants},
@@ -198,6 +201,7 @@ struct Selection {
 	diff: Loaded<ShownDiff>,
 	image: ShownImage,
 	picked: Picked<Place>,
+	selectable: SelectableRows,
 	scroll: UniformListScrollHandle,
 	sideways: Sideways,
 	/// goes on while the same diff is read again
@@ -206,18 +210,23 @@ struct Selection {
 }
 
 impl Selection {
-	fn new(shown: Shown, side: Side, reading: Task<()>) -> Self {
+	fn new(shown: Shown, side: Side, reading: Task<()>, cx: &mut Context<WorkingCopy>) -> Self {
 		Self {
 			shown,
 			side,
 			diff: Loaded::Loading,
 			image: ShownImage::Unread { is_named: false },
 			picked: Picked::default(),
+			selectable: Self::selectable(cx),
 			scroll: UniformListScrollHandle::new(),
 			sideways: Sideways::default(),
 			coloring: None,
 			_reading: reading,
 		}
+	}
+
+	fn selectable(cx: &mut Context<WorkingCopy>) -> SelectableRows {
+		SelectableRows::new(WorkingCopy::spot, WorkingCopy::selected_text, cx)
 	}
 }
 
@@ -432,7 +441,7 @@ impl WorkingCopy {
 		};
 		if is_in_conflict {
 			let shown = Shown::of(&file);
-			self.selection = Some(Selection::new(shown, wanted_side, Task::ready(())));
+			self.selection = Some(Selection::new(shown, wanted_side, Task::ready(()), cx));
 			cx.notify();
 			return;
 		}
@@ -490,8 +499,9 @@ impl WorkingCopy {
 						new.rows = old.rows.clone();
 					}
 					(_, new) => {
-						// picked lines are places in one diff, and mean other lines in the next one
+						// picked lines and selected words are places in one diff, and mean others in the next one
 						selection.picked = Picked::default();
+						selection.selectable = Selection::selectable(cx);
 						selection.sideways.forget();
 						selection.coloring = new.as_ref().ok().and_then(|new| {
 							// there are two where a link or a submodule took the place of a file
@@ -545,7 +555,7 @@ impl WorkingCopy {
 				selection.side = side;
 				selection._reading = reading;
 			}
-			_ => self.selection = Some(Selection::new(shown, side, reading)),
+			_ => self.selection = Some(Selection::new(shown, side, reading, cx)),
 		}
 		cx.notify();
 	}
@@ -1220,7 +1230,27 @@ impl WorkingCopy {
 			)
 	}
 
+	/// the place in the words of the diff that is closest to a place counted from the corner of the first row
+	fn spot(&self, pointer: Point<Pixels>) -> Option<Spot> {
+		let selection = self.selection.as_ref()?;
+		let rows = &selection.diff.ready()?.rows;
+		selection.selectable.spot(pointer, |row| Some(rows.get(row)?.words().len()))
+	}
+
+	/// what is selected in the diff, as it is in the file
+	fn selected_text(&self, cx: &App) -> Option<String> {
+		let selection = self.selection.as_ref()?;
+		let diff = selection.diff.ready()?;
+		let selected = SelectedRows::of(&selection.selectable.selection, cx)?;
+		let touched = selected.rows();
+		let rows = diff.rows.iter().take(Self::drawn_rows(selection, diff)).enumerate();
+		let rows = rows.filter(|(index, _)| touched.contains(index));
+		let lines = rows.map(|(index, row)| row.copied(selected.within(index, row.words().len())));
+		Some(lines.collect::<Vec<_>>().join("\n"))
+	}
+
 	/// a row of the diff with what a click on it does: a changed line is picked, a chunk is staged or unstaged
+	/// a drag selects the words instead, wherever it begins
 	/// the lines of a file that git doesn't track yet can't be picked, because only the whole file can be staged
 	fn diff_row(
 		&self,
@@ -1228,15 +1258,28 @@ impl WorkingCopy {
 		diff: &ShownDiff,
 		row: &DiffRow,
 		index: usize,
+		selected: Option<&SelectedRows>,
 		cx: &Context<Self>,
-	) -> impl IntoElement + use<> {
+	) -> (TextLayout, AnyElement) {
 		let picked = row.place().is_some_and(|place| selection.picked.keys.contains(&place));
-		let words = ColoredRows::words(row.words(), diff.rows.shades(index), None, cx.theme());
-		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme());
-		match *row {
-			DiffRow::Line { place: Some(place), .. } if !diff.untracked => {
-				drawn.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| this.pick(place, event.modifiers(), cx)))
-			}
+		let part = selected.map(|selected| selected.within(index, DiffRow::in_sight(row.words()).len()));
+		let words = ColoredRows::words(row.words(), diff.rows.shades(index), part, cx.theme());
+		let layout = words.layout().clone();
+		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme()).cursor_text();
+		let drawn = drawn.debug_selector(|| format!("diff {index}"));
+		let drawn = match *row {
+			DiffRow::Line { place: Some(place), .. } if !diff.untracked => drawn
+				// shift picks all lines from the one clicked last, and would select their words as well
+				.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, _, cx| {
+					if event.modifiers.shift {
+						GlobalState::suppress_text_selection(cx);
+					}
+				})
+				.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+					if !Copied::is_drag(event) {
+						this.pick(place, event.modifiers(), cx);
+					}
+				})),
 			DiffRow::Hunk { file, hunk, .. } => {
 				let some_picked = selection.picked.has_some_in(file, hunk);
 				let (discard, change) = Self::chunk_buttons(diff.side, diff.untracked, some_picked);
@@ -1253,7 +1296,8 @@ impl WorkingCopy {
 				drawn.gap_1().children(discard).child(change)
 			}
 			_ => drawn,
-		}
+		};
+		(layout, drawn.into_any_element())
 	}
 
 	/// how many rows of the diff are drawn, which is one less where only an image can be seen of the file
@@ -1381,8 +1425,16 @@ impl WorkingCopy {
 						return Vec::new();
 					};
 					let rows = diff.rows.iter().enumerate().skip(range.start).take(range.len());
-					let rows = rows.map(|(index, row)| this.diff_row(selection, diff, row, index, cx).into_any_element());
-					rows.collect::<Vec<_>>()
+					let selected = SelectedRows::of(&selection.selectable.selection, cx);
+					let rows = rows.map(|(index, row)| {
+						let (words, row) = this.diff_row(selection, diff, row, index, selected.as_ref(), cx);
+						((index, words), row)
+					});
+					let (drawn, rows) = rows.unzip::<_, _, Vec<_>, Vec<_>>();
+					if let Some(selection) = &mut this.selection {
+						selection.selectable.drawn = drawn;
+					}
+					rows
 				});
 				let count = Self::drawn_rows(selection, diff);
 				let image = Self::image(&selection.image, cx);
@@ -1397,7 +1449,13 @@ impl WorkingCopy {
 					.size_full()
 					.font_family(theme.mono_font_family.clone())
 					.text_size(px(12.));
-				let rows = ScrollBounce::new("bounce", &selection.scroll, rows);
+				let rows = selection.selectable.pane(
+					rows,
+					&selection.scroll,
+					Self::drawn_rows(selection, diff),
+					|this| Some(&mut this.selection.as_mut()?.selectable),
+					cx,
+				);
 				let rows = selection.sideways.pane(div().relative().w_full(), rows).vertical_scrollbar(&selection.scroll);
 				let rows = match image {
 					// the lines of an svg leave half of the room to it
@@ -1440,8 +1498,10 @@ mod tests {
 			},
 		},
 		gpui::{
-			AppContext, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px,
+			AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
+			VisualTestContext, point, px,
 		},
+		gpui_base::TextSelection,
 		std::{
 			cell::{Cell, RefCell},
 			collections::BTreeSet,
@@ -2063,6 +2123,100 @@ mod tests {
 		WorkingCopy::awaited(cx, |cx| signs(cx).is_none().then_some(()));
 		cx.simulate_click(file, Modifiers::none());
 		assert_eq!(WorkingCopy::awaited(cx, signs), place);
+	}
+
+	impl WorkingCopy {
+		/// a window that shows the diff of one file, whose rows are its heading, `one`, `\ttwo` and `three` before and
+		/// `\t2` and `3` after, and `four`
+		fn of_a_diff<'app>(sandbox: &Sandbox, app: &'app mut TestAppContext) -> main_window::Shown<'app> {
+			let folder = sandbox.committed("words", &[("file", b"one\n\ttwo\nthree\nfour\n"), ("other", b"1\n")]);
+			fs::write(folder.join("file"), "one\n\t2\n3\nfour\n").expect("written");
+			let mut window = main_window::Shown::new(sandbox, &folder, app);
+			window.click("file file", Modifiers::none());
+			window.place("diff 6");
+			window
+		}
+
+		/// a place so far from the beginning of the words of a row, behind both of its numbers
+		fn in_words(window: &mut main_window::Shown, row: &'static str, across: f32) -> Point<Pixels> {
+			window.place(row);
+			let row = window.cx.debug_bounds(row).expect("a row");
+			point(row.left() + px(101. + across), row.center().y)
+		}
+
+		/// what is selected and which lines are picked
+		fn selected(window: &mut main_window::Shown) -> (String, Vec<usize>) {
+			window.cx.run_until_parked();
+			let words = window.cx.update(TextSelection::selected_text);
+			let view = window.working_copy();
+			let picked = view.read_with(window.cx, |view, _| {
+				let picked = &view.selection.as_ref().expect("a file").picked;
+				picked.keys.iter().map(|place| place.line.line).collect::<Vec<_>>()
+			});
+			(words, picked)
+		}
+
+		fn drag(window: &mut main_window::Shown, from: Point<Pixels>, to: Point<Pixels>) {
+			window.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+			window.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+			window.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+		}
+	}
+
+	#[test]
+	fn selected_text_test_drag_copies_the_words_as_the_file_has_them_and_picks_no_line() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let window = &mut WorkingCopy::of_a_diff(&sandbox, &mut app);
+		let from = WorkingCopy::in_words(window, "diff 2", 0.);
+		let to = WorkingCopy::in_words(window, "diff 4", 300.);
+		WorkingCopy::drag(window, from, to);
+		assert_eq!(WorkingCopy::selected(window), (String::from("\ttwo\nthree\n\t2"), Vec::new()));
+		window.cx.simulate_keystrokes("cmd-c");
+		let copied = window.cx.read_from_clipboard().and_then(|item| item.text());
+		assert_eq!(copied.as_deref(), Some("\ttwo\nthree\n\t2"));
+		// a drag that ends on the line it began on is a click as well for that line
+		let from = WorkingCopy::in_words(window, "diff 3", 0.);
+		WorkingCopy::drag(window, from, from + point(px(300.), px(0.)));
+		assert_eq!(WorkingCopy::selected(window), (String::from("three"), Vec::new()));
+	}
+
+	#[test]
+	fn selected_text_test_clicks_pick_lines_as_before_and_select_no_words() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let window = &mut WorkingCopy::of_a_diff(&sandbox, &mut app);
+		let [first, last] = ["diff 2", "diff 5"].map(|row| WorkingCopy::in_words(window, row, 10.));
+		WorkingCopy::drag(window, first, last);
+		assert!(!WorkingCopy::selected(window).0.is_empty());
+		for (place, modifiers, picked) in [
+			(first, Modifiers::none(), vec![1]),
+			(last, Modifiers::shift(), vec![1, 2, 3, 4]),
+			(first, Modifiers::command(), vec![2, 3, 4]),
+			(last, Modifiers::none(), vec![4]),
+		] {
+			window.cx.simulate_click(place, modifiers);
+			assert_eq!(WorkingCopy::selected(window), (String::new(), picked), "{modifiers:?}");
+		}
+	}
+
+	#[test]
+	fn selected_text_test_refresh_keeps_the_selection_until_the_diff_is_another() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let window = &mut WorkingCopy::of_a_diff(&sandbox, &mut app);
+		let folder = window.session(|session| session.repository.folder().to_path_buf());
+		let from = WorkingCopy::in_words(window, "diff 3", 0.);
+		WorkingCopy::drag(window, from, from + point(px(300.), px(0.)));
+		for (file, words) in [("other", "three"), ("file", "")] {
+			fs::write(folder.join(file), "changed\n").expect("written");
+			window.settle();
+			let view = window.working_copy();
+			window.until("the diff", |window| {
+				view.read_with(window.cx, |view, _| view.selection.as_ref()?._reading.is_ready().then_some(()))
+			});
+			assert_eq!(WorkingCopy::selected(window).0, words, "{file}");
+		}
 	}
 
 	#[test]

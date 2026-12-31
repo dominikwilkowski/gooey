@@ -9,24 +9,22 @@ use {
 		message_images::MessageImages,
 		off::Off,
 		open_menu::{ContextMenu, OpenMenu},
-		row_selection::{DrawnRow, SelectedRows, Spot},
+		row_selection::{SelectableRows, SelectedRows, Spot},
 		session::{Loaded, Session},
 		sideways::Sideways,
 		sticky::StickyHeading,
 		syntax::{Shades, Shading},
-		text_pane::TextPane,
 	},
 	crate::git::{Blame, BlamedCommit, Body, Commit, Content, FileDiff, GitError, Repository},
 	gpui::{
 		AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
-		HighlightStyle, HitboxBehavior, Hsla, IntoElement, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
-		ScrollStrategy, SharedString, Stateful, Styled, StyledImage, StyledText, Subscription, SvgRenderer, Task,
-		TextLayout, UniformListDecoration, UniformListScrollHandle, Window, black, canvas, combine_highlights, div, img,
-		prelude::*, px, relative, rgb, size, uniform_list, white,
+		HighlightStyle, Hsla, IntoElement, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy,
+		SharedString, Stateful, Styled, StyledImage, StyledText, Subscription, SvgRenderer, Task, TextLayout,
+		UniformListDecoration, UniformListScrollHandle, Window, black, combine_highlights, div, img, prelude::*, px,
+		relative, rgb, uniform_list, white,
 	},
-	gpui_base::TextSelectionHandle,
 	gpui_component::{
-		ActiveTheme, ElementExt, Icon, Sizable, h_flex,
+		ActiveTheme, Icon, Sizable, h_flex,
 		input::{Enter, Input, InputEvent, InputState},
 		menu::{PopupMenu, PopupMenuItem},
 		scroll::ScrollableElement,
@@ -247,31 +245,12 @@ impl Hits {
 	}
 }
 
-/// the lines as the selection of the window knows them
-struct Selectable {
-	/// the part that the lines have in the selection of the window
-	selection: TextSelectionHandle,
-	/// where all lines are, seen or not
-	place: Bounds<Pixels>,
-	drawn: Vec<(usize, TextLayout)>,
-}
-
-impl Selectable {
-	fn new(cx: &mut Context<BlameView>) -> Self {
-		Self {
-			selection: SelectedRows::handle(BlameView::spot, BlameView::selected_text, cx),
-			place: Bounds::default(),
-			drawn: Vec::new(),
-		}
-	}
-}
-
 /// one file of a commit or of the working copy, with who last changed each of its lines or only with its content
 pub struct BlameView {
 	session: Entity<Session>,
 	/// whether the lines show with who changed them
 	has_authors: bool,
-	selectable: Selectable,
+	selectable: SelectableRows,
 	/// the commit whose file this is, and nothing for the working copy
 	commit: Option<String>,
 	/// nothing until a file was picked
@@ -309,7 +288,7 @@ impl BlameView {
 			_typed: cx.subscribe(&words, Self::typed),
 			session,
 			has_authors: true,
-			selectable: Selectable::new(cx),
+			selectable: SelectableRows::new(Self::spot, Self::selected_text, cx),
 			commit: None,
 			name: None,
 			file: None,
@@ -485,7 +464,7 @@ impl BlameView {
 		// a place in other lines can end in the middle of a letter, in what was found and in what is selected
 		self.hits = Hits::default();
 		self.sideways.forget();
-		self.selectable = Selectable::new(cx);
+		self.selectable = SelectableRows::new(Self::spot, Self::selected_text, cx);
 		let goes = mem::take(&mut self.goes);
 		self.look(goes, cx);
 		self.shade(cx);
@@ -591,12 +570,7 @@ impl BlameView {
 		let Loaded::Ready(Shown::Lines { texts, .. }) = &self.shown else {
 			return None;
 		};
-		let line = (pointer.y / px(DiffRow::HEIGHT)).max(0.) as usize;
-		// a drag can be above or below what is seen
-		let drawn = self.selectable.drawn.iter();
-		let (line, words) = drawn.min_by_key(|(drawn, _)| drawn.abs_diff(line))?;
-		let across = self.selectable.place.left() + pointer.x;
-		Spot::closest(*line, words, across, texts.get(*line)?.len())
+		self.selectable.spot(pointer, |line| Some(texts.get(line)?.len()))
 	}
 
 	/// what is selected in the lines, as it is in the file
@@ -610,32 +584,6 @@ impl BlameView {
 		let lines = lines.filter(|(line, _)| touched.contains(line));
 		let lines = lines.map(|(line, (text, source))| DiffRow::from_source(source, selected.within(line, text.len())));
 		Some(lines.collect::<Vec<_>>().join("\n"))
-	}
-
-	/// tells the selection of the window where the lines are, once they are drawn
-	fn selected_lines(selectable: &Selectable, count: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
-		let (view, selection) = (cx.entity(), selectable.selection.clone());
-		let lines = canvas(
-			|pane, window, _| window.insert_hitbox(pane, HitboxBehavior::Normal),
-			move |pane, hitbox, window, cx| {
-				let (place, drawn) = view.update(cx, |this, _| {
-					let scrolled = this.scroll.0.borrow().base_handle.offset().y;
-					let selectable = &mut this.selectable;
-					let mut place = pane;
-					place.origin.y += scrolled;
-					place.size.height = px(DiffRow::HEIGHT) * count as f32;
-					selectable.place = place;
-					let drawn = selectable.drawn.iter().map(|(index, words)| {
-						let mut line = Bounds::new(place.origin, size(pane.size.width, px(DiffRow::HEIGHT)));
-						line.origin.y += px(DiffRow::HEIGHT) * *index as f32;
-						DrawnRow { index: *index, place: line.intersect(&pane), words: words.clone() }
-					});
-					(place, drawn.collect::<Vec<_>>())
-				});
-				SelectedRows::register(&selection, place, &drawn, hitbox, window, cx);
-			},
-		);
-		lines.absolute().inset_0()
 	}
 
 	/// the menu of a line, which is about the commit that it comes from
@@ -961,14 +909,7 @@ impl BlameView {
 					.track_scroll(&self.scroll)
 					.with_decoration(StuckOrigin(cx.entity()))
 					.size_full();
-				let lines = div()
-					// a name of its own for each file, because what is selected is remembered by it
-					.id(("text", self.selectable.selection.entity_id()))
-					.relative()
-					.size_full()
-					.child(lines)
-					.child(Self::selected_lines(&self.selectable, texts.len(), cx));
-				TextPane::new(&self.scroll, lines.contain_text_selection("text")).into_any_element()
+				self.selectable.pane(lines, &self.scroll, texts.len(), |this| Some(&mut this.selectable), cx)
 			}
 		}
 	}

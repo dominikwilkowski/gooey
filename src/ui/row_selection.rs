@@ -1,9 +1,14 @@
 use {
-	gpui::{App, Bounds, Context, Hitbox, Pixels, Point, TextLayout, Window},
+	super::{diff_row::DiffRow, text_pane::TextPane},
+	gpui::{
+		AnyElement, App, Bounds, Context, Hitbox, HitboxBehavior, Pixels, Point, TextLayout, UniformListScrollHandle,
+		Window, canvas, div, prelude::*, px, size,
+	},
 	gpui_base::{
 		TextSelectionContentKey, TextSelectionCoverage, TextSelectionEndpoint, TextSelectionEvent, TextSelectionHandle,
 		TextSelectionRegistration, TextSelectionRun,
 	},
+	gpui_component::ElementExt,
 	std::ops::{Range, RangeInclusive},
 };
 
@@ -143,6 +148,75 @@ impl SelectedRows {
 			true => from.min(length)..to.min(length),
 			false => 0..0,
 		}
+	}
+}
+
+/// the rows of a list, each as tall as a line of a diff, as the selection of the window knows them
+pub(super) struct SelectableRows {
+	/// the part that the rows have in the selection of the window
+	pub selection: TextSelectionHandle,
+	/// where all rows are, seen or not
+	place: Bounds<Pixels>,
+	pub drawn: Vec<(usize, TextLayout)>,
+}
+
+impl SelectableRows {
+	pub fn new<View: 'static>(
+		spot: fn(&View, Point<Pixels>) -> Option<Spot>,
+		copied: fn(&View, &App) -> Option<String>,
+		cx: &mut Context<View>,
+	) -> Self {
+		Self { selection: SelectedRows::handle(spot, copied, cx), place: Bounds::default(), drawn: Vec::new() }
+	}
+
+	/// the place in the words that is closest to a place counted from the corner of the first row, where `length`
+	/// says how long the words of a row are
+	pub fn spot(&self, pointer: Point<Pixels>, length: impl Fn(usize) -> Option<usize>) -> Option<Spot> {
+		let row = (pointer.y / px(DiffRow::HEIGHT)).max(0.) as usize;
+		// a drag can be above or below what is seen
+		let (row, words) = self.drawn.iter().min_by_key(|(drawn, _)| drawn.abs_diff(row))?;
+		Spot::closest(*row, words, self.place.left() + pointer.x, length(*row)?)
+	}
+
+	/// the list with so many rows, whose words can be selected in it
+	/// `own` finds these rows in the view, which says there what it has drawn
+	pub fn pane<View: 'static>(
+		&self,
+		list: impl IntoElement,
+		scroll: &UniformListScrollHandle,
+		count: usize,
+		own: fn(&mut View) -> Option<&mut Self>,
+		cx: &Context<View>,
+	) -> AnyElement {
+		let (view, selection, scrolled) = (cx.entity(), self.selection.clone(), scroll.clone());
+		// tells the selection of the window where the rows are, once they are drawn
+		let rows = canvas(
+			|pane, window, _| window.insert_hitbox(pane, HitboxBehavior::Normal),
+			move |pane, hitbox, window, cx| {
+				let mut place = pane;
+				place.origin.y += scrolled.0.borrow().base_handle.offset().y;
+				place.size.height = px(DiffRow::HEIGHT) * count as f32;
+				let drawn = view.update(cx, |view, _| {
+					let own = own(view)?;
+					own.place = place;
+					let drawn = own.drawn.iter().map(|(index, words)| {
+						let mut row = Bounds::new(place.origin, size(pane.size.width, px(DiffRow::HEIGHT)));
+						row.origin.y += px(DiffRow::HEIGHT) * *index as f32;
+						DrawnRow { index: *index, place: row.intersect(&pane), words: words.clone() }
+					});
+					Some(drawn.collect::<Vec<_>>())
+				});
+				SelectedRows::register(&selection, place, &drawn.unwrap_or_default(), hitbox, window, cx);
+			},
+		);
+		let list = div()
+			// a name of its own for each file, because what is selected is remembered by it
+			.id(("text", self.selection.entity_id()))
+			.relative()
+			.size_full()
+			.child(list)
+			.child(rows.absolute().inset_0());
+		TextPane::new(scroll, list.contain_text_selection("text")).into_any_element()
 	}
 }
 

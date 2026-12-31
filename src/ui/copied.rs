@@ -129,8 +129,12 @@ impl Copied {
 
 	/// whether this selected text and was no click, because shift was held or the pointer moved this many points
 	pub fn selects_text(event: &ClickEvent) -> bool {
-		matches!(event, ClickEvent::Mouse(mouse) if mouse.down.modifiers.shift
-			|| (mouse.up.position - mouse.down.position).magnitude() > 3.)
+		Self::is_drag(event) || matches!(event, ClickEvent::Mouse(mouse) if mouse.down.modifiers.shift)
+	}
+
+	/// the same where a click with shift means something else
+	pub fn is_drag(event: &ClickEvent) -> bool {
+		matches!(event, ClickEvent::Mouse(mouse) if (mouse.up.position - mouse.down.position).magnitude() > 3.)
 	}
 
 	/// copies the hash and says so at this place, counted from the element that the word is drawn in
