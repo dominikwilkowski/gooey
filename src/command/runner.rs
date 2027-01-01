@@ -134,10 +134,11 @@ pub struct Runner {
 	git: Arc<RwLock<PathBuf>>,
 	/// the folder of the openssh that was chosen, shared like the git
 	pub(super) openssh: Arc<RwLock<Option<PathBuf>>>,
-	/// the folders in which gpg is looked for, which are those of the search path, as for git
+	/// the folders in which gpg is looked for, which are those where git looks for it
 	gpg_folders: OsString,
-	/// the folders in which gh is looked for
-	gh_folders: OsString,
+	/// the folders in which gh is looked for, and in which git looks for whatever it starts, such as a filter or
+	/// what a hook names
+	pub(super) with_homebrew: OsString,
 	curl: PathBuf,
 	/// a test puts a program here that never ends, which the real one only does for an svg that also takes
 	/// gigabytes of memory
@@ -225,7 +226,7 @@ impl Runner {
 			git: Arc::default(),
 			openssh: Arc::default(),
 			gpg_folders: OsString::new(),
-			gh_folders: OsString::new(),
+			with_homebrew: OsString::new(),
 			// the one that comes with macos, which no search path can replace
 			curl: PathBuf::from("/usr/bin/curl"),
 			sips: PathBuf::from("/usr/bin/sips"),
@@ -242,10 +243,10 @@ impl Runner {
 			#[cfg(test)]
 			confined_to: PathBuf::new(),
 		};
-		let mut gh_folders = runner.search_path().to_os_string();
-		runner.gpg_folders.clone_from(&gh_folders);
-		gh_folders.push(Self::HOMEBREW);
-		runner.gh_folders = Self::absolute_folders(&gh_folders);
+		let mut with_homebrew = runner.search_path().to_os_string();
+		with_homebrew.push(Self::HOMEBREW);
+		runner.with_homebrew = Self::absolute_folders(&with_homebrew);
+		runner.gpg_folders.clone_from(&runner.with_homebrew);
 		runner.use_git(git);
 		runner
 	}
@@ -339,7 +340,7 @@ impl Runner {
 			Program::Candidate(file) => file.to_path_buf(),
 			Program::Gpg(file) => Self::absolute(file.to_path_buf(), &self.gpg_folders),
 			// looked up for every command, because gh can be installed while the app runs
-			Program::Gh => Self::absolute(PathBuf::from("gh"), &self.gh_folders),
+			Program::Gh => Self::absolute(PathBuf::from("gh"), &self.with_homebrew),
 			Program::Curl => self.curl.clone(),
 			Program::Sips => self.sips.clone(),
 			Program::Open => self.open.clone(),
@@ -378,7 +379,7 @@ impl Runner {
 			}
 		}
 		if invocation.program == Program::Git {
-			command.envs(self.git_search_path().map(|folders| ("PATH", folders)));
+			command.env("PATH", self.git_search_path());
 		}
 		// what this one command asks for is set after what every command gets, so it wins
 		command.envs(invocation.environment.iter().map(|(name, value)| (name, value)));
@@ -613,7 +614,7 @@ mod tests {
 				Self::new(git, log, [(OsString::from("PATH"), path.clone()), (OsString::from("HOME"), home.clone().into())]);
 			runner.confined_to = root.to_path_buf();
 			// without the folders of homebrew, where the real gh is
-			runner.gh_folders = Self::absolute_folders(&path);
+			runner.with_homebrew = Self::absolute_folders(&path);
 			// a folder for the script of a test, because the real one would start its agent
 			runner.gpg_folders = root.join("gnupg").into();
 			// a script that a test puts there, because the real one would reach the network
@@ -1417,12 +1418,16 @@ mod tests {
 	}
 
 	#[test]
-	fn new_test_gh_of_homebrew_is_found_when_the_app_was_started_from_the_finder() {
+	fn new_test_programs_of_homebrew_are_found_when_the_app_was_started_from_the_finder() {
 		let sandbox = Sandbox::new();
 		let folders_with = |path: &str| {
 			let log = ActivityLog::open(&sandbox.root().join("log")).expect("log");
 			let path = (OsString::from("PATH"), OsString::from(path));
-			Runner::new(PathBuf::from("git"), log, [path]).gh_folders
+			let runner = Runner::new(PathBuf::from("git"), log, [path]);
+			// git finds the same gpg as the app
+			assert_eq!(runner.gpg_folders, runner.with_homebrew);
+			assert_eq!(runner.git_search_path(), runner.with_homebrew);
+			runner.with_homebrew
 		};
 		// all that macos gives such an app, and what is on my own path still comes first
 		assert_eq!(
@@ -1430,6 +1435,31 @@ mod tests {
 			"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 		);
 		assert_eq!(folders_with("."), "/opt/homebrew/bin:/usr/local/bin");
+	}
+
+	#[test]
+	fn run_test_git_finds_a_filter_that_only_homebrew_has() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("large files", &[(".gitattributes", b"*.bin filter=lfs\n")]);
+		// as git lfs install writes them
+		sandbox.git(&folder, &["config", "--global", "filter.lfs.clean", "git-lfs clean -- %f"]);
+		sandbox.git(&folder, &["config", "--global", "filter.lfs.required", "true"]);
+		fs::write(folder.join("large.bin"), "large\n").expect("written");
+		let homebrew = sandbox.programs(None);
+		sandbox.executable(&homebrew.join("git-lfs"), "cat > /dev/null; echo pointer");
+		let log = ActivityLog::open(&sandbox.root().join("log")).expect("log");
+		// all that macos gives an app that was started from the finder
+		let path = OsString::from("/usr/bin:/bin:/usr/sbin:/sbin");
+		let mut runner = Runner::confined(sandbox.runner().git(), log, sandbox.root(), path.clone());
+		let stage = |runner: &Runner| {
+			let stage = Invocation::git(Effect::Writes, &folder, &["add", "large.bin"]);
+			smol::block_on(runner.run(stage)).expect("git starts").succeeded()
+		};
+		assert!(!stage(&runner), "the filter is found without the folder that holds it");
+		let folders = env::split_paths(&path).chain([homebrew]);
+		runner.with_homebrew = env::join_paths(folders).expect("a search path");
+		assert!(stage(&runner));
+		assert_eq!(sandbox.text(&folder, &["cat-file", "blob", ":large.bin"]), "pointer");
 	}
 
 	#[test]

@@ -122,14 +122,16 @@ impl Runner {
 		Ok(())
 	}
 
-	/// the search path of git, where an openssh was chosen
-	pub(super) fn git_search_path(&self) -> Option<OsString> {
-		self.openssh()?;
-		let folders = env::split_paths(self.search_path());
+	/// the search path of git, with the openssh in front of it that was chosen
+	pub(super) fn git_search_path(&self) -> OsString {
+		if self.openssh().is_none() {
+			return self.with_homebrew.clone();
+		}
+		let folders = env::split_paths(&self.with_homebrew);
 		let folders = [self.handed_on()].into_iter().chain(folders);
 		// a home with a colon in its name can't stand on a search path, and in the folder that macos keeps empty git
 		// finds no openssh and says so, while an empty path would be the folder of the repository
-		Some(env::join_paths(folders).unwrap_or_else(|_| OsString::from("/var/empty")))
+		env::join_paths(folders).unwrap_or_else(|_| OsString::from("/var/empty"))
 	}
 
 	/// the version of the openssh in a folder, once it is sure that both of its programs are there
@@ -303,7 +305,7 @@ mod tests {
 		let runner = Runner::confined(git, log, sandbox.root(), "/usr/bin".into());
 		let openssh = sandbox.openssh("openssh", "", None);
 		runner.use_openssh(Some(openssh)).expect("chosen");
-		let path = runner.git_search_path().expect("one was chosen");
+		let path = runner.git_search_path();
 		let folders = env::split_paths(&path).collect::<Vec<_>>();
 		assert!(folders.iter().all(|folder| folder.is_absolute()), "{path:?}");
 	}
