@@ -40,6 +40,15 @@ impl From<jj::Repository> for Repository {
 }
 
 impl Repository {
+	/// finds the repository that holds a folder, with the tool that it is worked on with
+	pub async fn open(folder: &Path, runner: Arc<Runner>, allowed: &[Allowed]) -> Result<Self, Failure> {
+		match Tool::of(folder).await {
+			Some(Tool::Jj) => jj::Repository::open(folder, runner, allowed).await.map(Self::Jj),
+			// git also knows repositories without a folder of that name, and says what is wrong where there is none
+			Some(Tool::Git) | None => git::Repository::open(folder, runner, allowed).await.map(Self::Git),
+		}
+	}
+
 	pub fn tool(&self) -> Tool {
 		match self {
 			Self::Git(_) => Tool::Git,

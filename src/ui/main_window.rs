@@ -9,9 +9,9 @@ pub use branches::tests::Shown;
 
 use {
 	super::{
-		AddRemote, ApplyStash, CheckOutRevision, Commit, CreateNewBranch, CreateNewTag, CreateNewWorktree, DiscardAll,
-		DiscardSelected, Fetch, FocusCommit, Gooey, Merge, OpenInTerminal, OpenRepository, PickAll, Pull, Push, QuickFetch,
-		QuickMerge, QuickPull, QuickPush, QuickRebase, Rebase, Refresh, RenameBranch, SaveStash, SelectNext,
+		AddRemote, ApplyStash, CheckOutRevision, ChooseJj, Commit, CreateNewBranch, CreateNewTag, CreateNewWorktree,
+		DiscardAll, DiscardSelected, Fetch, FocusCommit, Gooey, Merge, OpenInTerminal, OpenRepository, PickAll, Pull, Push,
+		QuickFetch, QuickMerge, QuickPull, QuickPush, QuickRebase, Rebase, Refresh, RenameBranch, SaveStash, SelectNext,
 		SelectPrevious, ShowActivity, ShowHeadBranch, ShowInFinder, ShowUndoList, ShowView, StageAll, Undo, UnstageAll,
 		activity_panel::ActivityPanel,
 		announcement::Announcement,
@@ -20,6 +20,7 @@ use {
 		browser::{CommitWanted, FileHistoryWanted},
 		changeset::Changeset,
 		commit_area::Unsent,
+		copied::CopiedLine,
 		dragged::{Dragged, DropPlace, Target},
 		gh_warning::GhWarning,
 		git_notice::GitNotice,
@@ -43,8 +44,9 @@ use {
 		working_copy::{Picked, Remember, WorkingCopy},
 	},
 	crate::{
-		command::{LogError, Runner},
-		git::{Action, Allowed, FetchFrom, PullFrom, Repository},
+		command::{BinaryError, LogError, Runner},
+		git::{Action, Allowed, FetchFrom, PullFrom},
+		jj,
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
 		vcs::{self, Failure, References, Status, Tool},
@@ -338,6 +340,10 @@ pub struct MainWindow {
 	sidebar: BranchList,
 	split: Entity<ResizableState>,
 	opening: Option<Task<()>>,
+	/// the folder that was asked for last, which can be asked for again
+	asked: PathBuf,
+	/// the tool of what was open before that one
+	tool_before: Tool,
 	settings: Settings,
 	/// shared by the whole app, because a window can be closed and opened again before a slow disk is done
 	settings_file: Result<SettingsFile, SettingsError>,
@@ -430,6 +436,8 @@ impl MainWindow {
 			sidebar: BranchList::new(cx.focus_handle()),
 			split,
 			opening: None,
+			asked: PathBuf::new(),
+			tool_before: Tool::default(),
 			settings,
 			settings_file,
 			notice,
@@ -497,14 +505,14 @@ impl MainWindow {
 		let runner = Arc::clone(runner);
 		let allowed = self.settings.allowed.clone();
 		let asked = folder.clone();
+		self.tool_before = self.tool(cx);
+		self.asked.clone_from(&folder);
 		self.put_aside(window, cx);
 		self.open = Some(Loaded::Loading);
 		self.opening = Some(cx.spawn_in(window, async move |this, cx| {
-			let repository = cx.background_spawn(async move { Repository::open(&folder, runner, &allowed).await }).await;
-			// the window may have closed while git was looking for the repository
-			this
-				.update_in(cx, |this, window, cx| this.arrive(repository.map(vcs::Repository::from), &asked, window, cx))
-				.ok();
+			let repository = cx.background_spawn(async move { vcs::Repository::open(&folder, runner, &allowed).await }).await;
+			// the window may have closed while the repository was looked for
+			this.update_in(cx, |this, window, cx| this.arrive(repository, &asked, window, cx)).ok();
 		}));
 		cx.notify();
 	}
@@ -527,8 +535,12 @@ impl MainWindow {
 			let kept = kept.position(|open| open.folder(cx) == folder);
 			if let Some(kept) = kept {
 				let open = self.kept.remove(kept);
-				open.session.update(cx, Session::come_back);
-				return open;
+				if open.session.read(cx).repository.tool() == repository.tool() {
+					open.session.update(cx, Session::come_back);
+					return open;
+				}
+				// it was made one of the other tool meanwhile, so only what i wrote is left of it
+				self.keep_draft(&open, folder.clone(), cx);
 			}
 			// the file list comes back as it was left: its view, and the folders that were closed
 			let view = self.settings.view(&folder);
@@ -536,7 +548,7 @@ impl MainWindow {
 			let closed = toggled.filter_map(|toggled| toggled.strip_prefix(Self::FILES)).map(String::from).collect();
 			// a yes can have been taken back in another window while git was looking
 			repository.allow(self.settings.allowed.clone());
-			let section = Section::views(repository.tool())[0];
+			let (section, has_index) = (Section::views(repository.tool())[0], repository.git().is_some());
 			let session = cx.new(|cx| Session::new(repository, cx));
 			// the sidebar and the navigation bar show what the session knows
 			cx.observe(&session, |_, _, cx| cx.notify()).detach();
@@ -591,7 +603,8 @@ impl MainWindow {
 			cx.subscribe_in(&session, window, Self::show_wanted).detach();
 			cx.subscribe_in(&session, window, Self::show_file_history).detach();
 			let lines_unasked = self.settings.lines_unasked;
-			let draft = self.drafts.remove(&folder);
+			// one of jj has no place for it, so it waits until this is one of git again
+			let draft = has_index.then(|| self.drafts.remove(&folder)).flatten();
 			let working_copy = cx.new(|cx| WorkingCopy::new(session.clone(), view, closed, lines_unasked, window, cx));
 			if let Some(draft) = draft {
 				let commit_area = working_copy.read(cx).commit_area().cloned();
@@ -878,44 +891,106 @@ impl MainWindow {
 
 	/// asks before git may run the programs that a repository's own config names
 	fn permission(&self, asked: &Allowed, cx: &Context<Self>) -> impl IntoElement + use<> {
-		let theme = cx.theme();
 		let programs = RepositorySettings::named(&asked.programs, cx);
 		let allowed = asked.clone();
+		let programs = v_flex()
+			.id("named-programs")
+			.max_h(px(240.))
+			.overflow_y_scrollbar()
+			.rounded_md()
+			.bg(cx.theme().muted)
+			.child(programs.p_3().text_sm());
+		let allow = Button::new("allow")
+			.label("Allow and Open")
+			.on_click(cx.listener(move |this, _, window, cx| this.allow(allowed.clone(), window, cx)));
+		let words = "This repository's Git settings name programs that Git runs on its own, for example when it compares \
+			files. Only allow them if you trust this repository. Gooey won't read anything from it until you decide.";
+		Self::instead("Let Git Run These Programs?", words.into(), &asked.folder, Some(programs), [allow], cx)
+	}
+
+	/// what stands in the place of a repository that can't be opened yet, with what helps
+	/// the last button is the main one
+	fn instead(
+		title: &'static str,
+		words: SharedString,
+		folder: &Path,
+		beside: Option<impl IntoElement>,
+		buttons: impl IntoIterator<Item = Button>,
+		cx: &Context<Self>,
+	) -> Div {
+		let leave = Button::new("refuse")
+			.label("Don't Open")
+			.on_click(cx.listener(|this, _, window, cx| this.show_repositories(window, cx)));
+		let mut buttons = iter::once(leave).chain(buttons).collect::<Vec<_>>();
+		let main = buttons.pop().map(Button::primary);
 		let question = v_flex()
 			.w(px(560.))
 			.gap_3()
-			.child(div().font_weight(FontWeight::SEMIBOLD).child("Let Git Run These Programs?"))
-			.child(
-				"This repository's Git settings name programs that Git runs on its own, for example when it compares \
-				 files. Only allow them if you trust this repository. Gooey won't read anything from it until you decide.",
-			)
-			.child(div().text_color(theme.muted_foreground).child(asked.folder.to_string_lossy().into_owned()))
-			.child(
-				v_flex()
-					.id("named-programs")
-					.max_h(px(240.))
-					.overflow_y_scrollbar()
-					.rounded_md()
-					.bg(theme.muted)
-					.child(programs.p_3().text_sm()),
-			)
-			.child(
-				h_flex()
-					.gap_2()
-					.justify_end()
-					.child(
-						Button::new("refuse")
-							.label("Don't Open")
-							.on_click(cx.listener(|this, _, window, cx| this.show_repositories(window, cx))),
-					)
-					.child(
-						Button::new("allow")
-							.primary()
-							.label("Allow and Open")
-							.on_click(cx.listener(move |this, _, window, cx| this.allow(allowed.clone(), window, cx))),
-					),
-			);
+			.child(div().debug_selector(|| String::from(title)).font_weight(FontWeight::SEMIBOLD).child(title))
+			.child(div().debug_selector(|| words.to_string()).child(words.clone()))
+			.child(div().text_color(cx.theme().muted_foreground).child(folder.to_string_lossy().into_owned()))
+			.children(beside)
+			.child(h_flex().gap_2().justify_end().children(buttons).children(main));
 		div().size_full().flex().items_center().justify_center().child(question)
+	}
+
+	/// what is missing for a repository of jj and how to get it, and nothing for any other reason
+	fn lacks(&self, error: &Failure, cx: &Context<Self>) -> Option<AnyElement> {
+		if let Failure::NotColocated(root) = error {
+			let folder = root.clone();
+			let enable = Button::new("colocate")
+				.debug_selector(|| String::from("Enable Colocation"))
+				.label("Enable Colocation")
+				.on_click(cx.listener(move |this, _, window, cx| this.colocate(folder.clone(), window, cx)));
+			let words = "This repository has no .git folder, and Gooey needs one. jj can add it. It saves your edits into \
+				the current change first.";
+			let command = CopiedLine::new("colocate-command", "jj git colocation enable".into());
+			let title = "This Repository Isn't Colocated with Git";
+			return Some(Self::instead(title, words.into(), root, Some(command), [enable], cx).into_any_element());
+		}
+		let (words, command) = match error {
+			Failure::NoJj(_) => (String::from("Install jj to open it, then click Check Again."), Some("brew install jj")),
+			Failure::Jj(error @ BinaryError::TooOld(..)) => {
+				(format!("{error}. Update it, then click Check Again."), Some("brew upgrade jj"))
+			}
+			Failure::Jj(error) => (format!("{error}. Choose another jj, or click Check Again once this one works."), None),
+			_ => return None,
+		};
+		let choose = Button::new("choose-jj")
+			.debug_selector(|| String::from("Choose jj"))
+			.label("Choose jj\u{2026}")
+			.on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseJj), cx));
+		let again = Button::new("check-again")
+			.debug_selector(|| String::from("Check Again"))
+			.label("Check Again")
+			.on_click(cx.listener(|this, _, window, cx| this.open(this.asked.clone(), window, cx)));
+		let command = command.map(|command| CopiedLine::new("get-jj", command.into()));
+		let title = "This Repository Uses Jujutsu";
+		Some(Self::instead(title, words.into(), &self.asked, command, [choose, again], cx).into_any_element())
+	}
+
+	/// gives a repository of jj the folder of git that the app reads beside it, and opens it then
+	fn colocate(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+		let Ok(runner) = &self.runner else {
+			return;
+		};
+		let (runner, asked, folder) = (Arc::clone(runner), self.asked.clone(), root.clone());
+		self.tool_before = self.tool(cx);
+		self.open = Some(Loaded::Loading);
+		self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+			let done = cx.background_spawn(async move { jj::Repository::colocate(&folder, &runner).await }).await;
+			this
+				.update_in(cx, |this, window, cx| match done {
+					Ok(()) => this.open(asked, window, cx),
+					Err(error) => {
+						this.open = Some(Loaded::Failed(Failure::NotColocated(root)));
+						Question::show_refusal(&error, window, cx, |_| {});
+						cx.notify();
+					}
+				})
+				.ok();
+		}));
+		cx.notify();
 	}
 
 	fn choose_repository(&mut self, _: &OpenRepository, window: &mut Window, cx: &mut Context<Self>) {
@@ -1330,6 +1405,10 @@ impl MainWindow {
 
 	/// what the open repository is worked on with, and git for the list of repositories, as for the app itself
 	pub fn tool(&self, cx: &App) -> Tool {
+		// the color and the menus stay until the next repository is there, instead of going through the ones of git
+		if matches!(self.open, Some(Loaded::Loading)) {
+			return self.tool_before;
+		}
 		self.session().map_or_else(Tool::default, |session| session.read(cx).repository.tool())
 	}
 
@@ -1828,8 +1907,10 @@ impl Render for MainWindow {
 				self.with_report(self.permission(asked, cx).into_any_element(), cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Failed(error))) => {
-				let message = Self::message(format!("Couldn't open this folder: {error}"), cx);
-				self.with_report(message.into_any_element(), cx).into_any_element()
+				let content = self
+					.lacks(error, cx)
+					.unwrap_or_else(|| Self::message(format!("Couldn't open this folder: {error}"), cx).into_any_element());
+				self.with_report(content, cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Ready(open))) if let Some(asked) = open.session.read(cx).asks_for() => {
 				self.with_report(self.permission(asked, cx).into_any_element(), cx).into_any_element()
@@ -6322,5 +6403,171 @@ mod tests {
 		for name in of_git {
 			shown.place(name);
 		}
+	}
+
+	impl Shown<'_> {
+		/// asks for a folder that may not open
+		fn ask_for(&mut self, folder: &Path) {
+			self.main.update_in(self.cx, |main, window, cx| main.open(folder.to_path_buf(), window, cx));
+		}
+
+		fn tool(&self) -> Tool {
+			self.main.read_with(self.cx, MainWindow::tool)
+		}
+	}
+
+	#[test]
+	fn open_test_folder_with_jj_opens_in_blue_on_its_history() {
+		let sandbox = Sandbox::new();
+		let (git, (folder, _)) = (sandbox.repository("git"), sandbox.jj_clone());
+		let inside = folder.join("deep/er");
+		fs::create_dir_all(&inside).expect("folders");
+		let (gooey, mut cx) = MainWindow::started(&sandbox, &sandbox.root().join("file"), 0);
+		cx.executor().allow_parking();
+		cx.update(Gooey::apply_theme);
+		let primary = |cx: &mut TestAppContext| cx.update(|cx| gpui_component::Theme::global(cx).primary);
+		let pink = primary(&mut cx);
+		let (window, view) = MainWindow::beside(&gooey, &inside, &mut cx);
+		// only the window in front decides the color
+		window.update(&mut cx, |_, window, _| window.activate_window()).expect("it is open");
+		cx.run_until_parked();
+		view.read_with(&cx, |this, cx| {
+			assert!(this.is_open(&folder, cx));
+			assert_eq!((this.tool(cx), this.section), (Tool::Jj, Section::History));
+		});
+		let blue = primary(&mut cx);
+		assert_ne!(blue, pink);
+		// the color is the one of what is open, and the list of repositories has none of its own
+		let cx = &mut VisualTestContext::from_window(window, &cx);
+		MainWindow::open_and_wait(&view, &git, cx);
+		assert_eq!(primary(cx), pink);
+		MainWindow::open_and_wait(&view, &folder, cx);
+		assert_eq!(primary(cx), blue);
+		view.update_in(cx, |this, window, cx| this.show_repositories(window, cx));
+		cx.run_until_parked();
+		assert_eq!(primary(cx), pink);
+	}
+
+	#[test]
+	fn open_test_from_one_jj_repository_to_another_stays_blue() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let (other, git) = (sandbox.jj_repository("other"), sandbox.root().join("beside"));
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		// one of git is opened first, and another one of jj before that is there
+		for (next, before) in [(&other, Tool::Jj), (&git, Tool::Jj), (&other, Tool::Jj)] {
+			shown.ask_for(next);
+			assert!(shown.main.read_with(shown.cx, |main, _| matches!(main.open, Some(Loaded::Loading))));
+			assert_eq!(shown.tool(), before, "{}", next.display());
+		}
+		shown.open(&other);
+		assert_eq!(shown.tool(), Tool::Jj);
+		shown.open(&git);
+		shown.ask_for(&other);
+		assert_eq!(shown.tool(), Tool::Git);
+	}
+
+	#[test]
+	fn open_test_without_jj_says_how_to_install_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let jj = sandbox.runner().jj();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.open(&sandbox.root().join("beside"));
+		// a bare name is what is left where none is found
+		sandbox.runner().use_jj(PathBuf::from("jj"));
+		shown.ask_for(&folder);
+		for selector in ["This Repository Uses Jujutsu", "Install jj to open it, then click Check Again.", "command get-jj"]
+		{
+			shown.place(selector);
+		}
+		assert_eq!(shown.tool(), Tool::Git);
+		shown.click("Check Again", Modifiers::none());
+		shown.place("Check Again");
+		sandbox.runner().use_jj(jj);
+		shown.click("Check Again", Modifiers::none());
+		shown.place("Workspaces clone");
+		assert_eq!(shown.tool(), Tool::Jj);
+	}
+
+	#[test]
+	fn open_test_old_jj_says_both_versions() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.runner().use_jj(sandbox.program_at("old/jj", "echo 'jj 0.47.0'"));
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		shown.place("This is jj 0.47.0, and Gooey needs 0.48.0 or newer. Update it, then click Check Again.");
+		shown.place("command get-jj");
+		// one that is none at all can't be updated
+		sandbox.runner().use_jj(sandbox.program_at("other/jj", "echo hello"));
+		shown.click("Check Again", Modifiers::none());
+		shown.until("no command", |shown| {
+			let is_back = shown.cx.debug_bounds("Check Again").is_some();
+			(is_back && shown.cx.debug_bounds("command get-jj").is_none()).then_some(())
+		});
+	}
+
+	#[test]
+	fn open_test_not_colocated_offers_the_command_and_runs_it_only_on_a_click() {
+		let sandbox = Sandbox::new();
+		sandbox.jj_repository("config");
+		// git alone would find the one around it
+		let outer = sandbox.repository("outer");
+		let folder = outer.join("apart");
+		fs::create_dir(&folder).expect("a folder");
+		sandbox.jj(&folder, &["git", "init", "--no-colocate"]);
+		fs::write(folder.join("edit"), "1").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		for selector in ["This Repository Isn't Colocated with Git", "command colocate-command", "Enable Colocation"] {
+			shown.place(selector);
+		}
+		assert!(!folder.join(".git").exists());
+		shown.click("Enable Colocation", Modifiers::none());
+		shown.place("Workspaces apart");
+		assert!(folder.join(".git").exists());
+		assert_eq!(fs::read_to_string(folder.join("edit")).expect("kept"), "1");
+		assert!(shown.main.read_with(shown.cx, |main, cx| main.is_open(&folder, cx)));
+	}
+
+	#[test]
+	fn colocate_test_refusal_of_jj_is_shown_and_the_offer_stays() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		// a git of somewhere else can't be moved here
+		let apart = sandbox.root().join("apart");
+		sandbox.jj(sandbox.root(), &["git", "init", "--git-repo=clone/.git", "apart"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.ask_for(&apart);
+		shown.click("Enable Colocation", Modifiers::none());
+		shown.until("refused", |shown| shown.asks().then_some(()));
+		shown.place("Enable Colocation");
+		assert_eq!(shown.tool(), Tool::Git);
+	}
+
+	#[test]
+	fn arrive_test_repository_that_became_one_of_jj_does_not_come_back_as_git() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let beside = sandbox.committed("changes", &[("file", b"1\n")]);
+		shown.open(&beside);
+		let message = (String::from("Subject"), String::from("Body"));
+		MainWindow::write(&shown.main, &message, shown.cx);
+		shown.open(&folder);
+		sandbox.jj(&beside, &["git", "init", "--colocate"]);
+		shown.open(&beside);
+		assert_eq!(shown.tool(), Tool::Jj);
+		// what i wrote is there again once it is one of git again
+		shown.open(&folder);
+		fs::remove_dir_all(beside.join(".jj")).expect("removed");
+		shown.open(&beside);
+		assert_eq!(shown.tool(), Tool::Git);
+		assert_eq!(MainWindow::written(&shown.main, shown.cx), message);
 	}
 }

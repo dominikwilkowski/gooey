@@ -475,10 +475,16 @@ impl RepositoriesView {
 	) {
 		let (runner, allowed) = (Arc::clone(&self.runner), self.settings.allowed.clone());
 		let looked = folder.clone();
-		let look = cx.background_spawn(async move { Repository::open(&looked, runner, &allowed).await });
+		let look = cx.background_spawn(async move {
+			match Tool::found_at(&looked).await {
+				// what is missing for it is said when it is opened, and git would find another one around it
+				Some((Tool::Jj, top)) => Ok(top),
+				_ => Repository::open(&looked, runner, &allowed).await.map(|repository| repository.folder().to_path_buf()),
+			}
+		});
 		cx.spawn(async move |this, cx| {
 			let top = match look.await {
-				Ok(repository) => Ok(repository.folder().to_path_buf()),
+				Ok(top) => Ok(top),
 				// it is a repository, and its programs are asked about when it is opened
 				Err(Failure::NamesPrograms(asked)) => Ok(asked.folder),
 				Err(error) => Err(error),
@@ -2190,5 +2196,21 @@ mod tests {
 		assert_eq!(details.changed_files, 0);
 		assert_eq!(sandbox.jj_id(&folder, "@"), before);
 		assert!(details.address.is_some_and(|address| address.ends_with("names.git")));
+	}
+
+	#[gpui::test]
+	fn add_test_jj_repository_inside_of_one_of_git_is_listed_itself(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		sandbox.jj_repository("config");
+		let folder = sandbox.repository("outer").join("apart");
+		let inside = folder.join("deep");
+		fs::create_dir_all(&inside).expect("folders");
+		sandbox.jj(&folder, &["git", "init", "--no-colocate"]);
+		// it takes no jj to list it
+		sandbox.runner().use_jj("jj".into());
+		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[], cx);
+		shown.view.update(shown.cx, |view, cx| view.add(inside, cx));
+		shown.until(|view| !view.settings.repositories.listed().is_empty());
+		assert_eq!(shown.list().listed()[0].folder, Folder::of(&folder));
 	}
 }

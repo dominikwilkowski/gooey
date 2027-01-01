@@ -140,6 +140,7 @@ actions!(
 		ShowPreferences,
 		ManageIdentities,
 		ChooseGit,
+		ChooseJj,
 		OpenRepository,
 		Refresh,
 		Undo,
@@ -525,7 +526,12 @@ impl Gooey {
 		let git = self.clone();
 		cx.on_action(move |_: &ChooseGit, cx| {
 			let gooey = git.clone();
-			cx.defer(move |cx| Preferences::open_git(&gooey, cx));
+			cx.defer(move |cx| Preferences::open_tool(&gooey, Tool::Git, cx));
+		});
+		let jj = self.clone();
+		cx.on_action(move |_: &ChooseJj, cx| {
+			let gooey = jj.clone();
+			cx.defer(move |cx| Preferences::open_tool(&gooey, Tool::Jj, cx));
 		});
 		// a window to work in answers this itself, so it arrives here when there is none, when another window is in
 		// front or while a question is open

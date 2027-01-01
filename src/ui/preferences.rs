@@ -68,7 +68,7 @@ impl Preferences {
 			},
 		},
 		Tab {
-			label: "Jujutsu",
+			label: Self::JJ,
 			icon: IconName::Bookmark,
 			open: |preferences, window, cx| {
 				let runner = preferences.read(cx).gooey.runner.clone();
@@ -101,15 +101,20 @@ impl Preferences {
 	];
 	const IDENTITIES: &'static str = "Identities";
 	const GIT: &'static str = "Git";
+	const JJ: &'static str = "Jujutsu";
 
 	/// opens the window on the tab where the identities are managed
 	pub fn open_identities(gooey: &Gooey, cx: &mut App) {
 		Self::open_tab(gooey, Self::IDENTITIES, cx);
 	}
 
-	/// opens the window on the tab where the git is chosen
-	pub fn open_git(gooey: &Gooey, cx: &mut App) {
-		Self::open_tab(gooey, Self::GIT, cx);
+	/// opens the window on the tab where the git is chosen, or the one where the jj is
+	pub fn open_tool(gooey: &Gooey, tool: Tool, cx: &mut App) {
+		let tab = match tool {
+			Tool::Git => Self::GIT,
+			Tool::Jj => Self::JJ,
+		};
+		Self::open_tab(gooey, tab, cx);
 	}
 
 	fn open_tab(gooey: &Gooey, label: &str, cx: &mut App) {

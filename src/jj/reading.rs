@@ -1,7 +1,7 @@
 use {
 	super::Repository,
 	crate::{
-		command::{Effect, Invocation, Others, Outcome, RunError},
+		command::{Effect, Invocation, Others, Outcome, RunError, Runner},
 		git,
 		vcs::{Change, Failure, Field, FileState, FileStatus, Head, References, Status, Unreadable},
 	},
@@ -293,7 +293,7 @@ impl Repository {
 		if let Some(others) = Others::running_jj(runner, self.folder()).await.map_err(HeldBack::Failed)? {
 			return Err(HeldBack::OtherJj(others));
 		}
-		let outcome = self.run_to_the_end(&["util", "snapshot"]).await.map_err(HeldBack::Failed)?;
+		let outcome = Self::run_to_the_end(runner, self.folder(), &["util", "snapshot"]).await.map_err(HeldBack::Failed)?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
 			let saved = Saved::parse(&said).ok_or(HeldBack::Failed(Failure::Unreadable(Unreadable::Status)))?;
@@ -309,16 +309,20 @@ impl Repository {
 	/// brings the files on the disk up to what the current change holds by now
 	/// jj saves what was edited meanwhile into the change as it was, which stays in the history
 	pub async fn update_stale(&self) -> Result<(), Failure> {
-		let outcome = self.run_to_the_end(&["workspace", "update-stale"]).await?;
+		let outcome = Self::run_to_the_end(self.git.runner(), self.folder(), &["workspace", "update-stale"]).await?;
 		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 
 	/// runs what writes, also when whoever asked is gone before it has ended, because a jj that is stopped while it
 	/// writes leaves locks behind
-	async fn run_to_the_end(&self, options: &[&'static str]) -> Result<Outcome, Failure> {
-		let asked = Invocation::jj(Effect::Writes, self.folder(), options);
+	pub(super) async fn run_to_the_end(
+		runner: &Arc<Runner>,
+		folder: &Path,
+		options: &[&'static str],
+	) -> Result<Outcome, Failure> {
+		let asked = Invocation::jj(Effect::Writes, folder, options);
 		let (ended, end) = channel::bounded(1);
-		let runner = Arc::clone(self.git.runner());
+		let runner = Arc::clone(runner);
 		smol::spawn(async move { ended.send(runner.run(asked).await).await }).detach();
 		let outcome = end.recv().await.unwrap_or(Err(RunError::Interrupted(ErrorKind::UnexpectedEof)));
 		outcome.map_err(Failure::Run)

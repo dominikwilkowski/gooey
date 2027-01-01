@@ -57,6 +57,13 @@ impl Repository {
 		})
 	}
 
+	/// has jj put the git that a repository keeps inside of its own folder beside that one, where git finds it
+	/// jj saves the edited files into the current change first, as it does with every command of mine
+	pub async fn colocate(folder: &Path, runner: &Arc<Runner>) -> Result<(), Failure> {
+		let outcome = Self::run_to_the_end(runner, folder, &["git", "colocation", "enable"]).await?;
+		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
+	}
+
 	/// for what only git can answer, such as what a signature is worth
 	pub fn git(&self) -> &git::Repository {
 		&self.git

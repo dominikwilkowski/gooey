@@ -4,7 +4,7 @@ use {
 	std::{
 		ffi::OsStr,
 		fmt::{self, Display, Formatter},
-		path::Path,
+		path::{Path, PathBuf},
 	},
 };
 
@@ -18,15 +18,20 @@ pub enum Tool {
 
 impl Tool {
 	/// the tool of the repository that a folder is in, and nothing where it is in none
+	pub async fn of(folder: &Path) -> Option<Self> {
+		Some(Self::found_at(folder).await?.0)
+	}
+
+	/// the tool of the repository that a folder is in with the top of that repository, which takes neither tool to find
 	/// the nearest one counts, as it does for both tools, and one that has both is a repository of jj, which keeps its
 	/// commits in that git
-	pub async fn of(folder: &Path) -> Option<Self> {
+	pub async fn found_at(folder: &Path) -> Option<(Self, PathBuf)> {
 		// the name of a link goes through other folders than the ones it leads to
 		let real = fs::canonicalize(folder).await.ok()?;
 		for folder in real.ancestors() {
 			for (name, tool) in [(".jj", Self::Jj), (".git", Self::Git)] {
 				if fs::symlink_metadata(folder.join(name)).await.is_ok() {
-					return Some(tool);
+					return Some((tool, folder.to_path_buf()));
 				}
 			}
 		}
