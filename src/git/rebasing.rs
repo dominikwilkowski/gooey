@@ -3777,10 +3777,10 @@ mod tests {
 		assert!(matches!(went_on, Ok(Done::Rebased(_))), "{went_on:?}");
 		// the changes wait in the stash, which the rebase has no part in
 		let (ids, names) = titles();
-		assert_eq!(names, ["Rebase", "Save stash"]);
+		assert_eq!(names, ["Rebase", "Stash"]);
 		assert_eq!(
 			sandbox.apply(&folder, Action::UndoTo(ids)),
-			Ok(Done::UndoneTo { actions: 2, last: String::from("Save stash"), here_only: false })
+			Ok(Done::UndoneTo { actions: 2, last: String::from("Stash"), here_only: false })
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.text(&folder, &["stash", "list"]), "");

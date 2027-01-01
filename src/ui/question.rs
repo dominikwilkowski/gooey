@@ -238,7 +238,7 @@ impl TickBox {
 	fn skips_hooks(hooked: Hooked) -> Self {
 		Self::new(
 			Tick::SkipsHooks(hooked),
-			"Skip Hooks",
+			"No Verify",
 			Some(
 				"Pushes with --no-verify, so the pre-push hook doesn't run. Stays on for this repository until you turn it off.",
 			),
@@ -389,7 +389,7 @@ impl Question {
 	pub fn discard_lines(diff: &FileDiff, lines: BTreeSet<LineId>) -> Self {
 		Self::plain(
 			"Discard These Changes?",
-			"This throws away the whole chunk, or only the lines you picked. Undo brings them back.",
+			"This throws away the whole hunk, or only the lines you picked. Undo brings them back.",
 			"Discard Changes",
 			Action::DiscardLines(diff.clone(), lines),
 		)
@@ -617,9 +617,9 @@ impl Question {
 				(Field::BranchName, String::from(branch)),
 			],
 			..Self::plain(
-				"Publish Branch",
+				"Push Branch",
 				"Pushes your branch to the remote you pick.",
-				"Publish Branch",
+				"Push Branch",
 				Action::Push(PushTo {
 					branch: full.clone(),
 					place: Place { remote: OsString::from(remote), branch: full },
@@ -701,9 +701,9 @@ impl Question {
 		Self {
 			fields: vec![(Field::Message, String::new())],
 			..Self::plain(
-				"Save Stash",
+				"Stash",
 				"Stashes your changes and takes your files back to the last commit.",
-				"Save Stash",
+				"Stash",
 				Action::SaveStash { message: String::new(), untracked: false, paths: Vec::new() },
 			)
 		}
@@ -757,9 +757,9 @@ impl Question {
 			fields: vec![(Field::Message, String::new())],
 			items: names.map(String::from).collect(),
 			..Self::plain(
-				"Save Stash",
+				"Stash",
 				format!("Stashes the changes in {whose}. Your other files stay as they are.{submodules}{over_folders}"),
-				"Save Stash",
+				"Stash",
 				Action::SaveStash { message: String::new(), untracked: false, paths: paths.cloned().collect() },
 			)
 		}
@@ -796,9 +796,9 @@ impl Question {
 
 	pub fn delete_stash(commit: &str, name: &str) -> Self {
 		Self::plain(
-			"Delete Stash",
-			format!("Delete the stash \u{201c}{name}\u{201d}? Undo brings it back."),
-			"Delete Stash",
+			"Drop Stash",
+			format!("Drop the stash \u{201c}{name}\u{201d}? Undo brings it back."),
+			"Drop Stash",
 			Action::DeleteStash(String::from(commit)),
 		)
 	}
@@ -1048,7 +1048,7 @@ impl Question {
 			Action::ApplyStash { .. } => vec![
 				TickBox {
 					kept_in: Some(|ticks| &mut ticks.deletes),
-					..TickBox::new(Tick::Deletes, "Delete the Stash Afterwards", None)
+					..TickBox::new(Tick::Deletes, "Drop the Stash Afterwards", None)
 				},
 				TickBox {
 					kept_in: Some(|ticks| &mut ticks.restages),
@@ -1925,7 +1925,7 @@ mod tests {
 		let files = FileDiff::parse(diff.as_bytes()).expect("a readable diff");
 		let question = Question::discard_lines(&files[0], Question::lines(&[(0, 1)]));
 		assert_eq!(question.title, "Discard These Changes?");
-		assert_eq!(question.text, "This throws away the whole chunk, or only the lines you picked. Undo brings them back.");
+		assert_eq!(question.text, "This throws away the whole hunk, or only the lines you picked. Undo brings them back.");
 		assert_eq!(question.confirm, "Discard Changes");
 		let Action::DiscardLines(diff, lines) = &question.action else { panic!("{:?}", question.action) };
 		assert_eq!((diff, lines), (&files[0], &Question::lines(&[(0, 1)])));
@@ -2461,7 +2461,7 @@ mod tests {
 				});
 			});
 			cx.run_until_parked();
-			let shown = cx.debug_bounds("box Skip Hooks");
+			let shown = cx.debug_bounds("box No Verify");
 			if let (true, Some(shown)) = (clicks, shown) {
 				let on_it = point(shown.left() + px(8.), shown.center().y);
 				cx.simulate_click(on_it, Modifiers::none());
@@ -2581,9 +2581,9 @@ mod tests {
 	#[test]
 	fn save_stash_test_words_and_the_message_as_typed() {
 		let question = Question::save_stash();
-		assert_eq!(question.title, "Save Stash");
+		assert_eq!(question.title, "Stash");
 		assert_eq!(question.text, "Stashes your changes and takes your files back to the last commit.");
-		assert_eq!(question.confirm, "Save Stash");
+		assert_eq!(question.confirm, "Stash");
 		assert_eq!(question.variant(), ButtonVariant::Primary);
 		let boxes = question.boxes_at_first(&mut Ticks::default());
 		assert_eq!(
@@ -2611,7 +2611,7 @@ mod tests {
 			let meant = Meant { files: files.to_vec() };
 			let changed = files.iter().map(|file| (*file).clone());
 			let question = Question::stash_files(&meant, &changed.collect::<Vec<_>>());
-			assert_eq!((question.title, question.confirm), ("Save Stash", "Save Stash"));
+			assert_eq!((question.title, question.confirm), ("Stash", "Stash"));
 			assert_eq!(question.boxes_at_first(&mut Ticks::default()), []);
 			let Some(Action::SaveStash { message, paths, .. }) = question.answered(&[], &[" why "]) else {
 				panic!("no stash");
@@ -2730,7 +2730,7 @@ mod tests {
 		let boxes = question.boxes_at_first(&mut Ticks::default());
 		assert_eq!(
 			boxes,
-			[(String::from("Delete the Stash Afterwards"), true, ""), (String::from("Restore Staged Changes"), false, ""),]
+			[(String::from("Drop the Stash Afterwards"), true, ""), (String::from("Restore Staged Changes"), false, ""),]
 		);
 		let choices = question.choices(Field::Stash).expect("a list");
 		assert_eq!(choices, ["c", "b", "a"]);
@@ -2896,7 +2896,7 @@ mod tests {
 					"Pushes even if it isn't a fast-forward. Commits that only the remote branch has are gone from it then."
 				),
 				(
-					String::from("Skip Hooks"),
+					String::from("No Verify"),
 					false,
 					"Pushes with --no-verify, so the pre-push hook doesn't run. Stays on for this repository until you turn it off."
 				),
@@ -2993,7 +2993,7 @@ mod tests {
 			}
 		}
 		let only = Some(OsStr::from_bytes(b"th\xe9").to_os_string());
-		let titles = ["Fetch", "Publish Branch", "Publish Tag"];
+		let titles = ["Fetch", "Push Branch", "Push Tag"];
 		let expected = [("th\u{fffd}", only), ("caf\u{fffd}", None)];
 		let expected = expected.into_iter().flat_map(|(shown, remote)| titles.map(|title| (title, shown, remote.clone())));
 		assert_eq!(reached, expected.collect::<Vec<_>>());
@@ -3041,7 +3041,7 @@ mod tests {
 		let question = ask().expect("a branch is checked out");
 		assert_eq!(
 			(question.title, &question.text[..], question.confirm),
-			("Publish Branch", "Pushes your branch to the remote you pick.", "Publish Branch")
+			("Push Branch", "Pushes your branch to the remote you pick.", "Push Branch")
 		);
 		assert_eq!(
 			question.fields,
@@ -3060,7 +3060,7 @@ mod tests {
 			[
 				(String::from("Track the Remote Branch"), true, "Push and pull use the new remote branch from then on."),
 				(
-					String::from("Skip Hooks"),
+					String::from("No Verify"),
 					false,
 					"Pushes with --no-verify, so the pre-push hook doesn't run. Stays on for this repository until you turn it off."
 				),
@@ -3083,7 +3083,7 @@ mod tests {
 		assert_eq!(ask().expect("a question").title, "Push HEAD");
 		// a branch that is gone on the remote is made anew there
 		sandbox.git(&folder, &["update-ref", "-d", "refs/remotes/origin/shared/topic"]);
-		assert_eq!(ask().expect("a question").title, "Publish Branch");
+		assert_eq!(ask().expect("a question").title, "Push Branch");
 		sandbox.git(&folder, &["checkout", "--quiet", "--detach"]);
 		assert!(ask().is_none());
 	}

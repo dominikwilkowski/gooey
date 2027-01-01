@@ -167,6 +167,7 @@ impl Activity {
 		const FETCH: [&str; 3] = ["Fetching", "Fetched", "Fetch failed:"];
 		const PUSH: [&str; 3] = ["Pushing", "Pushed", "Push failed:"];
 		const DELETE: [&str; 3] = ["Deleting", "Deleted", "Delete failed:"];
+		const DROP: [&str; 3] = ["Dropping", "Dropped", "Drop failed:"];
 		const DISCARD: [&str; 3] = ["Discarding", "Discarded", "Discard failed:"];
 		let local = |words, what| (Reach::Local, words, what);
 		let index = |words, what| (Reach::Index, words, what);
@@ -222,7 +223,7 @@ impl Activity {
 				local(["Renaming", "Renamed", "Rename failed:"], format!("{} to {}", from.display(), to.display()))
 			}
 			Action::DeleteBranch(name, _) | Action::DeleteTag(name) => local(DELETE, Self::name(name)),
-			Action::DeleteStash(_) => local(DELETE, String::from("stash")),
+			Action::DeleteStash(_) => local(DROP, String::from("stash")),
 			Action::Track { branch, followed } => {
 				let what = Self::name(followed.as_ref().unwrap_or(branch));
 				let words = match followed {
@@ -290,9 +291,9 @@ impl Activity {
 				["Renaming remote", "Renamed remote", "Rename Remote failed:"],
 				format!("{} to {}", from.display(), to.display()),
 			),
-			Action::RemoveRemote(name) => local(["Deleting remote", "Deleted remote", "Delete Remote failed:"], remote(name)),
+			Action::RemoveRemote(name) => local(["Removing remote", "Removed remote", "Remove Remote failed:"], remote(name)),
 			Action::CreateWorktree(new) => {
-				local(["Creating worktree", "Created worktree", "Create Worktree failed:"], folder(&new.folder))
+				local(["Adding worktree", "Added worktree", "Add Worktree failed:"], folder(&new.folder))
 			}
 			Action::RemoveWorktree(tree, _) => {
 				local(["Removing worktree", "Removed worktree", "Remove Worktree failed:"], folder(tree))
@@ -2674,11 +2675,9 @@ mod tests {
 		sandbox.git(&folder, &["stash", "push", "--quiet"]);
 		let stash = sandbox.text(&folder, &["rev-parse", "stash@{0}"]);
 		let save = Action::SaveStash { message: String::from("mine"), untracked: false, paths: Vec::new() };
-		for (action, title) in [
-			(Sandbox::applying(stash.clone()), "Apply stash"),
-			(save, "Save stash"),
-			(Action::DeleteStash(stash), "Delete stash"),
-		] {
+		for (action, title) in
+			[(Sandbox::applying(stash.clone()), "Apply stash"), (save, "Stash"), (Action::DeleteStash(stash), "Drop stash")]
+		{
 			let (mut opened, fetch, _server) = Opened::hanging(&sandbox, &folder);
 			let acted = opened.act(action);
 			opened.result(acted).expect("done");
@@ -2713,10 +2712,10 @@ mod tests {
 			(Action::AddRemote { name: name("fork"), address: name("/nowhere") }, "Added remote fork"),
 			(Action::EditRemote { shown: fork, fetch: name("/elsewhere"), push: None }, "Edited remote fork"),
 			(Action::RenameRemote { from: name("fork"), to: name("other") }, "Renamed remote fork to other"),
-			(Action::RemoveRemote(name("other")), "Deleted remote other"),
+			(Action::RemoveRemote(name("other")), "Removed remote other"),
 			(
 				Action::CreateWorktree(NewWorktree { folder: tree.clone(), branch: TreeBranch::Existing(name("topic")) }),
-				"Created worktree tree",
+				"Added worktree tree",
 			),
 			(Action::RemoveWorktree(tree, AtStake::default()), "Removed worktree tree"),
 			(Action::InitializeSubmodule(path()), "Initialized submodule inner"),
@@ -3043,10 +3042,10 @@ mod tests {
 		let remove = Action::RemoveRemote(OsString::from("origin"));
 		let unrecorded = GitError::NotRecorded(Box::new(GitError::RemoteBranchesNotKept));
 		let made = Activity::ended(&remove, Err(unrecorded));
-		assert_eq!(made.summary(), "Deleted remote origin");
+		assert_eq!(made.summary(), "Removed remote origin");
 		assert!(made.failed(), "what git kept nothing of must not go unseen");
 		let refused = Activity::ended(&remove, Err(GitError::NothingToSaveIn));
-		assert_eq!(refused.summary(), "Delete Remote failed: origin");
+		assert_eq!(refused.summary(), "Remove Remote failed: origin");
 	}
 
 	#[test]
@@ -3306,7 +3305,7 @@ mod tests {
 		let save = Action::SaveStash { message: String::from("mine"), untracked: false, paths: Vec::new() };
 		acts(save, Some("Stashed"));
 		acts(Sandbox::applying(stash(&sandbox)), Some("Applied stash"));
-		acts(Action::DeleteStash(stash(&sandbox)), Some("Deleted stash"));
+		acts(Action::DeleteStash(stash(&sandbox)), Some("Dropped stash"));
 		acts(Action::StageAll, None);
 		acts(commit("mine"), Some("Committed"));
 		let last = smol::block_on(sandbox.open(&folder).last_commit());
@@ -3468,7 +3467,7 @@ mod tests {
 				let undo = session.undoable.entries.first().copied();
 				let words = String::from("Stashed");
 				assert_eq!(session.report, Some(Ok(Report { words, undo })));
-				assert_eq!(session.undoable.title, "Save stash");
+				assert_eq!(session.undoable.title, "Stash");
 			});
 		}
 		// the line of the pull is about the remote, which had nothing new

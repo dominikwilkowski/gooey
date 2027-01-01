@@ -539,7 +539,7 @@ impl Changeset {
 	/// the switch between what the commit changed and all of its files
 	fn ways(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
 		let way = |label: &'static str, selected: bool| Button::new(label).label(label).small().selected(selected);
-		let changes = way("Changeset", self.tree.is_none());
+		let changes = way("Changes", self.tree.is_none());
 		let tree = way("Tree", self.tree.is_some());
 		ButtonGroup::new("ways")
 			.child(changes.on_click(cx.listener(|this, _, _, cx| this.show_changes(cx))))

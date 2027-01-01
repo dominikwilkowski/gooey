@@ -584,7 +584,7 @@ impl Repository {
 			Action::Switch(branch) => Self::switch_title(branch),
 			Action::CheckOut(commit) => Self::check_out_title(&commit.to_string_lossy()),
 			Action::Pull(_) => String::from("Pull"),
-			_ => String::from("Save stash"),
+			_ => String::from("Stash"),
 		};
 		let known = self.journal().kept()?.first().copied();
 		// every step goes through the list of actions, which keeps it off the stack
@@ -3954,7 +3954,7 @@ mod tests {
 				assert_eq!(done, Ok(Done::Quietly));
 			}
 			// with the tick all of it is one change, which one undo takes back
-			let steps = ["Check out other", "Save stash"];
+			let steps = ["Check out other", "Stash"];
 			for step in steps.into_iter().take(if reapplies { 1 } else { 2 }) {
 				let undone = sandbox.apply(&folder, Action::Undo(None));
 				assert_eq!(undone, Ok(Done::Undone(String::from(step))));
@@ -4038,7 +4038,7 @@ mod tests {
 			assert_eq!(done, Ok(Done::Quietly), "{name}");
 			assert!(!files.iter().any(&left), "{name}");
 			assert!(left(&"ignored"), "{name}");
-			for step in ["Check out other", "Save stash"] {
+			for step in ["Check out other", "Stash"] {
 				let undone = sandbox.apply(&folder, Action::Undo(None));
 				assert_eq!(undone, Ok(Done::Undone(String::from(step))), "{name}");
 			}
@@ -4182,7 +4182,7 @@ mod tests {
 		assert_eq!(stash_names(&sandbox, &folder), "On main: put aside");
 		assert!(!folder.join("new").exists());
 		// and the next undo brings the changes back
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -4895,11 +4895,7 @@ mod tests {
 			sandbox.apply(&folder, save).expect("a stash");
 			sandbox.git(&folder, &["stash", "drop", "--quiet"]);
 			let start = sandbox.facts(&folder);
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Save stash"))),
-				"{name}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))), "{name}");
 			assert_eq!(sandbox.facts(&folder), start, "{name}");
 		}
 	}

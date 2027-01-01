@@ -83,7 +83,7 @@ impl Journey {
 				app.must_ask("Your other files stay as they are.")?;
 				app.fill(Words::MESSAGE, "later").map(drop)
 			}],
-			go: |app| app.click("Save Stash"),
+			go: |app| app.click("Stash"),
 			by_hand: |place| place.git("stash push --quiet --message later -- base.txt"),
 			// git also puts into the stash what is staged of the other files, and the app only the picked ones
 			differs: &["stash"],

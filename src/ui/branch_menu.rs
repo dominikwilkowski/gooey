@@ -112,7 +112,11 @@ impl BranchMenu {
 				_ => asks(named("Pull")),
 			},
 			Self::Push => String::from("Push\u{2026}"),
-			Self::Publish => asks(named("Publish")),
+			// two entries push a branch, and this one asks for a remote while the other one asks for a branch there
+			Self::Publish => match row.kind {
+				BranchKind::Tag(_) => asks(named("Push")),
+				_ => format!("{} to Remote\u{2026}", named("Push")),
+			},
 			Self::PushTo => format!("{} To\u{2026}", named("Push")),
 			Self::Tracking => String::from("Tracking"),
 			Self::Track => asks(named("Track")),
@@ -121,10 +125,13 @@ impl BranchMenu {
 			Self::MergeInto => format!("Merge \u{201c}{name}\u{201d} into {head}\u{2026}"),
 			Self::RebaseOnto => format!("Rebase {head} onto \u{201c}{name}\u{201d}\u{2026}"),
 			Self::Rename => asks(named("Rename")),
-			Self::Delete => asks(named("Delete")),
+			Self::Delete => match row.kind {
+				BranchKind::Server(_) => asks(named("Remove")),
+				_ => asks(named("Delete")),
+			},
 			Self::CreateBranch => asks(named("Create New Branch from")),
 			Self::CreateTag => asks(named("Create New Tag from")),
-			Self::CreateWorktree => asks(named("Create New Worktree from")),
+			Self::CreateWorktree => asks(named("Add New Worktree from")),
 			Self::Fetch => asks(named("Fetch")),
 			Self::Prune => String::from("Prune Stale Remote Branches"),
 			Self::PushAllTags => named("Push All Tags to"),
@@ -342,7 +349,7 @@ mod tests {
 				"Pull\u{2026}",
 				"Push\u{2026}",
 				"|",
-				"Publish \u{201c}topic\u{201d}\u{2026}",
+				"Push \u{201c}topic\u{201d} to Remote\u{2026}",
 				"Push \u{201c}topic\u{201d} To\u{2026}",
 				"|",
 				"Tracking",
@@ -355,7 +362,7 @@ mod tests {
 				"|",
 				"Create New Branch from \u{201c}topic\u{201d}\u{2026}",
 				"Create New Tag from \u{201c}topic\u{201d}\u{2026}",
-				"Create New Worktree from \u{201c}topic\u{201d}\u{2026}",
+				"Add New Worktree from \u{201c}topic\u{201d}\u{2026}",
 			]
 		);
 		assert_eq!(
@@ -363,7 +370,7 @@ mod tests {
 			[
 				"Check Out \u{201c}topic\u{201d}",
 				"|",
-				"Publish \u{201c}topic\u{201d}\u{2026}",
+				"Push \u{201c}topic\u{201d} to Remote\u{2026}",
 				"Push \u{201c}topic\u{201d} To\u{2026}",
 				"|",
 				"Tracking",
@@ -376,7 +383,7 @@ mod tests {
 				"|",
 				"Create New Branch from \u{201c}topic\u{201d}\u{2026}",
 				"Create New Tag from \u{201c}topic\u{201d}\u{2026}",
-				"Create New Worktree from \u{201c}topic\u{201d}\u{2026}",
+				"Add New Worktree from \u{201c}topic\u{201d}\u{2026}",
 			]
 		);
 		assert_eq!(
@@ -393,7 +400,7 @@ mod tests {
 				"|",
 				"Track \u{201c}origin/topic\u{201d}\u{2026}",
 				"Create New Branch from \u{201c}origin/topic\u{201d}\u{2026}",
-				"Create New Worktree from \u{201c}origin/topic\u{201d}\u{2026}",
+				"Add New Worktree from \u{201c}origin/topic\u{201d}\u{2026}",
 				"|",
 				"Rename \u{201c}origin/topic\u{201d}\u{2026}",
 				"Delete \u{201c}origin/topic\u{201d}\u{2026}",
@@ -409,7 +416,7 @@ mod tests {
 				"|",
 				"Edit Remote URLs\u{2026}",
 				"|",
-				"Delete \u{201c}origin\u{201d}\u{2026}",
+				"Remove \u{201c}origin\u{201d}\u{2026}",
 				"Rename \u{201c}origin\u{201d}\u{2026}",
 			]
 		);
@@ -418,7 +425,7 @@ mod tests {
 			[
 				"Check Out \u{201c}v1\u{201d}",
 				"|",
-				"Publish \u{201c}v1\u{201d}\u{2026}",
+				"Push \u{201c}v1\u{201d}\u{2026}",
 				"|",
 				"Delete \u{201c}v1\u{201d}\u{2026}",
 				"|",

@@ -648,9 +648,7 @@ mod tests {
 
 	#[test]
 	fn ask_to_remove_test_question_or_sheet_about_a_repository_that_i_left_is_dropped_and_said() {
-		for (asked, names_program) in
-			[("Remove Worktree", false), ("Remove Worktree", true), ("Create New Worktree", false)]
-		{
+		for (asked, names_program) in [("Remove Worktree", false), ("Remove Worktree", true), ("Add New Worktree", false)] {
 			let sandbox = Sandbox::new();
 			let folder = sandbox.with_other_branch("left");
 			let tree = sandbox.linked_tree(&folder, "tree", "other");

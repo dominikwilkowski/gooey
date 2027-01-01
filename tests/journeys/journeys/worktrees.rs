@@ -38,7 +38,7 @@ impl Journey {
 			name: "create a worktree",
 			start: Start::changed,
 			ask: &[
-				|app| app.choose("Create New Worktree…").map(drop),
+				|app| app.choose("Add New Worktree…").map(drop),
 				|app| {
 					app.click("Existing Branch")?;
 					app.select("Branch:", "topic")?;
@@ -53,7 +53,7 @@ impl Journey {
 			name: "create a worktree with a new branch",
 			start: Start::changed,
 			ask: &[
-				|app| app.choose_on("topic", "Create New Worktree from “topic”…").map(drop),
+				|app| app.choose_on("topic", "Add New Worktree from “topic”…").map(drop),
 				|app| {
 					app.click("New Branch")?;
 					app.fill(Words::NAME, "fresh")?;

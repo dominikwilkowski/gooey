@@ -163,7 +163,7 @@ impl Repository {
 			},
 			in_the_way: Self::as_names(&in_the_way),
 		};
-		let title = String::from("Save stash");
+		let title = String::from("Stash");
 		let save = async {
 			// a file that was written since holds bytes that are in no copy, which the stash would take along, and
 			// an undo would give the file the older ones
@@ -963,7 +963,7 @@ impl Repository {
 			waiting: Vec::new(),
 			in_the_way: Vec::new(),
 		};
-		let title = String::from("Delete stash");
+		let title = String::from("Drop stash");
 		let delete = self.drop_stash(stash);
 		let entry = self.change(Kind::Deleted, title, before, delete).await?;
 		Ok(entry.map_or(Done::Quietly, Done::Deleted))
@@ -1386,11 +1386,7 @@ mod tests {
 			assert_eq!(stashes.len(), 1);
 			assert_eq!(stashes[0].message, "On main: half an idea");
 			let stash = stashes[0].commit.clone();
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Ok(Done::Undone(String::from("Save stash"))),
-				"{untracked}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))), "{untracked}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{untracked}");
 			assert_eq!(sandbox.stashes(&folder), []);
 			// the stash left the list, and the app goes on keeping it, so that the undo destroyed nothing
@@ -1422,7 +1418,7 @@ mod tests {
 		fs::write(since.join("other"), b"later\n").expect("written");
 		sandbox.git(&since, &["stash", "push", "--quiet", "--message=in a terminal"]);
 		let start = sandbox.snapshot(&since);
-		assert_eq!(sandbox.apply(&since, Action::Undo(None)), Err(GitError::UndoStale(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&since, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&since), start);
 		assert_eq!(sandbox.stashes(&since).len(), 2);
 	}
@@ -1952,7 +1948,7 @@ mod tests {
 		assert_eq!(sandbox.stashes(&folder), [before[0].clone(), before[2].clone()]);
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "refs/heads/main", "HEAD"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Drop stash"))));
 		// it is back on top, which is the one place where git puts a stash
 		let back = sandbox.stashes(&folder);
 		let words = back.iter().map(|stash| stash.message.to_string_lossy().into_owned());
@@ -1975,7 +1971,7 @@ mod tests {
 		let newest = sandbox.newest_stash(&folder);
 		assert!(matches!(sandbox.apply(&folder, Action::DeleteStash(newest)), Ok(Done::Deleted(_))));
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Delete stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Drop stash"))));
 		assert_eq!(sandbox.stashes(&folder), []);
 	}
 
@@ -2066,7 +2062,7 @@ mod tests {
 			let status = sandbox.text(&folder, &["status", "--porcelain"]);
 			assert_eq!(status, "", "{case}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			let expected = Ok(Done::Undone(String::from("Save stash")));
+			let expected = Ok(Done::Undone(String::from("Stash")));
 			assert_eq!(undone, expected, "{case}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}");
 			assert_eq!(sandbox.stashes(&folder), [], "{case}");
@@ -2111,7 +2107,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Save stash"))),
+				Err(GitError::UndoStale(String::from("Stash"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{since}");
@@ -2127,7 +2123,7 @@ mod tests {
 		assert!(matches!(sandbox.apply(&folder, Sandbox::save("", false)), Ok(Done::Stashed(_))));
 		fs::write(folder.join("other"), b"since\n").expect("written");
 		sandbox.git(&folder, &["add", "other"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(fs::read(folder.join("file")).expect("readable"), b"mine\n");
 		assert_eq!(sandbox.staged(&folder, "other"), b"since\n");
 	}
@@ -2177,7 +2173,7 @@ mod tests {
 		assert_eq!(commits(), [twice.clone(), once.clone(), twice.clone()]);
 		assert!(matches!(sandbox.apply(&folder, Action::DeleteStash(twice.clone())), Ok(Done::Deleted(_))));
 		assert_eq!(commits(), [once.clone(), twice.clone()]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Drop stash"))));
 		assert_eq!(commits(), [twice.clone(), once, twice]);
 	}
 
@@ -2208,11 +2204,7 @@ mod tests {
 			assert!(matches!(sandbox.apply(&folder, Sandbox::save("", false)), Ok(Done::Stashed(_))));
 			fs::write(folder.join("file"), unseen).expect("written");
 			assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "", "{how}");
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Save stash"))),
-				"{how}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))), "{how}");
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), unseen, "{how}");
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{how}");
 		}
@@ -2359,7 +2351,7 @@ mod tests {
 				let saved = sandbox.apply(&folder, Sandbox::save("", false));
 				assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 				let undone = sandbox.apply(&folder, Action::Undo(None));
-				if undone != Ok(Done::Undone(String::from("Save stash"))) || sandbox.snapshot(&folder) != start {
+				if undone != Ok(Done::Undone(String::from("Stash"))) || sandbox.snapshot(&folder) != start {
 					changed.push(format!("{git}, {whitespace}: {undone:?}"));
 				}
 			}
@@ -2401,7 +2393,7 @@ mod tests {
 		let saved = sandbox.apply(&folder, Sandbox::save("", false));
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -2495,7 +2487,7 @@ mod tests {
 			assert_eq!(sandbox.text(&folder, &["status", "--porcelain", "--untracked-files=no"]), "");
 			assert_eq!(folder.join("big").exists(), !untracked);
 			assert!(folder.join("ignored").exists());
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 			assert_eq!(sandbox.snapshot(&folder), start, "{untracked} {sha256}");
 		}
 	}
@@ -2584,7 +2576,7 @@ mod tests {
 		let saved = smol::block_on(repository.apply(Sandbox::save("", true)));
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		assert_eq!(sandbox.apply(&main, Action::Undo(None)), Ok(Done::NothingToUndo));
-		assert_eq!(smol::block_on(repository.apply(Action::Undo(None))), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(smol::block_on(repository.apply(Action::Undo(None))), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&linked), start);
 		assert_eq!(sandbox.snapshot(&main), beside);
 	}
@@ -2641,7 +2633,7 @@ mod tests {
 		assert!(matches!(sandbox.apply(&folder, Sandbox::save("", false)), Ok(Done::Stashed(_))));
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
 	}
@@ -2756,7 +2748,7 @@ mod tests {
 			assert!(matches!(sandbox.apply(&folder, Action::DeleteStash(deleted.commit.clone())), Ok(Done::Deleted(_))));
 		}
 		let undone = [(); 2].map(|()| sandbox.apply(&folder, Action::Undo(None)));
-		let done = || Ok(Done::Undone(String::from("Delete stash")));
+		let done = || Ok(Done::Undone(String::from("Drop stash")));
 		assert_eq!(undone, [done(), done()]);
 		assert_eq!(sandbox.stashes(&folder).len(), 3);
 	}
@@ -2788,7 +2780,7 @@ mod tests {
 		for folder in &folders {
 			let stash = sandbox.newest_stash(folder);
 			assert!(matches!(sandbox.apply(folder, Action::DeleteStash(stash)), Ok(Done::Deleted(_))));
-			assert_eq!(sandbox.apply(folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete stash"))));
+			assert_eq!(sandbox.apply(folder, Action::Undo(None)), Ok(Done::Undone(String::from("Drop stash"))));
 		}
 		assert_eq!(folders.each_ref().map(|folder| words(folder)), before);
 	}
@@ -2848,7 +2840,7 @@ mod tests {
 		let deleted = sandbox.apply(&folder, Action::DeleteStash(before[0].commit.clone()));
 		assert!(matches!(deleted, Ok(Done::Deleted(_))), "{deleted:?}");
 		assert_eq!(sandbox.stashes(&folder), []);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Drop stash"))));
 		assert_eq!(sandbox.stashes(&folder), before);
 	}
 
@@ -2952,7 +2944,7 @@ mod tests {
 		let before = sandbox.stashes(&folder);
 		assert!(matches!(smol::block_on(beside.apply(Action::DeleteStash(shown.clone()))), Ok(Done::Deleted(_))));
 		assert_eq!(sandbox.stashes(&folder), [before[0].clone()]);
-		assert_eq!(smol::block_on(beside.apply(Action::Undo(None))), Ok(Done::Undone(String::from("Delete stash"))));
+		assert_eq!(smol::block_on(beside.apply(Action::Undo(None))), Ok(Done::Undone(String::from("Drop stash"))));
 		let commits = sandbox.stashes(&folder).into_iter().map(|stash| stash.commit);
 		assert_eq!(commits.collect::<Vec<_>>(), [shown, since]);
 	}
@@ -3093,7 +3085,7 @@ mod tests {
 		assert_eq!(listed.len(), 2, "{listed:?}");
 		// nobody can tell which of the two the save made, so it is not taken back, and what was done before it
 		// still is
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.stashes(&folder), listed);
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Stage file"))));
 	}
@@ -3189,11 +3181,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			let saved = sandbox.apply(&folder, Sandbox::save("", untracked));
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{untracked}: {saved:?}");
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Ok(Done::Undone(String::from("Save stash"))),
-				"{untracked}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))), "{untracked}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{untracked}");
 			assert_eq!(sandbox.stashes(&folder), [], "{untracked}");
 		}
@@ -3215,7 +3203,7 @@ mod tests {
 		let saved = sandbox.apply(&folder, Sandbox::save("", true));
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		assert!(!folder.join("new").exists());
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3329,7 +3317,7 @@ mod tests {
 		// the first undo puts the deleted stash on top of the one that the second undo takes back
 		let undone = [(); 3].map(|()| sandbox.apply(&folder, Action::Undo(None)));
 		let done = |title: &str| Ok(Done::Undone(String::from(title)));
-		assert_eq!(undone, [done("Delete stash"), done("Save stash"), done("Save stash")]);
+		assert_eq!(undone, [done("Drop stash"), done("Stash"), done("Stash")]);
 		assert_eq!(sandbox.stashes(&folder), []);
 		for name in ["file", "other"] {
 			assert_eq!(fs::read(folder.join(name)).expect("readable"), b"mine\n");
@@ -3364,7 +3352,7 @@ mod tests {
 					assert_eq!(sandbox.text(made, &by), format!("{made_by}, {made_by}"), "{commit} in {made:?}");
 				}
 			}
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))), "{made_by}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))), "{made_by}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{made_by}");
 		}
 	}
@@ -3389,7 +3377,7 @@ mod tests {
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{case}: {saved:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(fs::read(folder.join("notes.txt")).expect("readable"), on_disk, "{case}: {undone:?}");
-			assert_eq!(undone, Ok(Done::Undone(String::from("Save stash"))), "{case}");
+			assert_eq!(undone, Ok(Done::Undone(String::from("Stash"))), "{case}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}");
 		}
 	}
@@ -3437,7 +3425,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}: {undone:?}");
-			assert_eq!(undone, Err(GitError::UndoStale(String::from("Save stash"))), "{case}");
+			assert_eq!(undone, Err(GitError::UndoStale(String::from("Stash"))), "{case}");
 			// the stash is the one place left that holds the work
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{case}");
 		}
@@ -3512,7 +3500,7 @@ mod tests {
 		fs::write(folder.join("beside"), b"later\n").expect("written");
 		let edited = sandbox.snapshot(&folder).files.remove(Path::new("beside"));
 		start.files.insert(PathBuf::from("beside"), edited.expect("a file"));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3924,7 +3912,7 @@ mod tests {
 				fs::remove_dir_all(folder.join("deep")).expect("removed");
 			}
 			assert_eq!(sandbox.everything(&folder), start, "{since}");
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))), "{since}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))), "{since}");
 			assert_eq!(sandbox.everything(&folder), work, "{since}");
 		}
 	}
@@ -4070,7 +4058,7 @@ mod tests {
 			let saved = sandbox.apply(&folder, Sandbox::save("", true));
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{case}: {saved:?}");
 			assert_ne!(sandbox.everything(&folder).3, start.3, "{case}");
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))), "{case}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))), "{case}");
 			assert_eq!(sandbox.everything(&folder), start, "{case}");
 		}
 	}
@@ -4218,7 +4206,7 @@ mod tests {
 			let saved = sandbox.apply(&folder, Sandbox::save("", untracked));
 			// a save that was refused or found nothing leaves everything as it was, or an undo that brings it back
 			if !matches!(saved, Ok(Done::Stashed(_) | Done::WroteOver { .. })) {
-				if sandbox.undoable(&folder).expect("a journal").as_deref() == Some("Save stash") {
+				if sandbox.undoable(&folder).expect("a journal").as_deref() == Some("Stash") {
 					sandbox.apply(&folder, Action::Undo(None)).expect("undone");
 				}
 				assert_eq!(sandbox.everything(&folder), work, "round {round}: {saved:?}");
@@ -4424,7 +4412,7 @@ mod tests {
 		let undone = smol::block_on(allowing.apply(Action::Undo(None)));
 		assert_eq!(
 			undone,
-			Ok(Done::Undone(String::from("Save stash"))),
+			Ok(Done::Undone(String::from("Stash"))),
 			"page.txt holds {:?}",
 			fs::read(folder.join("page.txt"))
 		);
@@ -4582,7 +4570,7 @@ mod tests {
 		assert_eq!(
 			undone,
 			Err(GitError::CopiesKept {
-				refusal: Box::new(GitError::UndoInterrupted(String::from("Save stash"))),
+				refusal: Box::new(GitError::UndoInterrupted(String::from("Stash"))),
 				files: vec![PathBuf::from("page.txt")],
 				copies: vec![PathBuf::from("0")],
 				folder: copies.clone(),
@@ -4795,7 +4783,7 @@ mod tests {
 		assert_eq!(fs::read(folder.join("other")).ok(), Some(b"late\n".to_vec()), "{undone:?}");
 		assert_eq!(undone, Err(GitError::WrittenMeanwhile(PathBuf::from("other"))));
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
-		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Save stash"))));
+		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Stash"))));
 	}
 
 	#[test]
@@ -4921,7 +4909,7 @@ mod tests {
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		assert_eq!(fs::read(folder.join("file")).ok(), Some(b"1\n".to_vec()));
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(undone, Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(undone, Ok(Done::Undone(String::from("Stash"))));
 		for (name, held) in [
 			("file", &b"mine\n"[..]),
 			("inner/file", b"mine\n"),
@@ -5702,7 +5690,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let saved = sandbox.apply(&folder, Sandbox::save("", false));
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -5715,14 +5703,14 @@ mod tests {
 		sandbox.apply(&folder, save).expect("a stash");
 		assert!(folder.join("link").symlink_metadata().is_err());
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Save stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
 	}
 
 	#[test]
 	fn undo_test_save_of_a_new_link_counts_as_undone_only_with_the_link_that_was_saved() {
 		for (leads_to, expected) in [
-			("nowhere", Ok(Done::Undone(String::from("Save stash")))),
-			("elsewhere", Err(GitError::UndoStale(String::from("Save stash")))),
+			("nowhere", Ok(Done::Undone(String::from("Stash")))),
+			("elsewhere", Err(GitError::UndoStale(String::from("Stash")))),
 		] {
 			let sandbox = Sandbox::new();
 			let folder = sandbox.committed("link", &[("file", b"1\n")]);
@@ -5752,7 +5740,7 @@ mod tests {
 			let saved = sandbox.apply(&folder, save);
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{paths:?}: {saved:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert_eq!(undone, Ok(Done::Undone(String::from("Save stash"))), "{paths:?}");
+			assert_eq!(undone, Ok(Done::Undone(String::from("Stash"))), "{paths:?}");
 			assert_eq!(sandbox.snapshot(&folder), start);
 		}
 	}
@@ -5771,7 +5759,7 @@ mod tests {
 			let saved = sandbox.apply(&folder, save);
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{edits:?}: {saved:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert_eq!(undone, Ok(Done::Undone(String::from("Save stash"))), "{edits:?}");
+			assert_eq!(undone, Ok(Done::Undone(String::from("Stash"))), "{edits:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{edits:?}");
 		}
 	}
@@ -5960,7 +5948,7 @@ mod tests {
 			);
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert_eq!(undone, Ok(Done::Undone(String::from("Save stash"))), "{picked:?}");
+			assert_eq!(undone, Ok(Done::Undone(String::from("Stash"))), "{picked:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{picked:?}");
 		}
 	}

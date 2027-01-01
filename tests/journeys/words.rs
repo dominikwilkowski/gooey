@@ -8,9 +8,9 @@ impl Words {
 	pub const PULL_IN_BAR: &str = "Pull";
 	pub const PUSH_IN_BAR: &str = "Push";
 	pub const APPLY_STASH_IN_BAR: &str = "Apply Stash";
-	pub const SAVE_STASH_IN_BAR: &str = "Save Stash";
+	pub const SAVE_STASH_IN_BAR: &str = "Stash";
 	pub const REPOSITORIES: &str = "Repositories";
-	pub const WORKING_COPY: &str = "Working Copy";
+	pub const WORKING_COPY: &str = "Working Tree";
 	pub const HISTORY: &str = "History";
 	pub const STASHES: &str = "Stashes";
 
@@ -20,7 +20,7 @@ impl Words {
 	/// the one of a card, because the bar at the top has another one
 	pub const UNDO_ON_CARD: &str = "Undo#2";
 	pub const QUIT: &str = "Quit Gooey";
-	pub const SHOW_WORKING_COPY: &str = "Show Working Copy";
+	pub const SHOW_WORKING_COPY: &str = "Show Working Tree";
 	pub const NEW_CLONE: &str = "Clone Git Repository…";
 
 	// the titles of the dialogs
@@ -30,7 +30,7 @@ impl Words {
 	pub const SUBJECT: &str = "Commit Subject";
 	pub const COMMIT: &str = "Commit";
 	pub const AMEND: &str = "Amend";
-	pub const SKIP_HOOKS: &str = "Skip Hooks";
+	pub const SKIP_HOOKS: &str = "No Verify";
 	/// the one in the heading, because the panel below has another one that does the same
 	pub const ABORT: &str = "Abort#1";
 
@@ -54,7 +54,7 @@ impl Words {
 	pub const RESET: &str = "Reset";
 	pub const CHANGE_SETTINGS: &str = "Change Settings";
 	pub const CLEAR: &str = "Clear Entries";
-	pub const CREATE_WORKTREE: &str = "Create Worktree";
+	pub const CREATE_WORKTREE: &str = "Add Worktree";
 	pub const REMOVE_WORKTREE: &str = "Remove Worktree";
 	pub const CREATE_TAG: &str = "Create Tag";
 	pub const DELETE_BRANCH: &str = "Delete Branch";
@@ -68,7 +68,7 @@ impl Words {
 	pub const FOLDER: &str = "Folder:";
 	pub const NEW_FOLDER: &str = "Name";
 	pub const CHOOSE: &str = "Choose…";
-	pub const DELETES_STASH: &str = "Delete the Stash Afterwards";
+	pub const DELETES_STASH: &str = "Drop the Stash Afterwards";
 	pub const RESTAGES: &str = "Restore Staged Changes";
 	pub const REAPPLIES: &str = "Apply the Stash Afterwards";
 	pub const MERGE_COMMIT: &str = "Always Create a Merge Commit";

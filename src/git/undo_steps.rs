@@ -327,7 +327,7 @@ mod tests {
 		fs::write(folder.join("beside"), "edited since\n").expect("written");
 		let before = state(&sandbox, &folder);
 		// each refusal is about another step, and the same words twice would look as if the second did nothing
-		for title in ["Apply stash", "Check out other", "Save stash"] {
+		for title in ["Apply stash", "Check out other", "Stash"] {
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(refused, Err(GitError::UndoStale(String::from(title))));
 			assert_eq!(state(&sandbox, &folder), before);
@@ -373,7 +373,7 @@ mod tests {
 				here_only: false,
 				refusal: Box::new(GitError::StashKept {
 					message: String::from("put aside"),
-					cause: Box::new(GitError::UndoStale(String::from("Save stash"))),
+					cause: Box::new(GitError::UndoStale(String::from("Stash"))),
 				}),
 			})
 		);
@@ -415,7 +415,7 @@ mod tests {
 		let journal = Journal::new(&folder.join(".git"));
 		let first = *journal.ids().expect("readable").last().expect("a step");
 		journal.split(first).expect("written");
-		for title in ["Apply stash", "Check out other", "Save stash"] {
+		for title in ["Apply stash", "Check out other", "Stash"] {
 			let done = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(done, undone(title));
 		}

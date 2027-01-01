@@ -461,7 +461,7 @@ impl GitError {
 	pub fn remark(&self) -> Option<(String, &Self)> {
 		match self {
 			Self::RebaseStopped(refusal) => Some((
-				String::from("The rebase stopped before it was done. The working copy shows how to continue or abort."),
+				String::from("The rebase stopped before it was done. The working tree shows how to continue or abort."),
 				refusal,
 			)),
 			Self::StashKept { message, cause } => {
@@ -829,7 +829,7 @@ impl Display for GitError {
 				"This repository's sparse checkout leaves its .gitignore out, so Git reads the patterns from the index. A new .gitignore would replace all of them, so Gooey doesn't make one. Add the pattern to the repository's private patterns (.git/info/exclude) instead",
 			),
 			Self::InConflict => formatter.write_str(
-				"Git stopped at a conflict. The working copy shows the files and how to continue or abort",
+				"Git stopped at a conflict. The working tree shows the files and how to continue or abort",
 			),
 			Self::RebaseStopped(_)
 			| Self::StashKept { .. }
@@ -971,7 +971,7 @@ impl Display for GitError {
 				"Some of this remote's branches are stored here under another name, share a folder with branches that aren't the remote's, have names this disk can't tell apart, or point at one of your branches. A fetch gets what the remote still has",
 			),
 			Self::BackInConflict => formatter.write_str(
-				"They're back in the files too, but some of them conflict with what's there now. Once you've resolved the conflicts, you can delete the stash",
+				"They're back in the files too, but some of them conflict with what's there now. Once you've resolved the conflicts, you can drop the stash",
 			),
 			Self::NotAllBack(files) => write!(
 				formatter,
@@ -1577,7 +1577,7 @@ mod tests {
 		let after = smol::block_on(sandbox.open(&folder).status());
 		fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("open for cleanup");
 		// git only warns here and ends with success, so the warning is the one hint that a file is missing
-		assert!(after.as_ref().map_or(true, |status| !status.files.is_empty()), "shown as a clean working copy: {after:?}");
+		assert!(after.as_ref().map_or(true, |status| !status.files.is_empty()), "shown as a clean working tree: {after:?}");
 	}
 
 	#[test]

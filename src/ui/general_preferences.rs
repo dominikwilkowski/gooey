@@ -152,7 +152,7 @@ impl Render for GeneralPreferences {
 			.children(unusable)
 			.child(explained("Clones and new repositories go here, unless you choose another folder"));
 		let asks = Checkbox::new("ask-before-discarding-lines")
-			.label("Ask before discarding chunks and lines")
+			.label("Ask before discarding hunks and lines")
 			.checked(!settings.lines_unasked)
 			.on_click(cx.listener(|this, asks: &bool, _, cx| {
 				let asks = *asks;
@@ -203,7 +203,7 @@ impl Render for GeneralPreferences {
 				Preferences::line(Select::new(&self.undo_kept).w(px(Self::CHOICE)).menu_width(px(Self::CHOICE)))
 					.debug_selector(|| String::from("undo-kept")),
 			))
-			.child(Preferences::row("Working copy:", Preferences::line(asks).debug_selector(|| String::from("asks"))))
+			.child(Preferences::row("Working tree:", Preferences::line(asks).debug_selector(|| String::from("asks"))))
 			.child(Preferences::row("Updates:", Preferences::line(updates).debug_selector(|| String::from("updates"))))
 			.child(Preferences::row("Notifications:", Preferences::lines(notifies)))
 	}

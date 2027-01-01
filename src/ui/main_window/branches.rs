@@ -1074,7 +1074,7 @@ pub(super) mod tests {
 		shown.click("Branches other", Modifiers::none());
 		let picked = sandbox.text(&folder, &["log", "-1", "--format=%s", "other"]);
 		for (target, answer) in
-			[("Workspace Working Copy", None), ("heading Tags", Some("v1")), ("heading Branches", Some("new"))]
+			[("Workspace Working Tree", None), ("heading Tags", Some("v1")), ("heading Branches", Some("new"))]
 		{
 			shown.carry("commit 0", target, Modifiers::none());
 			assert_eq!(sandbox.snapshot(&folder), start);
@@ -2430,7 +2430,7 @@ pub(super) mod tests {
 		sandbox.git(&folder, &["stash", "push", "--quiet"]);
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
-		let (branches, tags, copy) = ("heading Branches", "heading Tags", "Workspace Working Copy");
+		let (branches, tags, copy) = ("heading Branches", "heading Tags", "Workspace Working Tree");
 		for (view, from, to, expected) in [
 			("Workspace History", "Branches other", tags, &["Tags"][..]),
 			("Workspace History", "Branches other", branches, &["Branches"]),
@@ -2483,7 +2483,7 @@ pub(super) mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.cx.update(|window, _| window.activate_window());
-		shown.click("Workspace Working Copy", Modifiers::none());
+		shown.click("Workspace Working Tree", Modifiers::none());
 		let words = |shown: &mut Shown| {
 			shown.cx.run_until_parked();
 			["stage all", "unstage all"].map(|words| shown.cx.debug_bounds(words).is_some())
@@ -2613,9 +2613,9 @@ pub(super) mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.click("Workspace Stashes", Modifiers::none());
-		shown.carry("stash 0", "Workspace Working Copy", Modifiers::none());
+		shown.carry("stash 0", "Workspace Working Tree", Modifiers::none());
 		shown.cx.simulate_keystrokes("escape");
-		shown.drop("Workspace Working Copy", Modifiers::none());
+		shown.drop("Workspace Working Tree", Modifiers::none());
 		shown.click("Branches other", Modifiers::none());
 		let hash = sandbox.text(&folder, &["rev-parse", "other"]);
 		let subject = sandbox.text(&folder, &["log", "-1", "--format=%s", "other"]);

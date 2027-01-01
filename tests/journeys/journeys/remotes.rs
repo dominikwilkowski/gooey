@@ -126,8 +126,8 @@ impl Journey {
 		Self {
 			name: "publish",
 			start: Start::remote,
-			ask: &[|app| app.choose_on("topic", "Publish “topic”…").map(drop)],
-			go: |app| app.click("Publish Branch"),
+			ask: &[|app| app.choose_on("topic", "Push “topic” to Remote…").map(drop)],
+			go: |app| app.click("Push Branch"),
 			by_hand: |place| place.git("push --quiet --set-upstream origin topic"),
 			undo: Undo::Never,
 			hook: Some("pre-push"),
@@ -306,13 +306,13 @@ impl Journey {
 		Self {
 			name: "delete a remote",
 			start: Start::shared_by_another,
-			ask: &[|app| app.choose_on("origin", "Delete “origin”…").map(drop)],
+			ask: &[|app| app.choose_on("origin", "Remove “origin”…").map(drop)],
 			warns: &[
 				"Nothing changes on the remote itself.",
 				"Undo brings back the remote, its settings and its remote branches.",
 				"origin/theirs",
 			],
-			go: |app| app.click("Delete Remote"),
+			go: |app| app.click("Remove Remote"),
 			by_hand: |place| place.git("remote remove origin"),
 			// the undo writes the settings anew, and git adds them in another order
 			undo: Undo::Back(&["file with the config"]),

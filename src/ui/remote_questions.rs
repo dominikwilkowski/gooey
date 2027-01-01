@@ -128,12 +128,12 @@ impl Question {
 			items: Self::listed(&goes.branches),
 			is_final: goes.no_undo.is_some(),
 			..Self::plain(
-				"Delete Remote",
+				"Remove Remote",
 				format!(
 					"Removes the remote \u{201c}{}\u{201d} from this repository. Nothing changes on the remote itself.{followers}{undo}{branches}",
 					name.display()
 				),
-				"Delete Remote",
+				"Remove Remote",
 				Action::RemoveRemote(name.to_owned()),
 			)
 		}
@@ -254,7 +254,7 @@ impl Session {
 		let what = match task {
 			RemoteTask::Edit => "Edit Remote URLs",
 			RemoteTask::Rename => "Rename Remote",
-			RemoteTask::Delete => "Delete Remote",
+			RemoteTask::Delete => "Remove Remote",
 			RemoteTask::RenameBranch => "Rename Remote Branch",
 			RemoteTask::DeleteBranch => "Delete Remote Branch",
 		};

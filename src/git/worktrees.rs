@@ -227,7 +227,7 @@ impl Repository {
 			}
 			created
 		};
-		let title = format!("Create worktree {}", Self::name_of(&folder).display());
+		let title = format!("Add worktree {}", Self::name_of(&folder).display());
 		let before = self.tree_at(folder.as_os_str().as_bytes(), &Some(reference.clone())).await?;
 		self.change_with(Kind::Created, title, before, own.clone(), create).await?;
 		Ok(Done::Quietly)
@@ -964,7 +964,7 @@ mod tests {
 		let main = sandbox.text(&folder, &["rev-parse", "refs/heads/main"]);
 		let other = sandbox.text(&folder, &["rev-parse", "refs/heads/other"]);
 		let tree = sandbox.root().join("second tree");
-		let title = String::from("Create worktree second tree");
+		let title = String::from("Add worktree second tree");
 		let start = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder));
 		for (branch, name, commit, content, follows) in [
 			(TreeBranch::existing("other"), "other", &other, "2\n", ""),
@@ -1053,7 +1053,7 @@ mod tests {
 			assert_eq!(fs::read(tree.join("file")).expect("checked out again"), b"2\n", "{name:?}");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Ok(Done::Undone(format!("Create worktree {name}"))),
+				Ok(Done::Undone(format!("Add worktree {name}"))),
 				"{name:?}"
 			);
 			assert!(Sandbox::is_gone(&tree), "{name:?}");
@@ -1254,10 +1254,7 @@ mod tests {
 		let created = sandbox.apply(&folder, Sandbox::new_tree(&tree, branch));
 		assert_eq!(sandbox.text(&tree, &["symbolic-ref", "HEAD"]), "refs/heads/other", "{created:?}");
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 	}
 
@@ -1276,7 +1273,7 @@ mod tests {
 		assert!(matches!(created, Err(GitError::Refused(_))), "{created:?}");
 		assert_eq!(fs::read(tree.join("file")).expect("checked out"), b"2\n", "{created:?}");
 		fs::remove_file(folder.join(".git/hooks/post-checkout")).expect("the test's own hook");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 		assert!(Sandbox::is_gone(&tree));
 	}
@@ -1342,7 +1339,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Create worktree tree"))),
+				Err(GitError::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left, "{since}");
@@ -1408,7 +1405,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&moved));
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Create worktree tree"))),
+				Err(GitError::UndoStale(String::from("Add worktree tree"))),
 				"{since:?}"
 			);
 			let now = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&moved));
@@ -1428,10 +1425,10 @@ mod tests {
 			let branch = branch.map(|branch| format!("refs/heads/{branch}").into_bytes());
 			smol::block_on(repository.tree_at(tree.as_os_str().as_bytes(), &branch)).expect("a state")
 		};
-		let create = String::from("Create worktree tree");
+		let create = String::from("Add worktree tree");
 		// the app is killed before git did anything, which leaves an entry and no change
 		journal.begin(Kind::Created, create.clone(), now(Some("topic"))).expect("written");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::never_happened("Create worktree tree")));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::never_happened("Add worktree tree")));
 		assert!(Sandbox::is_gone(&tree));
 		// the app is killed after git made the branch and the working tree
 		journal.begin(Kind::Created, create.clone(), now(Some("topic"))).expect("written");
@@ -1494,12 +1491,9 @@ mod tests {
 		let before = now(&sandbox.root().join("never made"), Some("left-behind"));
 		sandbox.git(&folder, &["branch", "left-behind", "other"]);
 		let after = now(&sandbox.root().join("never made"), Some("left-behind"));
-		let planted = journal.begin(Kind::Created, String::from("Create worktree never made"), before).expect("written");
+		let planted = journal.begin(Kind::Created, String::from("Add worktree never made"), before).expect("written");
 		journal.finish(planted, after).expect("written");
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Ok(Done::Undone(String::from("Create worktree never made")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree never made"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder), sandbox.snapshot(&tree)), left);
 	}
 
@@ -1580,7 +1574,7 @@ mod tests {
 			assert_eq!(sandbox.text(&made, &["symbolic-ref", "HEAD"]), "refs/heads/topic", "{format}");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Ok(Done::Undone(String::from("Create worktree made"))),
+				Ok(Done::Undone(String::from("Add worktree made"))),
 				"{format}"
 			);
 			assert!(Sandbox::is_gone(&made), "{format}");
@@ -1861,10 +1855,7 @@ mod tests {
 		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
 		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::HoldsSubmodules));
 		// the app removes no such working tree, so the undo can't either, and says so once
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		assert_eq!(
 			(sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree), sandbox.text(&inner, &["rev-parse", "HEAD"])),
@@ -1933,7 +1924,7 @@ mod tests {
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), made);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
@@ -2064,7 +2055,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		let branch = TreeBranch::new("topic", &commit, false);
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&tree, branch)), Ok(Done::Quietly));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		let kept = Invocation::git(Effect::Reads, &folder, &["cat-file", "-e"]).operand(commit);
@@ -2261,7 +2252,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder.join(".git/worktrees/tree")).files);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Create worktree tree"))),
+				Err(GitError::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!(
@@ -2464,10 +2455,7 @@ mod tests {
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown.clone()));
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
 		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NotAsAgreed));
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 		// so the working tree can still take its discard back
 		assert_eq!(
@@ -2599,10 +2587,7 @@ mod tests {
 		for agreed in [AtStake::default(), AtStake::gone()] {
 			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::HoldsSubmodules));
 		}
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		// the commit is checked out there without a branch, under no other name than this
 		let kept = folder.join(".git/worktrees/tree/modules/inner/HEAD");
@@ -2655,7 +2640,7 @@ mod tests {
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), made);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
 
@@ -2670,7 +2655,7 @@ mod tests {
 		let branch = TreeBranch::new("topic", "refs/heads/other", false);
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&root.join("link/tree"), branch)), Ok(Done::Quietly));
 		assert_eq!(sandbox.worktrees(&folder)[1].path, root.join("real/tree"));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert!(Sandbox::is_gone(&root.join("real/tree")));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
@@ -2844,7 +2829,7 @@ mod tests {
 			let left = sandbox.trees_and_branches(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Create worktree tree"))),
+				Err(GitError::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.trees_and_branches(&folder), left, "{since}");
@@ -2886,7 +2871,7 @@ mod tests {
 		sandbox.git(&folder, &["pack-refs", "--all"]);
 		let update = ["update-ref", "refs/heads/TOPIC", "refs/heads/other"];
 		sandbox.git(&folder, &update);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert!(Sandbox::is_gone(&tree));
 		let format = ["for-each-ref", "--format=%(refname) %(objectname)"];
 		let names = sandbox.text(&folder, &format);
@@ -2917,7 +2902,7 @@ mod tests {
 		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		fs::remove_file(folder.join(".git/hooks/reference-transaction")).expect("the test's own hook");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
 
@@ -2939,7 +2924,7 @@ mod tests {
 		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), made);
 		fs::remove_file(folder.join(".git/hooks/reference-transaction")).expect("the test's own hook");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
 
@@ -3050,10 +3035,7 @@ mod tests {
 		fs::write(tree.join("inner/notes"), b"nowhere else\n").expect("written");
 		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
 		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::HoldsSubmodules));
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(fs::read(tree.join("inner/notes")).expect("still there"), b"nowhere else\n");
 	}
 
@@ -3158,7 +3140,7 @@ mod tests {
 			let tree = sandbox.root().join("tree");
 			assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&tree, TreeBranch::existing("other"))), Ok(Done::Quietly));
 			assert_eq!(fs::read(folder.join(".git/worktrees/tree/gitdir")).expect("readable"), b"../../../../tree/.git\n");
-			let title = String::from("Create worktree tree");
+			let title = String::from("Add worktree tree");
 			if deleted {
 				fs::remove_dir_all(&tree).expect("removed");
 				assert_eq!(sandbox.at_stake(&folder, &tree), Ok(AtStake::gone()));
@@ -3206,7 +3188,7 @@ mod tests {
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove worktree tree"))));
 		assert_eq!(sandbox.snapshot(&tree), made);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 	}
 
 	#[test]
@@ -3244,7 +3226,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&tree, TreeBranch::existing("other"))), Ok(Done::Quietly));
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(AtStake::default()));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert!(Sandbox::is_gone(&tree));
 	}
 
@@ -3293,7 +3275,7 @@ mod tests {
 			}
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Create worktree outer"))),
+				Err(GitError::UndoStale(String::from("Add worktree outer"))),
 				"ignored: {ignored}"
 			);
 			assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&inner)), left, "ignored: {ignored}");
@@ -3392,7 +3374,7 @@ mod tests {
 				assert_eq!(created, Ok(Done::Quietly), "{asked:?}");
 				let real = sandbox.worktrees(&folder)[1].path.clone();
 				assert_eq!(sandbox.at_stake(&folder, &real), Ok(AtStake::default()), "{asked:?}");
-				let title = format!("Create worktree {}", tree.file_name().expect("name").display());
+				let title = format!("Add worktree {}", tree.file_name().expect("name").display());
 				if by_hand {
 					fs::remove_dir_all(&real).expect("removed");
 					assert_eq!(sandbox.at_stake(&folder, &real), Ok(AtStake::gone()), "{asked:?}");
@@ -3517,7 +3499,7 @@ mod tests {
 		);
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
-		for title in ["Remove worktree tree", "Create worktree tree"] {
+		for title in ["Remove worktree tree", "Add worktree tree"] {
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from(title))));
 		}
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
@@ -3540,7 +3522,7 @@ mod tests {
 			Some("output of a long night\n"),
 			"{undone:?}"
 		);
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Create worktree tree"))));
+		assert_eq!(undone, Err(GitError::UndoStale(String::from("Add worktree tree"))));
 	}
 
 	#[test]
@@ -3692,7 +3674,7 @@ mod tests {
 		let create = Sandbox::new_tree(&tree, TreeBranch::existing("pointer"));
 		assert_eq!(sandbox.apply(&folder, create), Ok(Done::Quietly));
 		// nothing changed since
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 	}
 
@@ -3774,7 +3756,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		let create = Sandbox::new_tree(&tree, TreeBranch::new("topic", "refs/heads/other", false));
 		assert_eq!(sandbox.apply(&folder, create), Ok(Done::Quietly));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
@@ -3829,7 +3811,7 @@ mod tests {
 		fs::write(sandbox.root().join("armed"), b"").expect("written");
 		let first = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(first, Err(GitError::Refused(_))), "{first:?}");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
 
@@ -3842,10 +3824,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		let create = Sandbox::new_tree(&tree, TreeBranch::new("topic", "refs/heads/other", false));
 		assert_eq!(sandbox.apply(&folder, create), Ok(Done::Quietly));
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create worktree tree")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
 
@@ -3880,7 +3859,7 @@ mod tests {
 		sandbox.tree_git(&folder, &["worktree", "remove"], &tree);
 		sandbox.git(&folder, &["checkout", "--quiet", "other"]);
 		let start = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder)), start);
 	}
 
@@ -3898,7 +3877,7 @@ mod tests {
 		let mine = Sandbox::draft("half an idea", "");
 		let nothing = Sandbox::draft("", "");
 		there().keep_draft(&nothing, &mine).expect("written");
-		let title = String::from("Create worktree tree");
+		let title = String::from("Add worktree tree");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)));
 		assert_eq!(there().draft(), mine);
 	}

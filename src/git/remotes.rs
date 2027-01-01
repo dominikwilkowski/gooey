@@ -250,7 +250,7 @@ impl Repository {
 			return self.without_undo(remove).await;
 		}
 		let before = self.remote_state(&[removed.to_vec()], true).await?;
-		let title = format!("Delete remote {}", name.display());
+		let title = format!("Remove remote {}", name.display());
 		let entry = self.change(Kind::Deleted, title, before, self.succeed(remove)).await?;
 		Ok(entry.map_or(Done::Quietly, Done::Deleted))
 	}
@@ -618,7 +618,7 @@ mod tests {
 				(Self::add_remote("second", "../second.git"), "Add remote second"),
 				(edit, "Edit remote origin"),
 				(Self::rename_remote("origin", "upstream"), "Rename remote origin to upstream"),
-				(Self::remove_remote("origin"), "Delete remote origin"),
+				(Self::remove_remote("origin"), "Remove remote origin"),
 			]
 		}
 
@@ -1057,7 +1057,7 @@ mod tests {
 		// nothing but the app holds the commit of the remote branch now
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(
 			(
 				sandbox.sorted_settings(&folder),
@@ -1087,7 +1087,7 @@ mod tests {
 		let left = (sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder));
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Delete remote origin")))
+			Err(GitError::UndoStale(String::from("Remove remote origin")))
 		);
 		// a remote that came back without its remote branches would look as if it had none
 		assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), left);
@@ -1293,7 +1293,7 @@ mod tests {
 		let past = format!("{:?}", sandbox.open(&folder).past());
 		assert!(past.contains("remote.work.url is https://somebody:[removed]@host.example/owner/repo.git again"), "{past}");
 		assert!(past.contains("remote.other.apitoken is [removed] again"), "{past}");
-		for title in ["Delete remote origin", "Delete remote other", "Edit remote work"] {
+		for title in ["Remove remote origin", "Remove remote other", "Edit remote work"] {
 			assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from(title))));
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from(title))));
 		}
@@ -1330,7 +1330,7 @@ mod tests {
 			None,
 			"git no longer stops halfway, and this test attacks nothing"
 		);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), start);
 		assert!(folder.join(".git/hooks/reference-transaction").exists());
 	}
@@ -1389,11 +1389,11 @@ mod tests {
 			(rename, "Rename remote origin to upstream", &["update-ref", "refs/remotes/upstream/new", "HEAD"]),
 			(rename, "Rename remote origin to upstream", &["remote", "add", "origin", "../other.git"]),
 			(rename, "Rename remote origin to upstream", &["config", "branch.main.remote", "elsewhere"]),
-			(remove, "Delete remote origin", &["remote", "add", "origin", "../other.git"]),
-			(remove, "Delete remote origin", &["remote", "add", "Origin", "../other.git"]),
-			(remove, "Delete remote origin", &["config", "branch.main.remote", "elsewhere"]),
+			(remove, "Remove remote origin", &["remote", "add", "origin", "../other.git"]),
+			(remove, "Remove remote origin", &["remote", "add", "Origin", "../other.git"]),
+			(remove, "Remove remote origin", &["config", "branch.main.remote", "elsewhere"]),
 			// a remote branch that is back as it was is no change, and one that is something else is
-			(remove, "Delete remote origin", &["update-ref", "refs/remotes/origin/main", "HEAD^{tree}"]),
+			(remove, "Remove remote origin", &["update-ref", "refs/remotes/origin/main", "HEAD^{tree}"]),
 		];
 		for (action, title, since) in cases {
 			let sandbox = Sandbox::new();
@@ -1419,7 +1419,7 @@ mod tests {
 		let (folder, _) = sandbox.with_remote("killed");
 		let repository = sandbox.open(&folder);
 		let journal = Journal::new(&folder.join(".git"));
-		let title = String::from("Delete remote origin");
+		let title = String::from("Remove remote origin");
 		let names = [b"origin".to_vec()];
 		// the app is killed before git did anything, which leaves an entry and no change
 		let before = smol::block_on(repository.remote_state(&names, true)).expect("a state");
@@ -1459,7 +1459,7 @@ mod tests {
 		// the settings that this try wrote back are no change by somebody else, so the next try brings back the
 		// remote branches too, which nothing else would
 		fs::remove_file(folder.join(".git/hooks/reference-transaction")).expect("the hook goes");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(sandbox.remote_state(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1531,7 +1531,7 @@ mod tests {
 		assert_eq!(sandbox.remote_branches(&folder), "");
 		assert_eq!(
 			smol::block_on(repository.apply(Action::Undo(None))),
-			Ok(Done::Undone(String::from("Delete remote origin")))
+			Ok(Done::Undone(String::from("Remove remote origin")))
 		);
 		assert_eq!(state(), start);
 	}
@@ -1688,7 +1688,7 @@ mod tests {
 		assert_eq!(sandbox.text(&folder, &switch), "true");
 		let removed = sandbox.apply(&folder, Sandbox::remove_remote("origin"));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(sandbox.text(&folder, &switch), "true");
 	}
 
@@ -1834,7 +1834,7 @@ mod tests {
 		assert!(pointer.contains(theirs), "{pointer}");
 		let removed = sandbox.apply(&folder, Sandbox::remove_remote("origin"));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(sandbox.sorted_settings(&folder), start);
 		assert_eq!(head().expect("a pointer"), pointer);
 	}
@@ -1901,7 +1901,7 @@ mod tests {
 		for setting in of_another {
 			assert_eq!(sandbox.text(&folder, &["config", "--local", "--get", setting]), address);
 		}
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(sandbox.remote_state(&folder), start);
 		assert!(!sandbox.log_shows(b"HUNTER2"), "it is shown in the activity log");
 		// the undo notes keep what the branches say in full
@@ -2223,7 +2223,7 @@ mod tests {
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Delete remote origin"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove remote origin"))));
 		assert_eq!(sandbox.remote_state(&folder), start);
 	}
 

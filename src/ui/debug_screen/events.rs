@@ -328,7 +328,7 @@ impl Events {
 					.child(
 						DebugWindow::wrapped()
 							.child(DebugWindow::button("Show History", sections(true)))
-							.child(DebugWindow::button("Show Working Copy", sections(false))),
+							.child(DebugWindow::button("Show Working Tree", sections(false))),
 					)
 					.child(Self::answer("Still Loading", "Nothing was read yet", || None, cx))
 					.child(Self::answer(

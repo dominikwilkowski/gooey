@@ -31,7 +31,7 @@ use {
 struct Start;
 
 impl Start {
-	/// twenty lines, long enough for two chunks
+	/// twenty lines, long enough for two hunks
 	fn lines(changed: &[usize]) -> String {
 		let line = |number| match changed.contains(&number) {
 			true => format!("changed {number}\n"),
@@ -51,7 +51,7 @@ impl Start {
 		place.commit("main.txt", "from main\n")
 	}
 
-	/// the history with two changed chunks of a file that nothing is staged of
+	/// the history with two changed hunks of a file that nothing is staged of
 	fn changed(place: &Place) -> Outcome {
 		Self::history(place)?;
 		place.write("base.txt", &Self::lines(&[2, 3, 18]))

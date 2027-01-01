@@ -275,7 +275,7 @@ impl Section {
 impl Display for Section {
 	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
 		formatter.write_str(match self {
-			Self::WorkingCopy => "Working Copy",
+			Self::WorkingCopy => "Working Tree",
 			Self::History => "History",
 			Self::Stashes => "Stashes",
 			Self::Settings => "Settings",
@@ -1199,7 +1199,7 @@ impl MainWindow {
 		let refresh = ToolbarButton::sends("Refresh", IconName::RefreshCw, Box::new(Refresh));
 		let refresh = refresh.enabled(self.can_refresh(cx));
 		let apply_stash = ToolbarButton::sends("Apply Stash", IconName::ArchiveRestore, Box::new(ApplyStash));
-		let save_stash = ToolbarButton::sends("Save Stash", IconName::Archive, Box::new(SaveStash));
+		let save_stash = ToolbarButton::sends("Stash", IconName::Archive, Box::new(SaveStash));
 		let activity = ToolbarButton::sends("Activity", IconName::ScrollText, Box::new(ShowActivity));
 		let undoing = self.undo_button(cx);
 		let whole = self.focus.clone();
@@ -1477,7 +1477,7 @@ impl MainWindow {
 		let (target, creates, action): (_, _, Box<dyn gpui::Action>) = match title {
 			"Branches" => (Some(Target::Branches), "Create New Branch\u{2026}", Box::new(CreateNewBranch)),
 			"Tags" => (Some(Target::Tags), "Create New Tag\u{2026}", Box::new(CreateNewTag)),
-			Related::WORKTREES => (None, "Create New Worktree\u{2026}", Box::new(CreateNewWorktree)),
+			Related::WORKTREES => (None, "Add New Worktree\u{2026}", Box::new(CreateNewWorktree)),
 			"Remotes" => (None, "Add New Remote\u{2026}", Box::new(AddRemote)),
 			_ => return heading.into_any_element(),
 		};
@@ -3246,7 +3246,7 @@ mod tests {
 		assert_eq!(click("Tags v1", 1), shown("refs/tags/v1"));
 		assert_eq!(click("Workspace History", 1), (Section::History, None));
 		click("Branches other", 1);
-		assert_eq!(click("Workspace Working Copy", 1), (Section::WorkingCopy, None));
+		assert_eq!(click("Workspace Working Tree", 1), (Section::WorkingCopy, None));
 		let head = || sandbox.text(&folder, &["branch", "--show-current"]);
 		assert_eq!(head(), "main");
 		assert_eq!(click("Branches other", 2), shown("refs/heads/other"));
@@ -3544,7 +3544,7 @@ mod tests {
 		MainWindow::until_status(&window, cx, |status| status.stashes == 1);
 		assert_eq!(status(), "M  c");
 		assert_eq!(sandbox.text(&folder, &["stash", "list", "--format=%gs"]), "On main: three of them");
-		MainWindow::undo(&window, cx, "Save stash");
+		MainWindow::undo(&window, cx, "Stash");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3573,7 +3573,7 @@ mod tests {
 		cx.simulate_keystrokes("enter");
 		MainWindow::until_status(&window, cx, |status| status.stashes == 0);
 		assert_eq!(sandbox.snapshot(&folder), changed);
-		for (title, stashed, files) in [("Apply stash", "On main: half an idea", &start), ("Save stash", "", &changed)] {
+		for (title, stashed, files) in [("Apply stash", "On main: half an idea", &start), ("Stash", "", &changed)] {
 			MainWindow::undo(&window, cx, title);
 			assert_eq!((&stashes()[..], &sandbox.snapshot(&folder)), (stashed, files));
 		}
@@ -3610,7 +3610,7 @@ mod tests {
 			// one step for the apply, also where it deleted the stash, and one for the save
 			MainWindow::undo(&window, cx, "Apply stash");
 			assert_eq!((sandbox.snapshot(&folder), stashes()), (clean, saved));
-			MainWindow::undo(&window, cx, "Save stash");
+			MainWindow::undo(&window, cx, "Stash");
 			assert_eq!(sandbox.snapshot(&folder), start, "{restages} {deletes}");
 			assert_eq!(stashes(), "");
 			let is_undoable = cx.update(|window, cx| window.is_action_available(&Undo, cx));
@@ -4584,24 +4584,24 @@ mod tests {
 			let status = smol::block_on(sandbox.open(&folder).status()).expect("a status");
 			MainWindow::title("lab", section, Some(&status))
 		};
-		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Copy (main \u{2013} 0 Changed Files)");
+		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Tree (main \u{2013} 0 Changed Files)");
 		fs::write(folder.join("file"), "2\n").expect("written");
-		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Copy (main \u{2013} 1 Changed File)");
+		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Tree (main \u{2013} 1 Changed File)");
 		for file in ["a", "b", "c"] {
 			fs::write(folder.join(file), "2\n").expect("written");
 		}
-		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Copy (main \u{2013} 4 Changed Files)");
+		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Tree (main \u{2013} 4 Changed Files)");
 		assert_eq!(title(Section::History), "lab \u{2013} History");
 		sandbox.git(&folder, &["checkout", "--quiet", "--detach"]);
 		let commit = sandbox.text(&folder, &["rev-parse", "HEAD"]);
 		assert_eq!(
 			title(Section::WorkingCopy),
-			format!("lab \u{2013} Working Copy ({} (detached) \u{2013} 4 Changed Files)", &commit[..8])
+			format!("lab \u{2013} Working Tree ({} (detached) \u{2013} 4 Changed Files)", &commit[..8])
 		);
 		sandbox.git(&folder, &["stash", "push", "--quiet"]);
 		assert_eq!(title(Section::Stashes), "lab \u{2013} Stashes (1 Stash)");
 		// nothing is claimed about files that are not read yet
-		assert_eq!(MainWindow::title("lab", Section::WorkingCopy, None), "lab \u{2013} Working Copy");
+		assert_eq!(MainWindow::title("lab", Section::WorkingCopy, None), "lab \u{2013} Working Tree");
 	}
 
 	#[test]
@@ -5304,7 +5304,7 @@ mod tests {
 			let is_named = cx.debug_bounds("step repository").is_some();
 			(is_named, view.read_with(cx, |this, _| this.title.clone()))
 		};
-		let inside = "project \u{2013} Working Copy (main \u{2013} 0 Changed Files)";
+		let inside = "project \u{2013} Working Tree (main \u{2013} 0 Changed Files)";
 		assert_eq!(shown(cx), (true, String::from(inside)));
 		let first = cx.debug_bounds("step repositories").expect("the first step");
 		cx.simulate_click(first.center(), Modifiers::none());
@@ -5421,7 +5421,7 @@ mod tests {
 					"toolbar Pull",
 					"toolbar Push",
 					"toolbar Apply Stash",
-					"toolbar Save Stash",
+					"toolbar Stash",
 					"toolbar Merge",
 					"toolbar Rebase",
 					"toolbar Finder",

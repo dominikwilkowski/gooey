@@ -324,7 +324,7 @@ mod tests {
 				"tags: Create New Tag (, topic, )",
 				"head: Merge (topic)",
 				"remote branch: Push Branch (topic, origin/there)",
-				"remote: Publish Branch (topic, fork, topic)",
+				"remote: Push Branch (topic, fork, topic)",
 			]
 		);
 		let remote = Dragged::Row(Target::remote("origin/topic"));
@@ -338,10 +338,7 @@ mod tests {
 			]
 		);
 		let tag = Dragged::Row(BranchRow::tag(OsStr::new("v1")));
-		assert_eq!(
-			tag.takers(false, false),
-			["branches: Create New Branch (, tags/v1)", "remote: Publish Tag (v1, fork)",]
-		);
+		assert_eq!(tag.takers(false, false), ["branches: Create New Branch (, tags/v1)", "remote: Push Tag (v1, fork)",]);
 		let commit = Dragged::Commit(Commit { hash: "0123456789abcdef".repeat(4), ..Commit::default() });
 		let hash = "0123456789abcdef".repeat(4);
 		assert_eq!(

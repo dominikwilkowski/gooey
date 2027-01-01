@@ -124,9 +124,9 @@ impl Question {
 				(Field::Remote, String::from("origin")),
 			],
 			..Self::plain(
-				"Publish Tag",
+				"Push Tag",
 				"Pushes a local tag to the remote you pick.",
-				"Publish Tag",
+				"Push Tag",
 				Self::pushing(OsString::new(), OsString::new()),
 			)
 		}

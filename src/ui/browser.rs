@@ -109,7 +109,7 @@ impl BlameWindow {
 		let repository = folder.file_name().unwrap_or_default().to_string_lossy();
 		let place = match &commit {
 			Some(commit) => Commit::short(commit),
-			None => "Working Copy",
+			None => "Working Tree",
 		};
 		let title = SharedString::from(format!("{repository} \u{2013} Blame ({place})"));
 		let options = WindowOptions {

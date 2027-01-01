@@ -328,7 +328,7 @@ impl Stashes {
 					let (applied, applying) = (in_menu.commit.clone(), session.clone());
 					let (deleted, deleting) = (in_menu.clone(), session.clone());
 					let apply = PopupMenuItem::new("Apply Stash\u{2026}");
-					let delete = PopupMenuItem::new("Delete Stash\u{2026}");
+					let delete = PopupMenuItem::new("Drop Stash\u{2026}");
 					menu
 						.item(apply.on_click(move |_, window, cx| Self::ask_to_apply(&applying, Some(applied.clone()), window, cx)))
 						.separator()
@@ -674,7 +674,7 @@ mod tests {
 		cx.run_until_parked();
 		assert_eq!(rows(cx), [""; 0]);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(undone, Ok(Done::Undone(String::from("Delete stash"))));
+		assert_eq!(undone, Ok(Done::Undone(String::from("Drop stash"))));
 		assert_eq!(Stashes::read_in(&sandbox, &folder)[0].message, "On main: newest");
 	}
 }

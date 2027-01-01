@@ -427,7 +427,7 @@ impl Render for Sheet {
 		let rows = rows.child(Self::row(place, self.place_row(window, cx))).child(below_the_folder);
 		match &self.way {
 			Way::Clone { .. } => rows,
-			Way::Create { branch } => rows.child(Self::field_row("First Branch:", branch)),
+			Way::Create { branch } => rows.child(Self::field_row("Initial Branch:", branch)),
 		}
 	}
 }

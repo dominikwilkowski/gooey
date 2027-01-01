@@ -46,10 +46,10 @@ impl Journey {
 			..Self::PLAIN
 		},
 		Self {
-			name: "stage a chunk",
+			name: "stage a hunk",
 			start: Start::changed,
 			ask: &[Self::SHOWS_CHANGES, |app| app.click("base.txt").map(drop)],
-			go: |app| app.click("Stage Chunk#2"),
+			go: |app| app.click("Stage Hunk#2"),
 			by_hand: |place| place.stage("base.txt", &Start::lines(&[18])),
 			..Self::PLAIN
 		},
@@ -66,13 +66,13 @@ impl Journey {
 			..Self::PLAIN
 		},
 		Self {
-			name: "unstage a chunk",
+			name: "unstage a hunk",
 			start: Start::staged,
 			ask: &[Self::SHOWS_CHANGES, |app| {
 				app.click("base.txt")?;
 				app.click("Staged").map(drop)
 			}],
-			go: |app| app.click("Unstage Chunk"),
+			go: |app| app.click("Unstage Hunk"),
 			by_hand: |place| place.stage("base.txt", &Start::lines(&[])),
 			..Self::PLAIN
 		},
@@ -119,11 +119,11 @@ impl Journey {
 			..Self::PLAIN
 		},
 		Self {
-			name: "discard a chunk",
+			name: "discard a hunk",
 			start: Start::changed,
 			ask: &[Self::SHOWS_CHANGES, |app| {
 				app.click("base.txt")?;
-				app.click("Discard Chunk#1").map(drop)
+				app.click("Discard Hunk#1").map(drop)
 			}],
 			go: |app| app.click(Words::DISCARD),
 			by_hand: |place| place.write("base.txt", &Start::lines(&[18])),

@@ -204,7 +204,7 @@ impl CommitArea {
 
 	pub fn new(session: Entity<Session>, afterwards: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
 		let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Commit Subject"));
-		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder("Detailed Description"));
+		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder("Commit Body"));
 		let (title, body) = (subject.clone(), description.clone());
 		let highlight = cx.new(|cx| MessageHighlight::new(title, body, cx));
 		let focus = cx.focus_handle();
@@ -816,7 +816,7 @@ impl Render for CommitArea {
 				cx.notify();
 			}),
 		);
-		let skip_hooks = Checkbox::new("skip-hooks").label("Skip Hooks").checked(skips).on_click(cx.listener(
+		let skip_hooks = Checkbox::new("skip-hooks").label("No Verify").checked(skips).on_click(cx.listener(
 			|this, ticked: &bool, _, cx| {
 				let folder = this.session.read(cx).repository.folder().to_path_buf();
 				SettingsFile::skip_hooks(&folder, Hooked::Commit, *ticked, cx);

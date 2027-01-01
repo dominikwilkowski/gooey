@@ -174,7 +174,7 @@ impl Side {
 				let name = Self::quoted(&listed.message);
 				let there = Self {
 					role: match listed.branch {
-						Some(branch) => format!("Stash saved on {branch}").into(),
+						Some(branch) => format!("Stashed on {branch}").into(),
 						None => "Stash".into(),
 					},
 					detail: Some(When::day(stash.when, zone).into()),
@@ -1386,7 +1386,7 @@ mod tests {
 					&["stash", "apply"],
 				],
 			),
-			[["Applying onto", "Add the topic"], ["Stash saved on main", "an idea"]],
+			[["Applying onto", "Add the topic"], ["Stashed on main", "an idea"]],
 		),
 		(
 			(

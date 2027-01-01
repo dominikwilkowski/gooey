@@ -538,7 +538,7 @@ mod tests {
 				("Default folder:", First::Whole("folder field")),
 				("Fetch in the background:", First::Whole("interval")),
 				("Keep undo history:", First::Whole("undo-kept")),
-				("Working copy:", First::Whole("asks")),
+				("Working tree:", First::Whole("asks")),
 				("Updates:", First::Whole("updates")),
 				("Notifications:", First::Text),
 			],

@@ -711,9 +711,9 @@ impl WorkingCopy {
 	/// one that stages them or takes them out again
 	fn chunk_buttons(side: Side, untracked: bool, some_picked: bool) -> (Option<&'static str>, &'static str) {
 		let (discard, change) = match (side, some_picked) {
-			(Side::Unstaged, false) => (Some("Discard Chunk"), "Stage Chunk"),
+			(Side::Unstaged, false) => (Some("Discard Hunk"), "Stage Hunk"),
 			(Side::Unstaged, true) => (Some("Discard Lines"), "Stage Lines"),
-			(Side::Staged, false) => (None, "Unstage Chunk"),
+			(Side::Staged, false) => (None, "Unstage Hunk"),
 			(Side::Staged, true) => (None, "Unstage Lines"),
 		};
 		(discard.filter(|_| !untracked), change)
@@ -1163,7 +1163,7 @@ impl WorkingCopy {
 			.child(list)
 	}
 
-	/// what the diff holds, in words: "2 chunks, 3 insertions, 1 deletion"
+	/// what the diff holds, in words: "2 hunks, 3 insertions, 1 deletion"
 	/// nothing where the rows show no lines that could be counted: an image, a conflict, a file that is too large, a
 	/// submodule, or a file that only got a new name or mode
 	fn summary(files: &[FileDiff]) -> String {
@@ -1185,7 +1185,7 @@ impl WorkingCopy {
 		};
 		format!(
 			"{}, {}, {}",
-			Changeset::counted(hunks.len(), "chunk", "chunks"),
+			Changeset::counted(hunks.len(), "hunk", "hunks"),
 			Changeset::counted(count(LineKind::Added), "insertion", "insertions"),
 			Changeset::counted(count(LineKind::Removed), "deletion", "deletions")
 		)
@@ -1572,7 +1572,7 @@ mod tests {
 			});
 		}
 
-		/// shows a file that git doesn't track, changes the disk behind the back of the app, clicks Stage Chunk and
+		/// shows a file that git doesn't track, changes the disk behind the back of the app, clicks Stage Hunk and
 		/// says how that ended
 		fn chunk_staged_after(folder: &Path, sandbox: &Sandbox, change: &dyn Fn()) -> Result<Done, GitError> {
 			let mut cx = TestAppContext::single();
@@ -1853,13 +1853,13 @@ mod tests {
 	#[test]
 	fn chunk_buttons_test_lines_go_one_by_one_only_from_what_is_not_staged_of_a_tracked_file() {
 		let buttons = WorkingCopy::chunk_buttons;
-		assert_eq!(buttons(Side::Unstaged, false, false), (Some("Discard Chunk"), "Stage Chunk"));
+		assert_eq!(buttons(Side::Unstaged, false, false), (Some("Discard Hunk"), "Stage Hunk"));
 		assert_eq!(buttons(Side::Unstaged, false, true), (Some("Discard Lines"), "Stage Lines"));
 		// what is staged is taken out, never thrown away from here
-		assert_eq!(buttons(Side::Staged, false, false), (None, "Unstage Chunk"));
+		assert_eq!(buttons(Side::Staged, false, false), (None, "Unstage Hunk"));
 		assert_eq!(buttons(Side::Staged, false, true), (None, "Unstage Lines"));
 		// a file that git doesn't track has no lines that could go, on whichever side it is asked for
-		assert_eq!(buttons(Side::Unstaged, true, false), (None, "Stage Chunk"));
+		assert_eq!(buttons(Side::Unstaged, true, false), (None, "Stage Hunk"));
 		assert_eq!(buttons(Side::Staged, true, true), (None, "Unstage Lines"));
 	}
 
@@ -1936,10 +1936,10 @@ mod tests {
 
 	#[test]
 	fn summary_test_counts_and_their_words() {
-		assert_eq!(WorkingCopy::summary(&Picked::sample()), "3 chunks, 3 insertions, 2 deletions");
+		assert_eq!(WorkingCopy::summary(&Picked::sample()), "3 hunks, 3 insertions, 2 deletions");
 		let one = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n";
 		let one = FileDiff::parse(one.as_bytes()).expect("a readable diff");
-		assert_eq!(WorkingCopy::summary(&one), "1 chunk, 1 insertion, 1 deletion");
+		assert_eq!(WorkingCopy::summary(&one), "1 hunk, 1 insertion, 1 deletion");
 		assert_eq!(WorkingCopy::summary(&[FileDiff::too_large()]), "");
 	}
 
@@ -1956,7 +1956,7 @@ mod tests {
 			"diff --git a/in b/in\ndeleted file mode 160000\nindex {old}..{zero}\n--- a/in\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit {old}\ndiff --git a/in b/in\nnew file mode 100644\nindex {zero}..{new}\n--- /dev/null\n+++ b/in\n@@ -0,0 +1,2 @@\n+one\n+two\n",
 			zero = "0".repeat(40)
 		);
-		assert_eq!(summary(&replaced), "1 chunk, 2 insertions, 0 deletions");
+		assert_eq!(summary(&replaced), "1 hunk, 2 insertions, 0 deletions");
 	}
 
 	#[test]

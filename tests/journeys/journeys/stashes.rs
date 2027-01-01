@@ -15,7 +15,7 @@ impl Journey {
 					app.tick("Include Untracked Files", true)
 				},
 			],
-			go: |app| app.click("Save Stash"),
+			go: |app| app.click("Stash"),
 			by_hand: |place| place.git("stash push --quiet --include-untracked --message later"),
 			sha256: true,
 			..Self::PLAIN
@@ -27,7 +27,7 @@ impl Journey {
 				app.choose_on(Self::FIRST_STRANGE, "Stash 5 Files…")?;
 				app.fill(Words::MESSAGE, "later").map(drop)
 			}],
-			go: |app| app.click("Save Stash"),
+			go: |app| app.click("Stash"),
 			by_hand: |place| place.git("stash push --quiet --message later"),
 			..Self::PLAIN
 		},
@@ -62,9 +62,9 @@ impl Journey {
 			start: Start::stashed,
 			ask: &[|app| {
 				app.click(Words::STASHES)?;
-				app.choose_on("later", "Delete Stash…").map(drop)
+				app.choose_on("later", "Drop Stash…").map(drop)
 			}],
-			go: |app| app.click("Delete Stash"),
+			go: |app| app.click("Drop Stash"),
 			by_hand: |place| place.git("stash drop --quiet"),
 			..Self::PLAIN
 		},

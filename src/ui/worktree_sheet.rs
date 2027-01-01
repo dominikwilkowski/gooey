@@ -60,7 +60,7 @@ impl WorktreeSheet {
 	pub fn ask(session: &WeakEntity<Session>, from: OsString, window: &mut Window, cx: &mut App) {
 		let begun = session.clone();
 		let look = |repository: Repository| async move { repository.worktrees().await };
-		Session::look(session, "Create New Worktree", window, cx, look, move |trees, window, cx| {
+		Session::look(session, "Add New Worktree", window, cx, look, move |trees, window, cx| {
 			if Session::drops_question(&begun, window, cx) {
 				return;
 			}
@@ -224,7 +224,7 @@ impl WorktreeSheet {
 		window.open_alert_dialog(cx, move |alert, _, cx| {
 			let (pressed, returned, chosen) = (answer.clone(), answer.clone(), answer.clone());
 			let confirm = Button::new("ok")
-				.label("Create Worktree")
+				.label("Add Worktree")
 				.primary()
 				.off(shown.read(cx).asked(cx).is_none())
 				.on_click(move |_, window, cx| pressed(window, cx));
@@ -236,7 +236,7 @@ impl WorktreeSheet {
 				.bg(Gooey::sheet(cx))
 				.centered()
 				.width(px(520.))
-				.title("Create New Worktree")
+				.title("Add New Worktree")
 				.description("A worktree is another folder of this repository, with its own branch checked out.")
 				.child(fields)
 				.footer(DialogFooter::new().child(Gooey::cancel()).child(confirm))

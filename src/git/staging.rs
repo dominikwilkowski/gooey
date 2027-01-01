@@ -781,7 +781,7 @@ mod tests {
 		let diff = Sandbox::shown(&repository, Side::Staged, "file");
 		assert_eq!(smol::block_on(repository.unstage_lines(&diff, &diff.changes())), Ok(()));
 		let deleted = FileState::Changed { staged: None, unstaged: Some(Change::Deleted) };
-		assert_eq!(Sandbox::state_in(&repository, "file"), deleted, "the chunk button did nothing");
+		assert_eq!(Sandbox::state_in(&repository, "file"), deleted, "the hunk button did nothing");
 	}
 
 	#[test]

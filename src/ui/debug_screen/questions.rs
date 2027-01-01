@@ -61,27 +61,27 @@ impl Questions {
 		("Fetch", |references| Some(Question::fetch().among(references.clone()))),
 		("Pull", |references| Some(Question::pull(references))),
 		("Push", Question::push),
-		("Publish a Branch", |references| Some(Question::publish("topic").among(references.clone()))),
-		("Publish a Tag", |references| Some(Question::publish_tag("v1.0.0").among(references.clone()))),
+		("Push a New Branch", |references| Some(Question::publish("topic").among(references.clone()))),
+		("Push a Tag", |references| Some(Question::publish_tag("v1.0.0").among(references.clone()))),
 		("Force Push", |_| Question::force_push(Samples::overwrite(false))),
 		("Force Push to Main", |_| Question::force_push(Samples::overwrite(true))),
 		("Add Remote", |_| Some(Question::add_remote())),
 		("Edit Remote", |_| Some(Self::remote(RemoteTask::Edit))),
 		("Rename Remote", |_| Some(Self::remote(RemoteTask::Rename))),
-		("Delete Remote", |_| Some(Self::remote(RemoteTask::Delete))),
+		("Remove Remote", |_| Some(Self::remote(RemoteTask::Delete))),
 		("Rename Remote Branch", |_| Some(Self::remote(RemoteTask::RenameBranch))),
 		("Delete Remote Branch", |_| Some(Self::remote(RemoteTask::DeleteBranch))),
 	];
 	const STASHES: [(&'static str, Make); 6] = [
 		("Stash Before a Switch", |_| Some(Question::stash(Action::Switch("topic".into())))),
-		("Save Stash", |_| Some(Question::save_stash())),
+		("Stash", |_| Some(Question::save_stash())),
 		("Stash Some Files", |_| {
 			let files = Samples::status().files;
 			Some(Question::stash_files(&Meant { files: files.iter().take(3).collect() }, &files))
 		}),
 		("Apply Stash", |_| Some(Question::apply_stash(Samples::stashes(), None))),
 		("Apply a Stashed File", |_| Some(Question::apply_stashed_file(String::from("3f1c9a7b"), Samples::stashed_file()))),
-		("Delete Stash", |_| Some(Question::delete_stash("3f1c9a7b", "half an idea"))),
+		("Drop Stash", |_| Some(Question::delete_stash("3f1c9a7b", "half an idea"))),
 	];
 
 	fn discard() -> Option<Question> {
