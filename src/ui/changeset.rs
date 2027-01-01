@@ -24,8 +24,8 @@ use {
 		working_copy::WorkingCopy,
 	},
 	crate::{
-		git::{GitError, StashedFile},
-		vcs::{Body, Change, Commit, Details, FileDiff, LineKind, Person},
+		git::StashedFile,
+		vcs::{Body, Change, Commit, Details, Failure, FileDiff, LineKind, Person},
 	},
 	gpui::{
 		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FontWeight, HitboxBehavior, Hsla,
@@ -467,14 +467,14 @@ impl Changeset {
 				for file in &mut content.files[tracked..] {
 					file.beside = beside.cloned();
 				}
-				Ok::<_, GitError>(content)
+				Ok::<_, Failure>(content)
 			};
-			let content = cx.background_spawn(details.runner().until_stopped(read)).await.unwrap_or(Err(GitError::Stopped));
+			let content = cx.background_spawn(details.runner().until_stopped(read)).await.unwrap_or(Err(Failure::Stopped));
 			// the view may be gone by the time git answers
 			this
 				.update(cx, |this, cx| {
 					// a refresh runs into the same refusal and brings up the question, where this pane would be a dead end
-					if matches!(content, Err(GitError::NamesPrograms(_))) {
+					if matches!(content, Err(Failure::NamesPrograms(_))) {
 						this.session.update(cx, |session, cx| session.refresh(cx));
 					}
 					if let Some(shown) = &mut this.shown {
@@ -1142,7 +1142,7 @@ impl Render for Changeset {
 		match &shown.content {
 			Loaded::Loading => pane.child(message(String::from("Loading the commit\u{2026}"), theme.muted_foreground)),
 			// nothing was changed by reading, so the words for a change that was stopped would be wrong
-			Loaded::Failed(GitError::Stopped) => {
+			Loaded::Failed(Failure::Stopped) => {
 				pane.child(message(String::from("Stopped. Click the commit again to load it."), theme.muted_foreground))
 			}
 			Loaded::Failed(error) => pane.child(message(error.to_string(), theme.danger)),

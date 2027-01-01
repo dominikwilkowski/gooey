@@ -1,5 +1,5 @@
 use {
-	super::{Done, GitError, Repository},
+	super::{Done, Failure, Repository},
 	crate::{
 		command::{Effect, Invocation, InvocationError},
 		undo::{Entry, JournalError, Kind, State},
@@ -21,7 +21,7 @@ pub struct NewTag {
 }
 
 impl Repository {
-	pub(super) async fn create_tag(&self, new: &NewTag) -> Result<Done, GitError> {
+	pub(super) async fn create_tag(&self, new: &NewTag) -> Result<Done, Failure> {
 		let reference = self.new_tag_reference(&new.name).await?;
 		// tagged by its hash, so that the word for the commit can't be read as anything else
 		let commit = self.resolved(&new.revision).await?;
@@ -45,7 +45,7 @@ impl Repository {
 	}
 
 	/// deletes a tag, whose object is kept for as long as the undo entry lives
-	pub(super) async fn delete_tag(&self, name: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn delete_tag(&self, name: &OsStr) -> Result<Done, Failure> {
 		let reference = Self::tag_reference(name);
 		// the tag must be there under exactly this name, and no pointer must be left without it
 		self.can_go(&reference).await?;
@@ -58,15 +58,15 @@ impl Repository {
 	}
 
 	/// a tag as it is now, named in full, in the form the undo journal compares
-	pub(super) async fn tag(&self, reference: &[u8]) -> Result<State, GitError> {
+	pub(super) async fn tag(&self, reference: &[u8]) -> Result<State, Failure> {
 		Ok(State::Tag { name: reference.to_vec(), object: self.exact(reference).await? })
 	}
 
 	/// takes back an action that made or deleted a tag
-	pub(super) async fn put_tag_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_tag_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::Tag { name, object: before }, State::Tag { object: left, .. }) = (&entry.before, after) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a tag that was moved since, or a name that is taken again, would be lost or overwritten
 		if now != after {
@@ -95,7 +95,7 @@ impl Repository {
 					.and_then(|again| again.operand(object.as_str()));
 				again.map(|again| again.value(""))
 			}
-			_ => return Err(GitError::Journal(JournalError::Damaged)),
+			_ => return Err(Failure::Journal(JournalError::Damaged)),
 		};
 		self.succeed_among_names(back.map_err(|_| stale())?).await?;
 		self.journal().retire(entry.id)?;
@@ -103,16 +103,16 @@ impl Repository {
 	}
 
 	/// the name in full of a tag that is about to be made
-	async fn new_tag_reference(&self, name: &OsStr) -> Result<Vec<u8>, GitError> {
+	async fn new_tag_reference(&self, name: &OsStr) -> Result<Vec<u8>, Failure> {
 		let reference = Self::tag_reference(name);
 		// this command reads its words by their place, and the option before the name changes nothing for a name
 		// that has a folder in front
 		let check = Invocation::git(Effect::Reads, &self.folder, &["check-ref-format"]);
 		let check = check.option("--allow-onelevel", OsStr::from_bytes(&reference));
 		if self.optional(check).await?.is_none() {
-			return Err(GitError::NotATagName);
+			return Err(Failure::NotATagName);
 		}
-		if self.in_the_way(&reference, None).await?.is_empty() { Ok(reference) } else { Err(GitError::NameTaken) }
+		if self.in_the_way(&reference, None).await?.is_empty() { Ok(reference) } else { Err(Failure::NameTaken) }
 	}
 
 	/// the command that deletes exactly this tag, and not one that differs only in how an accent is written
@@ -130,7 +130,7 @@ mod tests {
 	use {
 		super::NewTag,
 		crate::{
-			git::{Action, Done, FetchFrom, GitError},
+			git::{Action, Done, Failure, FetchFrom},
 			sandbox::Sandbox,
 		},
 		std::{ffi::OsString, fs, path::Path},
@@ -297,7 +297,7 @@ mod tests {
 		let points_at = || sandbox.text(&folder, &["for-each-ref", "--format=%(symref)", "refs/tags/latest"]);
 		for name in ["latest", "v1"] {
 			let refused = sandbox.apply(&folder, Action::DeleteTag(OsString::from(name)));
-			assert_eq!(refused, Err(GitError::PointerReference), "{name}");
+			assert_eq!(refused, Err(Failure::PointerReference), "{name}");
 			assert_eq!(sandbox.tags(&folder), tags, "{name}");
 			assert_eq!(points_at(), "refs/tags/v1", "{name}");
 		}
@@ -305,7 +305,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tag("v2", "main", None)), Ok(Done::Quietly));
 		sandbox.git(&folder, &["symbolic-ref", "refs/tags/newest", "refs/tags/v2"]);
 		let tags = sandbox.tags(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::PointerReference));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::PointerReference));
 		assert_eq!(sandbox.tags(&folder), tags);
 	}
 
@@ -329,7 +329,7 @@ mod tests {
 			sandbox.git(&folder, &["pack-refs", "--all"]);
 			let tags = sandbox.tags(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{action} {since}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{action} {since}: {undone:?}");
 			assert_eq!(sandbox.tags(&folder), tags, "{action} {since}");
 		}
 	}
@@ -355,7 +355,7 @@ mod tests {
 		)
 		.expect("the config is written");
 		let refused = sandbox.apply(&folder, Sandbox::new_tag("v1", "main", Some("words")));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.tags(&folder), "");
 	}
 
@@ -388,7 +388,7 @@ mod tests {
 				assert_eq!(after, format!("refs/tags/V1 {theirs} commit"), "{told}");
 			} else {
 				// git itself gave the file of my tag to the one of the remote, and an undo says that it can't go back
-				assert!(matches!(done, Err(GitError::UndoStale(_))), "{told}: {done:?}");
+				assert!(matches!(done, Err(Failure::UndoStale(_))), "{told}: {done:?}");
 				assert_eq!(after, before, "{told}");
 			}
 			assert_eq!(sandbox.snapshot(&folder), start, "{told}");

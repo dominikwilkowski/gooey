@@ -3,8 +3,8 @@ use {
 	crate::{
 		activities::{Activities, Job, Stops},
 		command::{Effect, Invocation, Outcome, Runner},
-		git::GitError,
 		ui::Gooey,
+		vcs::Failure,
 	},
 	gpui::{App, Div, ParentElement, Window, div},
 	gpui_kit_assets::IconName,
@@ -149,7 +149,7 @@ impl Practice {
 	}
 
 	/// makes the repository in a new folder below this one
-	pub async fn make(self, parent: &Path, runner: Arc<Runner>) -> Result<PathBuf, GitError> {
+	pub async fn make(self, parent: &Path, runner: Arc<Runner>) -> Result<PathBuf, Failure> {
 		static NEXT: AtomicUsize = AtomicUsize::new(1);
 		let folder = parent.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string()).join(self.label());
 		let bench = Bench { runner, folder };
@@ -259,39 +259,39 @@ struct Bench {
 }
 
 impl Bench {
-	fn written<Value>(result: io::Result<Value>) -> Result<Value, GitError> {
-		result.map_err(|error| GitError::FileUnwritable(error.kind()))
+	fn written<Value>(result: io::Result<Value>) -> Result<Value, Failure> {
+		result.map_err(|error| Failure::FileUnwritable(error.kind()))
 	}
 
-	async fn run(&self, invocation: Invocation) -> Result<Outcome, GitError> {
-		self.runner.run(invocation).await.map_err(GitError::Run)
+	async fn run(&self, invocation: Invocation) -> Result<Outcome, Failure> {
+		self.runner.run(invocation).await.map_err(Failure::Run)
 	}
 
 	fn invocation(&self, options: &[&'static str]) -> Invocation {
 		Invocation::git(Effect::Writes, &self.folder, options)
 	}
 
-	async fn must(&self, invocation: Invocation) -> Result<(), GitError> {
+	async fn must(&self, invocation: Invocation) -> Result<(), Failure> {
 		let outcome = self.run(invocation).await?;
-		if outcome.succeeded() { Ok(()) } else { Err(GitError::Refused(outcome)) }
+		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 
-	async fn git(&self, options: &[&'static str]) -> Result<(), GitError> {
+	async fn git(&self, options: &[&'static str]) -> Result<(), Failure> {
 		self.must(self.invocation(options)).await
 	}
 
 	/// runs something that has to stop at a conflict, without which there is nothing to try out
-	async fn stops(&self, options: &[&'static str]) -> Result<(), GitError> {
+	async fn stops(&self, options: &[&'static str]) -> Result<(), Failure> {
 		let outcome = self.run(self.invocation(options)).await?;
-		if outcome.succeeded() { Err(GitError::NoLongerInProgress) } else { Ok(()) }
+		if outcome.succeeded() { Err(Failure::NoLongerInProgress) } else { Ok(()) }
 	}
 
-	async fn begin(&self) -> Result<(), GitError> {
+	async fn begin(&self) -> Result<(), Failure> {
 		Self::written(fs::create_dir_all(&self.folder))?;
 		self.git(&["init", "--quiet", "--initial-branch=main"]).await
 	}
 
-	fn write(&self, file: &str, content: impl AsRef<[u8]>) -> Result<(), GitError> {
+	fn write(&self, file: &str, content: impl AsRef<[u8]>) -> Result<(), Failure> {
 		let file = self.folder.join(file);
 		if let Some(folder) = file.parent() {
 			Self::written(fs::create_dir_all(folder))?;
@@ -299,20 +299,20 @@ impl Bench {
 		Self::written(fs::write(file, content))
 	}
 
-	fn hook(&self, name: &str, script: &str) -> Result<(), GitError> {
+	fn hook(&self, name: &str, script: &str) -> Result<(), Failure> {
 		let file = format!(".git/hooks/{name}");
 		self.write(&file, format!("#!/bin/sh\n{script}\n"))?;
 		Self::written(fs::set_permissions(self.folder.join(file), Permissions::from_mode(0o755)))
 	}
 
 	/// writes a file and commits everything that is there
-	async fn commit(&self, file: &str, content: impl AsRef<[u8]>, message: &str) -> Result<(), GitError> {
+	async fn commit(&self, file: &str, content: impl AsRef<[u8]>, message: &str) -> Result<(), Failure> {
 		self.write(file, content)?;
 		self.git(&["add", "--all"]).await?;
 		self.must(self.invocation(&["commit", "--quiet"]).option("--message", message)).await
 	}
 
-	async fn stash(&self, notes: &str, message: &str) -> Result<(), GitError> {
+	async fn stash(&self, notes: &str, message: &str) -> Result<(), Failure> {
 		self.write("notes.txt", notes)?;
 		let stash = self.invocation(&["stash", "push", "--quiet", "--include-untracked"]);
 		self.must(stash.option("--message", message)).await
@@ -335,7 +335,7 @@ impl Bench {
 		image
 	}
 
-	async fn many_changes(&self) -> Result<(), GitError> {
+	async fn many_changes(&self) -> Result<(), Failure> {
 		let numbers = |changed: &[usize]| {
 			let lines = (1..=60).map(|line| match changed.contains(&line) {
 				true => format!("line {line}, which I changed\n"),
@@ -394,7 +394,7 @@ impl Bench {
 		}
 	}
 
-	async fn long_history(&self) -> Result<(), GitError> {
+	async fn long_history(&self) -> Result<(), Failure> {
 		const COMMITS: usize = 3_000;
 		let mut stream = String::new();
 		for commit in 1..=COMMITS {
@@ -420,7 +420,7 @@ impl Bench {
 	}
 
 	/// a branch that is ahead of its remote and behind it, others of every kind, and tags
-	async fn remote(&self) -> Result<(), GitError> {
+	async fn remote(&self) -> Result<(), Failure> {
 		let there = self.folder.with_file_name("remote.git");
 		let make = self.invocation(&["init", "--quiet", "--bare", "--initial-branch=main"]);
 		self.must(make.operand(there.as_os_str())?).await?;
@@ -445,7 +445,7 @@ impl Bench {
 		self.write("mine.txt", "mine, and not committed yet\n")
 	}
 
-	async fn trees(&self) -> Result<(), GitError> {
+	async fn trees(&self) -> Result<(), Failure> {
 		let inner = Self { runner: Arc::clone(&self.runner), folder: self.folder.with_file_name("library") };
 		inner.begin().await?;
 		inner.commit("library.txt", "used by others\n", "A library").await?;
@@ -468,7 +468,7 @@ impl Bench {
 	}
 
 	/// two branches that change the same line, with the topic checked out
-	async fn fork(&self) -> Result<(), GitError> {
+	async fn fork(&self) -> Result<(), Failure> {
 		self.commit("shared.txt", "at first\n", "Start").await?;
 		self.git(&["checkout", "--quiet", "-b", "topic"]).await?;
 		self.commit("shared.txt", "as topic has it\n", "Change it on topic").await?;
@@ -477,7 +477,7 @@ impl Bench {
 		self.git(&["checkout", "--quiet", "topic"]).await
 	}
 
-	async fn merge(&self) -> Result<(), GitError> {
+	async fn merge(&self) -> Result<(), Failure> {
 		let text = |first: &str, last: &str| format!("{first}\n{}{last}\n", "the same on both sides\n".repeat(9));
 		self.write("deleted there.txt", "at first\n")?;
 		self.write("picture.bmp", Self::image([120, 120, 120], 64))?;
@@ -500,7 +500,11 @@ impl Bench {
 mod tests {
 	use {
 		super::{Bench, Practice},
-		crate::{git::GitError, sandbox::Sandbox, ui::image_heading::ImageHeading, vcs::Head},
+		crate::{
+			sandbox::Sandbox,
+			ui::image_heading::ImageHeading,
+			vcs::{Failure, Head},
+		},
 		gpui::ImageFormat,
 		std::{collections::BTreeSet, fs, sync::Arc},
 	};
@@ -531,7 +535,7 @@ mod tests {
 				[Practice::Detached, Practice::Rebase].contains(&practice),
 				"{practice:?}"
 			);
-			let asks = matches!(smol::block_on(repository.check_programs()), Err(GitError::NamesPrograms(_)));
+			let asks = matches!(smol::block_on(repository.check_programs()), Err(Failure::NamesPrograms(_)));
 			assert_eq!(asks, practice == Practice::Programs, "{practice:?}");
 		}
 	}

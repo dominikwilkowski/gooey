@@ -2,10 +2,9 @@ use {
 	super::{Loaded, MainWindow, Section, SidebarRow, ToolbarButton},
 	crate::{
 		command::LogError,
-		git::GitError,
 		settings::SettingsError,
 		ui::{Gooey, repositories::RepositoriesView, sidebar::Mark},
-		vcs::Waiting,
+		vcs::{Failure, Waiting},
 	},
 	gpui::{AnyElement, App, Context, Entity, IntoElement, Window},
 	gpui_kit_assets::IconName,
@@ -22,7 +21,7 @@ pub enum Pretended {
 	/// a repository that is being opened and never is
 	Opening,
 	/// a folder that can't be opened
-	NotOpened(GitError),
+	NotOpened(Failure),
 }
 
 impl MainWindow {

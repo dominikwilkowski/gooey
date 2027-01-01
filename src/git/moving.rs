@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Repository, Warnings},
+	super::{Failure, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation, Runner},
 		undo::Journal,
@@ -37,7 +37,7 @@ pub enum Stays {
 	/// is, and git has no command that writes such a path anew
 	LosesItsWay(PathBuf),
 	/// git or the disk would not say, and a move is not made on a guess
-	Unknown(GitError),
+	Unknown(Failure),
 }
 
 impl Display for Stays {
@@ -122,7 +122,7 @@ impl Repository {
 		let shared = self.shared_directory().await.map_err(Stays::Unknown)?;
 		let journal = Journal::new(&shared);
 		let alone = smol::unblock(move || journal.try_lock()).await;
-		let alone = alone.map_err(|error| Stays::Unknown(GitError::from(error)))?.ok_or(Stays::Changing)?;
+		let alone = alone.map_err(|error| Stays::Unknown(Failure::from(error)))?.ok_or(Stays::Changing)?;
 		let kind = self.kind(&shared).await?;
 		Self::is_at_rest(&self.git_directory)?;
 		// files in conflict, and a pick that git keeps among its references, leave no mark to look for
@@ -155,7 +155,7 @@ impl Repository {
 		shared: &Path,
 		inside: &[PathBuf],
 	) -> Result<(Vec<PathBuf>, Vec<File>), Stays> {
-		let unreadable = |error: io::Error| Stays::Unknown(GitError::FileUnreadable(error.kind()));
+		let unreadable = |error: io::Error| Stays::Unknown(Failure::FileUnreadable(error.kind()));
 		let of_others = |kept: &Path| Self::OF_OTHERS.map(|folder| kept.join(folder));
 		let mut unsearched = Vec::from(of_others(git_directory));
 		let (mut held, mut alone) = (Vec::new(), Vec::new());
@@ -275,7 +275,7 @@ impl Repository {
 	/// because a file has the name of the folder that it would be in
 	/// only a file is read, as by git itself, because a pipe under its name would be waited on forever
 	fn written_in(file: &Path) -> Result<Vec<u8>, Stays> {
-		let unreadable = |error: io::Error| Stays::Unknown(GitError::FileUnreadable(error.kind()));
+		let unreadable = |error: io::Error| Stays::Unknown(Failure::FileUnreadable(error.kind()));
 		match fs::metadata(file) {
 			Ok(found) if found.is_file() => fs::read(file).map_err(unreadable),
 			Ok(_) => Ok(Vec::new()),
@@ -320,7 +320,7 @@ impl Repository {
 			None
 		} else {
 			let lock = Journal::new(kept).try_lock();
-			let lock = lock.map_err(|error| Stays::Unknown(GitError::from(error)))?;
+			let lock = lock.map_err(|error| Stays::Unknown(Failure::from(error)))?;
 			Some(lock.ok_or(Stays::Changing)?)
 		};
 		Self::is_at_rest(kept)?;
@@ -371,7 +371,7 @@ impl Repository {
 
 	/// has git take a linked working tree to another folder, which also tells the repository where it is now
 	/// git refuses for one that is locked and for one that holds submodules, and never with force
-	pub async fn move_worktree(runner: &Runner, from: &Path, to: &Path) -> Result<(), GitError> {
+	pub async fn move_worktree(runner: &Runner, from: &Path, to: &Path) -> Result<(), Failure> {
 		let moving = Invocation::git(Effect::Writes, from, &["worktree", "move"]);
 		let moving = moving.operand(from)?.operand(to)?;
 		Self::write(runner, moving).await
@@ -381,7 +381,7 @@ impl Repository {
 	/// its working trees went to another folder
 	/// git is told where each linked tree is now, because it finds none by itself that went along, and none
 	/// that the repository names by the way that led there from its old place
-	pub async fn repair_worktrees(runner: &Runner, to: &Path, trees: &[PathBuf]) -> Result<(), GitError> {
+	pub async fn repair_worktrees(runner: &Runner, to: &Path, trees: &[PathBuf]) -> Result<(), Failure> {
 		let mut repair = Invocation::git(Effect::Writes, to, &["worktree", "repair"]);
 		// one whose folder was gone before is still gone, and git would call that a failure
 		let there = trees.iter().filter(|tree| fs::symlink_metadata(tree).is_ok());
@@ -398,7 +398,7 @@ mod tests {
 		super::{Stays, WorkingTree},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, Repository},
+			git::{Action, Done, Failure, Repository},
 			sandbox::Sandbox,
 			undo::Journal,
 		},
@@ -717,7 +717,7 @@ mod tests {
 		fs::create_dir(sandbox.root().join(".git")).expect("a new folder");
 		let repository = sandbox.open(sandbox.root());
 		let standing = smol::block_on(repository.stand_still(Vec::new())).map(|still| still.kind);
-		let Err(Stays::Unknown(GitError::Refused(outcome))) = standing else { panic!("{standing:?}") };
+		let Err(Stays::Unknown(Failure::Refused(outcome))) = standing else { panic!("{standing:?}") };
 		assert_eq!(outcome.errors, b"fatal: no\n");
 	}
 
@@ -754,7 +754,7 @@ mod tests {
 		let to = sandbox.root().join("elsewhere");
 		for (folder, words) in [(&linked, "cannot move a locked working tree"), (&main, "is a main working tree")] {
 			let moved = Repository::move_worktree(sandbox.runner(), folder, &to);
-			let Err(GitError::Refused(outcome)) = smol::block_on(moved) else { panic!("git moved {folder:?}") };
+			let Err(Failure::Refused(outcome)) = smol::block_on(moved) else { panic!("git moved {folder:?}") };
 			let said = String::from_utf8_lossy(&outcome.errors);
 			assert!(said.contains(words), "{said}");
 			assert!(folder.join("file").exists() && to.symlink_metadata().is_err());
@@ -807,7 +807,7 @@ mod tests {
 		fs::create_dir(&plain).expect("a new folder");
 		let repaired = Repository::repair_worktrees(sandbox.runner(), &plain, &[]);
 		let repaired = smol::block_on(repaired);
-		assert!(matches!(repaired, Err(GitError::Refused(_))), "{repaired:?}");
+		assert!(matches!(repaired, Err(Failure::Refused(_))), "{repaired:?}");
 	}
 
 	#[test]

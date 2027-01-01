@@ -1,9 +1,9 @@
 use {
 	crate::{
 		command::Runner,
-		git::{Allowed, GitError, Repository},
+		git::{Allowed, Repository},
 		ui::sidebar::Mark,
-		vcs::{Status, Waiting},
+		vcs::{Failure, Status, Waiting},
 	},
 	std::{path::PathBuf, sync::Arc},
 };
@@ -21,7 +21,7 @@ pub struct Details {
 }
 
 impl Details {
-	pub async fn read(folder: PathBuf, runner: Arc<Runner>, allowed: Vec<Allowed>) -> Result<Self, GitError> {
+	pub async fn read(folder: PathBuf, runner: Arc<Runner>, allowed: Vec<Allowed>) -> Result<Self, Failure> {
 		let repository = Repository::open(&folder, runner, &allowed).await?;
 		let status = repository.status().await?;
 		Ok(Self::of(&status, repository.address().await))

@@ -167,7 +167,7 @@ mod tests {
 		super::{Allowed, NamedProgram},
 		crate::{
 			command::{Effect, Invocation},
-			git::{GitError, Repository},
+			git::{Failure, Repository},
 			sandbox::{Random, Sandbox},
 		},
 		std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, sync::Arc},
@@ -320,14 +320,14 @@ mod tests {
 			let runner = Arc::clone(sandbox.runner());
 			smol::block_on(Repository::open(&folder, runner, allowed)).map(|_| ())
 		};
-		let Err(GitError::NamesPrograms(asked)) = open(b"./tool-\xff", &[]) else {
+		let Err(Failure::NamesPrograms(asked)) = open(b"./tool-\xff", &[]) else {
 			panic!("no question");
 		};
 		let allowed = [asked];
 		assert_eq!(open(b"./tool-\xff", &allowed), Ok(()));
 		for other in [&b"./tool-\xfe"[..], br"./tool-\xff"] {
 			let opened = open(other, &allowed);
-			assert!(matches!(opened, Err(GitError::NamesPrograms(_))), "{}: {opened:?}", other.escape_ascii());
+			assert!(matches!(opened, Err(Failure::NamesPrograms(_))), "{}: {opened:?}", other.escape_ascii());
 		}
 	}
 }

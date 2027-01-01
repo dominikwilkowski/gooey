@@ -8,8 +8,8 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::{Action, Conflicted, GitError, Half, NoLines, Repository, Sides, Solution},
-		vcs::{self, FileState, VersionContent},
+		git::{Action, Conflicted, Half, NoLines, Repository, Sides, Solution},
+		vcs::{self, Failure, FileState, VersionContent},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, ImageFormat, IntoElement, ParentElement, Pixels, Render, RenderImage, Styled,
@@ -45,7 +45,7 @@ enum Shown {
 	},
 	/// nothing can be picked, and the panel has the commands for it
 	Panel,
-	Failed(GitError),
+	Failed(Failure),
 }
 
 /// the file in conflict that is selected in the working copy, where i pick what stays of it
@@ -62,7 +62,7 @@ pub struct Resolving {
 }
 
 impl Found {
-	async fn read(repository: Repository, path: PathBuf) -> Result<Self, GitError> {
+	async fn read(repository: Repository, path: PathBuf) -> Result<Self, Failure> {
 		let reason = match repository.conflicted(&path).await? {
 			Ok(file) => return Ok(Self::Lines(file)),
 			Err(reason) => reason,
@@ -117,14 +117,14 @@ impl Resolving {
 	}
 
 	/// takes in what git said about a file, where everything that is on screen stays unless it is another one now
-	fn take(&mut self, path: PathBuf, found: Result<Found, GitError>, cx: &mut Context<Self>) {
+	fn take(&mut self, path: PathBuf, found: Result<Found, Failure>, cx: &mut Context<Self>) {
 		let sides = Waits::of(&self.session, cx).map(|waits| waits.sides);
 		let Some(sides) = sides else {
 			return;
 		};
 		let shown = match (found, self.files.remove(&path)) {
 			// it is solved by now, and the refresh that says so is on its way
-			(Err(GitError::ChangedSince), Some(shown)) => shown,
+			(Err(Failure::ChangedSince), Some(shown)) => shown,
 			(Err(error), _) => Shown::Failed(error),
 			(Ok(Found::Lines(file)), Some(Shown::Lines { view, _kept })) => {
 				match view.update(cx, |view, cx| view.after(file.clone(), sides, cx)) {

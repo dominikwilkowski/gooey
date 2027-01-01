@@ -1,7 +1,7 @@
 use {
 	super::{Loaded, MainWindow, Open, SidebarRow},
 	crate::{
-		git::{Action, Allowed, Done, GitError, Repository},
+		git::{Action, Allowed, Done, Repository},
 		ui::{
 			CreateNewWorktree,
 			open_menu::OpenMenu,
@@ -11,6 +11,7 @@ use {
 			session::{Finished, Session},
 			worktree_sheet::WorktreeSheet,
 		},
+		vcs::Failure,
 	},
 	gpui::{AnyElement, App, ClickEvent, Context, Entity, ParentElement, SharedString, Window, div, prelude::*},
 	std::{
@@ -121,14 +122,14 @@ impl MainWindow {
 		};
 		match &finished.result {
 			// the card says already why nothing came of it
-			Err(GitError::NotAsAgreed | GitError::NamesPrograms(_))
+			Err(Failure::NotAsAgreed | Failure::NamesPrograms(_))
 				if Session::drops_question(&session.downgrade(), window, cx) => {}
 			// what was confirmed is not true anymore, so what is true now is asked about in its place
-			Err(GitError::NotAsAgreed) => {
+			Err(Failure::NotAsAgreed) => {
 				session.update(cx, Session::dismiss_report);
 				self.ask_to_remove(folder, window, cx);
 			}
-			Err(GitError::NamesPrograms(asked)) => {
+			Err(Failure::NamesPrograms(asked)) => {
 				session.update(cx, Session::dismiss_report);
 				self.ask_about_programs(asked.clone(), window, cx);
 			}
@@ -147,7 +148,7 @@ impl MainWindow {
 	/// brings up the question about the programs of a repository, whose yes opens it
 	fn ask_about_programs(&mut self, asked: Allowed, window: &mut Window, cx: &mut Context<Self>) {
 		self.put_aside(window, cx);
-		self.open = Some(Loaded::Failed(GitError::NamesPrograms(asked)));
+		self.open = Some(Loaded::Failed(Failure::NamesPrograms(asked)));
 		cx.notify();
 	}
 
@@ -166,7 +167,7 @@ impl MainWindow {
 			let stake = repository.at_stake(&looked).await;
 			Ok(trees.and_then(|trees| {
 				let tree = trees.into_iter().find(|tree| tree.path == looked);
-				Ok((tree.ok_or(GitError::NoSuchWorkingTree)?, stake?))
+				Ok((tree.ok_or(Failure::NoSuchWorkingTree)?, stake?))
 			}))
 		};
 		let asked = session.clone();
@@ -179,7 +180,7 @@ impl MainWindow {
 				});
 			}
 			// the question about programs is no sheet of `Question`, so it has to look for itself whether it has its place
-			Err(GitError::NamesPrograms(asked)) => {
+			Err(Failure::NamesPrograms(asked)) => {
 				if Session::drops_question(&session, window, cx) {
 					return;
 				}
@@ -219,7 +220,7 @@ mod tests {
 		super::{RelatedMenu, RelatedRow},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Allowed, GitError, Hooks, NewWorktree, Repository, Side, SignOff, TreeBranch},
+			git::{Action, Allowed, Hooks, NewWorktree, Repository, Side, SignOff, TreeBranch},
 			sandbox::Sandbox,
 			settings::{Hooked, SettingsFile},
 			ui::{
@@ -230,6 +231,7 @@ mod tests {
 				question::Question,
 				session::Session,
 			},
+			vcs::Failure,
 		},
 		gpui::{
 			AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, px, size,
@@ -298,7 +300,7 @@ mod tests {
 		fn until_named(&mut self) -> Allowed {
 			self.until("asked about programs", |shown| {
 				shown.main.read_with(shown.cx, |main, _| match &main.open {
-					Some(Loaded::Failed(GitError::NamesPrograms(asked))) => Some(asked.clone()),
+					Some(Loaded::Failed(Failure::NamesPrograms(asked))) => Some(asked.clone()),
 					_ => None,
 				})
 			})
@@ -672,7 +674,7 @@ mod tests {
 				let told = Announcement::told(shown.cx);
 				(!told.is_empty()).then_some(told)
 			});
-			assert_eq!(told, [format!("left: {}", GitError::NotAsked(asked))]);
+			assert_eq!(told, [format!("left: {}", Failure::NotAsked(asked))]);
 			shown.arrives(&other);
 			assert!(!shown.asks());
 			shown.open(&folder);

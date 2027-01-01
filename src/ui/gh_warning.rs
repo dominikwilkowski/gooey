@@ -3,8 +3,8 @@ use {
 	crate::{
 		activities::{Activities, Job, Stops, Work},
 		command::Runner,
-		git::GitError,
 		github::{GitHub, Unanswered},
+		vcs::Failure,
 	},
 	gpui::{AnyElement, App, Global, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Text, div},
 	gpui_component::{
@@ -78,7 +78,7 @@ impl GhWarning {
 			Err(trouble) if trouble.is_shut() => Self::Shown(trouble.clone()),
 			// words of gh itself show that it is installed, and nothing about its login
 			Err(
-				Unanswered::SignOn(_) | Unanswered::Restricted | Unanswered::TooMany | Unanswered::Failed(GitError::Refused(_)),
+				Unanswered::SignOn(_) | Unanswered::Restricted | Unanswered::TooMany | Unanswered::Failed(Failure::Refused(_)),
 			) if known == Some(&Self::Shown(Unanswered::Missing)) => Self::Quiet,
 			// a gh that never ran has said nothing
 			Err(_) => return,
@@ -131,11 +131,11 @@ mod tests {
 		super::GhWarning,
 		crate::{
 			command::{Effect, LogError, Outcome, RunError, Runner},
-			git::GitError,
 			github::{GitHub, Unanswered},
 			sandbox::Sandbox,
 			settings::SettingsFile,
 			ui::{Gooey, main_window::MainWindow, preferences::Preferences},
+			vcs::Failure,
 		},
 		gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext},
 		gpui_component::Root,
@@ -356,10 +356,10 @@ exit 1";
 		};
 		// gh did not run for any of these, so nothing says that it is installed
 		for never_ran in [
-			GitError::Run(RunError::Start(ErrorKind::PermissionDenied)),
-			GitError::Run(RunError::NotForThisMac),
-			GitError::Run(RunError::Log(LogError::Write(ErrorKind::StorageFull))),
-			GitError::Unlogged(LogError::Write(ErrorKind::StorageFull)),
+			Failure::Run(RunError::Start(ErrorKind::PermissionDenied)),
+			Failure::Run(RunError::NotForThisMac),
+			Failure::Run(RunError::Log(LogError::Write(ErrorKind::StorageFull))),
+			Failure::Unlogged(LogError::Write(ErrorKind::StorageFull)),
 		] {
 			assert_eq!(hear(Unanswered::Failed(never_ran.clone())), missing, "{never_ran:?}");
 		}

@@ -1,5 +1,5 @@
 use {
-	super::{Done, GitError, References, RemoteBranch, Repository, Warnings},
+	super::{Done, Failure, References, RemoteBranch, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		undo::Journal,
@@ -76,7 +76,7 @@ impl Repository {
 
 	/// brings the remote branches up to date and says what is new, and leaves out the remotes from which a fetch
 	/// would move my own branches
-	pub(super) async fn fetch_in_background(&self) -> Result<Done, GitError> {
+	pub(super) async fn fetch_in_background(&self) -> Result<Done, Failure> {
 		let journal = Journal::new(&self.shared_directory().await?);
 		let before = self.references().await?;
 		// a pull in a terminal at the same moment reads that file, and must not find what a timer wrote there
@@ -91,7 +91,7 @@ impl Repository {
 			fetch.setting(OsString::from_vec(name), "true")
 		});
 		let fetched = Self::giving_way(&journal, self.succeed(fetch)).await;
-		if fetched != Err(GitError::Stopped) && !journal.asked_for_defaults() {
+		if fetched != Err(Failure::Stopped) && !journal.asked_for_defaults() {
 			self.keep_defaults(&journal, &before.remotes).await.ok();
 		}
 		// a remote that can't be reached must not hide what the others brought, and the next fetch, which finds
@@ -105,28 +105,28 @@ impl Repository {
 	/// a step in the background, which ends as soon as a change waits for it
 	async fn giving_way<Found>(
 		journal: &Journal,
-		step: impl Future<Output = Result<Found, GitError>>,
-	) -> Result<Found, GitError> {
+		step: impl Future<Output = Result<Found, Failure>>,
+	) -> Result<Found, Failure> {
 		let gives_way = async {
 			while !journal.is_waited_for()? {
 				Timer::after(Self::LOOKS).await;
 			}
-			Err(GitError::Stopped)
+			Err(Failure::Stopped)
 		};
 		future::or(step, gives_way).await
 	}
 
 	/// asks the remotes now which branch is their default, and not at all while something else goes on
-	pub async fn ask_for_defaults(&self, remotes: &[OsString]) -> Result<(), GitError> {
+	pub async fn ask_for_defaults(&self, remotes: &[OsString]) -> Result<(), Failure> {
 		let journal = Journal::new(&self.shared_directory().await?);
-		let _alone = journal.try_lock()?.ok_or(GitError::NotStarted)?;
+		let _alone = journal.try_lock()?.ok_or(Failure::NotStarted)?;
 		self.check_programs().await?;
 		self.keep_defaults(&journal, remotes).await
 	}
 
 	/// has git write down which branch each remote names as its default, where a clone has it as well
 	/// one that can't say so now is asked again another day
-	async fn keep_defaults(&self, journal: &Journal, remotes: &[OsString]) -> Result<(), GitError> {
+	async fn keep_defaults(&self, journal: &Journal, remotes: &[OsString]) -> Result<(), Failure> {
 		journal.remember_asking_for_defaults()?;
 		let options = ["remote", "set-head", "--auto"];
 		let ask = async {
@@ -145,12 +145,12 @@ impl Repository {
 	}
 
 	/// what a fetch in the background that was stopped had brought by then, as the next one finds nothing new there
-	pub async fn brought_since(&self, before: &References) -> Result<Done, GitError> {
+	pub async fn brought_since(&self, before: &References) -> Result<Done, Failure> {
 		let news = self.news_since(before).await?;
-		news.map(Done::Found).ok_or(GitError::Stopped)
+		news.map(Done::Found).ok_or(Failure::Stopped)
 	}
 
-	async fn news_since(&self, before: &References) -> Result<Option<News>, GitError> {
+	async fn news_since(&self, before: &References) -> Result<Option<News>, Failure> {
 		let now = self.references().await?;
 		let before = before.remote_branches.iter();
 		let before = before.map(|branch| (&branch.name, &branch.commit));
@@ -185,7 +185,7 @@ mod tests {
 		super::News,
 		crate::{
 			command::{Effect, Invocation, Standing},
-			git::{Action, Done, FetchFrom, GitError},
+			git::{Action, Done, Failure, FetchFrom},
 			sandbox::Sandbox,
 			undo::Journal,
 		},
@@ -326,7 +326,7 @@ mod tests {
 		sandbox.pushed_from(&elsewhere, "file", "2\n");
 		assert_eq!(sandbox.news(&folder).as_deref(), Some("1 new commit on origin/main"));
 		let next = sandbox.apply(&folder, Action::FetchInBackground);
-		assert!(matches!(next, Err(GitError::Refused(_))), "{next:?}");
+		assert!(matches!(next, Err(Failure::Refused(_))), "{next:?}");
 	}
 
 	#[test]
@@ -357,7 +357,7 @@ mod tests {
 		let before = fs::read_to_string(&config).unwrap_or_default();
 		fs::write(&config, before + &mine).expect("written");
 		let fetched = sandbox.apply(&folder, Action::FetchInBackground);
-		assert!(matches!(fetched, Err(GitError::Refused(_))), "{fetched:?}");
+		assert!(matches!(fetched, Err(Failure::Refused(_))), "{fetched:?}");
 		assert_eq!(fs::read_to_string(told).expect("it was asked"), "false\n");
 	}
 
@@ -435,7 +435,7 @@ mod tests {
 		// and nothing begins beside a change that runs
 		sandbox.starts_from("clicked", "next");
 		let running = Journal::new(&folder.join(".git")).lock().expect("locked");
-		assert_eq!(ask(), Err(GitError::NotStarted));
+		assert_eq!(ask(), Err(Failure::NotStarted));
 		drop(running);
 		assert_eq!(sandbox.defaults(&folder), ["origin/main"]);
 	}
@@ -455,7 +455,7 @@ mod tests {
 		fs::write(folder.join("file"), "2\n").expect("written");
 		assert_eq!(sandbox.apply(&folder, Action::StageAll), Ok(Done::Quietly));
 		let asked = asking.join().expect("no panic");
-		assert_eq!(asked, Err(GitError::Stopped));
+		assert_eq!(asked, Err(Failure::Stopped));
 	}
 
 	#[test]

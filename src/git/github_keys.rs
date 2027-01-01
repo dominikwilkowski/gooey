@@ -1,5 +1,5 @@
 use {
-	super::{GitError, OwnPrograms, Repository, Signature, SignedBy},
+	super::{Failure, OwnPrograms, Repository, Signature, SignedBy},
 	crate::command::Invocation,
 	smol::fs,
 	std::path::{Path, PathBuf},
@@ -118,7 +118,7 @@ impl GitHubKeys {
 
 impl Repository {
 	/// the gpgv beside the gpg that git uses, which is where every gnupg has it, and none where there is no gpg
-	async fn gpgv(&self) -> Result<Option<PathBuf>, GitError> {
+	async fn gpgv(&self) -> Result<Option<PathBuf>, Failure> {
 		let programs = OwnPrograms::of_signing(&self.runner, &self.folder).await?;
 		let gpg = programs.gpg.as_deref().unwrap_or(Path::new("gpg"));
 		// the gpg on the search path is often a link into the folder of the other programs
@@ -136,7 +136,7 @@ impl Repository {
 		signatures: &mut [(String, SignedBy)],
 		fingerprints: &[String],
 		stored: &[(String, &[u8])],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let named = signatures.iter_mut().zip(fingerprints).zip(stored);
 		let named = named.filter_map(|(((_, signed), fingerprint), (hash, commit))| {
 			GitHubKeys::is_asked(signed, fingerprint).then_some((signed, hash, commit))
@@ -166,7 +166,7 @@ impl Repository {
 			let Ok(outcome) = self.runner.answer_in_time(check).await else {
 				break;
 			};
-			outcome.logged.map_err(GitError::Unlogged)?;
+			outcome.logged.map_err(Failure::Unlogged)?;
 			if let Some(checked) = GitHubKeys::parse(&outcome.output) {
 				signed.signature = checked;
 			}

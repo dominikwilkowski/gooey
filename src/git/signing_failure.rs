@@ -1,5 +1,5 @@
 use {
-	super::GitError,
+	super::Failure,
 	crate::command::ShellWord,
 	std::fmt::{self, Display, Formatter},
 };
@@ -34,8 +34,8 @@ impl SigningFailure {
 	/// what stands in git's refusal of a commit or a tag that it could not sign
 	const REFUSALS: [&'static str; 2] = ["failed to write commit object", "unable to sign the tag"];
 
-	pub fn of(error: &GitError) -> Option<Self> {
-		let GitError::Refused(outcome) = error.cause() else {
+	pub fn of(error: &Failure) -> Option<Self> {
+		let Failure::Refused(outcome) = error.cause() else {
 			return None;
 		};
 		let words = String::from_utf8_lossy(&outcome.errors);
@@ -154,7 +154,7 @@ mod tests {
 		super::SigningFailure,
 		crate::{
 			command::{Effect, Invocation, Program},
-			git::{Action, GitError, Hooks, Identity, Lands, MergeCommit, NewTag, Risk, SignOff, SigningKey},
+			git::{Action, Failure, Hooks, Identity, Lands, MergeCommit, NewTag, Risk, SignOff, SigningKey},
 			sandbox::Sandbox,
 		},
 		std::{
@@ -174,7 +174,7 @@ mod tests {
 		}
 
 		/// what is said when a commit is made that this key has to sign
-		fn refusal_with(&self, folder: &Path, key: &str) -> (GitError, Option<SigningFailure>) {
+		fn refusal_with(&self, folder: &Path, key: &str) -> (Failure, Option<SigningFailure>) {
 			self.set(folder, "user.signingKey", key);
 			let commit = Action::Commit(String::from("words\n"), SignOff::No, Hooks::Run);
 			let refusal = self.apply(folder, commit).expect_err("nothing can sign");
@@ -226,9 +226,9 @@ mod tests {
 		sandbox.git(&folder, &["add", "--all"]);
 		let commit = Action::Commit(String::from("words\n"), SignOff::No, Hooks::Run);
 		let refusal = sandbox.apply(&folder, commit).expect_err("the hook says no");
-		assert!(refusal.is_from_git());
+		assert!(refusal.is_from_tool());
 		assert_eq!(SigningFailure::of(&refusal), None);
-		assert_eq!(SigningFailure::of(&GitError::Stopped), None);
+		assert_eq!(SigningFailure::of(&Failure::Stopped), None);
 	}
 
 	#[test]
@@ -290,7 +290,7 @@ mod tests {
 		assert_eq!(SigningFailure::of(&refused), locked, "{refused}");
 		let rebase = Action::Rebase(OsString::from("refs/heads/side"), Risk::Main);
 		let stopped = sandbox.apply(&folder, rebase).expect_err("nothing can sign");
-		assert!(matches!(stopped, GitError::RebaseStopped(_)), "{stopped}");
+		assert!(matches!(stopped, Failure::RebaseStopped(_)), "{stopped}");
 		assert_eq!(SigningFailure::of(&stopped), locked, "{stopped}");
 		// the way out makes no commit, so it needs no key
 		let back = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));

@@ -63,9 +63,10 @@ impl Session {
 mod tests {
 	use {
 		crate::{
-			git::{Action, Done, GitError, Risk},
+			git::{Action, Done, Risk},
 			sandbox::Sandbox,
 			ui::{question::Question, session::Session},
+			vcs::Failure,
 		},
 		gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div},
 		gpui_component::{Root, WindowExt, button::ButtonVariant},
@@ -188,6 +189,6 @@ mod tests {
 		assert_eq!(head(), pushed);
 		// and git's side of it refuses what nobody was asked about
 		let unasked = Action::Reset { to: OsString::from("HEAD~1"), keeps_changes: true, asked: Risk::NeverPushed };
-		assert_eq!(sandbox.apply(&folder, unasked), Err(GitError::ResetsAnother));
+		assert_eq!(sandbox.apply(&folder, unasked), Err(Failure::ResetsAnother));
 	}
 }

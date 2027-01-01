@@ -1,5 +1,5 @@
 use {
-	super::{Content, Field, GitError, IndexEntry, IndexPath, Repository, Unreadable, Warnings},
+	super::{Content, Failure, Field, IndexEntry, IndexPath, Repository, Unreadable, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
@@ -27,7 +27,7 @@ impl IndexEntry {
 impl Repository {
 	/// every file of a commit, or without one every file that git tracks in the working copy, in git's own order
 	/// only the names, because the log keeps the whole list and looks through it for passwords
-	pub async fn files_of(&self, commit: Option<&str>) -> Result<Vec<PathBuf>, GitError> {
+	pub async fn files_of(&self, commit: Option<&str>) -> Result<Vec<PathBuf>, Failure> {
 		let Some(commit) = commit else {
 			return self.tracked().await;
 		};
@@ -39,7 +39,7 @@ impl Repository {
 	/// the files that have every one of some words somewhere in them, in a commit, or without one in the working copy
 	/// as it is on the disk
 	/// no program of the repository runs for it, and what is no text is left out
-	pub async fn files_holding(&self, words: &Query, commit: Option<&str>) -> Result<Vec<PathBuf>, GitError> {
+	pub async fn files_holding(&self, words: &Query, commit: Option<&str>) -> Result<Vec<PathBuf>, Failure> {
 		let (kind, texts) = words.for_git(false);
 		let options = [
 			"grep",
@@ -62,7 +62,7 @@ impl Repository {
 		};
 		let found = match Self::read(&self.runner, grep, Warnings::SpoilTheAnswer).await {
 			// this is how git says that there is none, which it also does after a file that it could not read
-			Err(GitError::Refused(none)) if none.exit == Some(1) && none.errors.is_empty() => Vec::new(),
+			Err(Failure::Refused(none)) if none.exit == Some(1) && none.errors.is_empty() => Vec::new(),
 			found => found?,
 		};
 		// a name follows the commit and a colon
@@ -73,18 +73,18 @@ impl Repository {
 	}
 
 	/// what one of these files holds, in the commit it was listed in or on the disk
-	pub async fn file_content(&self, path: &Path, commit: Option<&str>) -> Result<Content, GitError> {
+	pub async fn file_content(&self, path: &Path, commit: Option<&str>) -> Result<Content, Failure> {
 		let list = match commit {
 			Some(commit) => Invocation::git(Effect::Reads, &self.folder, &IndexEntry::OF_COMMIT).hash(commit)?,
 			None => Invocation::git(Effect::Reads, &self.folder, &IndexPath::LIST),
 		};
 		let list = list.paths([path]);
 		let output = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
-		let found = IndexPath::parse(&output).ok_or(GitError::Unreadable(Unreadable::Files))?;
+		let found = IndexPath::parse(&output).ok_or(Failure::Unreadable(Unreadable::Files))?;
 		// a folder that took the name of the file is listed with what is in it
 		let found = found.iter().find(|file| Path::new(OsStr::from_bytes(&file.path)) == path);
 		let entry = found.and_then(|file| file.entries.first());
-		let entry = entry.ok_or(GitError::FileUnreadable(ErrorKind::NotFound))?;
+		let entry = entry.ok_or(Failure::FileUnreadable(ErrorKind::NotFound))?;
 		if entry.mode == IndexEntry::SUBMODULE {
 			return Ok(Content::Submodule(entry.blob.clone()));
 		}
@@ -96,7 +96,7 @@ impl Repository {
 		let size = asked(&["cat-file", "-s"])?;
 		let size = Self::read(&self.runner, size, Warnings::AreBesideThePoint).await?;
 		let size = Field::number(size.trim_ascii_end());
-		if size.ok_or(GitError::Unreadable(Unreadable::Files))? as u64 > Content::LIMIT {
+		if size.ok_or(Failure::Unreadable(Unreadable::Files))? as u64 > Content::LIMIT {
 			return Ok(Content::TooLarge);
 		}
 		let content = asked(&["cat-file", "blob"])?;
@@ -109,7 +109,7 @@ impl Repository {
 
 	/// a text of the working copy as git takes it in for a diff or a blame, with a line feed behind every line
 	/// the disk can hold it in another encoding, or with words in it that git filled in at the checkout
-	pub async fn converted(&self, path: &Path) -> Result<Vec<u8>, GitError> {
+	pub async fn converted(&self, path: &Path) -> Result<Vec<u8>, Failure> {
 		// git runs the content filters of the repository on the file
 		self.check_programs().await?;
 		// compared with nothing at all, the whole file is new
@@ -123,17 +123,17 @@ impl Repository {
 		Ok(lines.collect::<Vec<_>>().concat())
 	}
 
-	async fn content_on_disk(&self, path: &Path) -> Result<Content, GitError> {
+	async fn content_on_disk(&self, path: &Path) -> Result<Content, Failure> {
 		let (file, metadata) = self.file_on_disk(path).await?;
 		if metadata.is_symlink() {
-			let target = fs::read_link(&file).await.map_err(GitError::unreadable)?;
+			let target = fs::read_link(&file).await.map_err(Failure::unreadable)?;
 			Ok(Content::Link(target.into_os_string().into_vec()))
 		} else if metadata.is_dir() {
 			// the file is gone, and a folder took its name
-			Err(GitError::FileUnreadable(ErrorKind::IsADirectory))
+			Err(Failure::FileUnreadable(ErrorKind::IsADirectory))
 		} else if !metadata.is_file() {
 			// reading a pipe or a device would wait forever or never end
-			Err(GitError::FileUnreadable(ErrorKind::InvalidInput))
+			Err(Failure::FileUnreadable(ErrorKind::InvalidInput))
 		} else if metadata.len() > Content::LIMIT {
 			Ok(Content::TooLarge)
 		} else {
@@ -148,7 +148,7 @@ mod tests {
 		super::Content,
 		crate::{
 			command::{Effect, Invocation},
-			git::GitError,
+			git::Failure,
 			query::Query,
 			sandbox::Sandbox,
 		},
@@ -166,7 +166,7 @@ mod tests {
 			smol::block_on(self.open(folder).files_of(commit)).expect("a list")
 		}
 
-		fn content(&self, folder: &Path, commit: Option<&str>, name: &str) -> Result<Content, GitError> {
+		fn content(&self, folder: &Path, commit: Option<&str>, name: &str) -> Result<Content, Failure> {
 			smol::block_on(self.open(folder).file_content(Path::new(name), commit))
 		}
 	}
@@ -216,7 +216,7 @@ mod tests {
 		let repository = sandbox.open(&folder);
 		let query = Query::new("one");
 		let refused = smol::block_on(repository.files_holding(&query, Some(&missing)));
-		assert!(matches!(refused, Err(GitError::Refused(_))));
+		assert!(matches!(refused, Err(Failure::Refused(_))));
 	}
 
 	#[test]
@@ -300,7 +300,7 @@ mod tests {
 			for name in ["*", "sub", "sub/deep/f*", "nothing"] {
 				assert_eq!(
 					sandbox.content(&folder, commit, name),
-					Err(GitError::FileUnreadable(ErrorKind::NotFound)),
+					Err(Failure::FileUnreadable(ErrorKind::NotFound)),
 					"{name} {commit:?}"
 				);
 			}
@@ -311,7 +311,7 @@ mod tests {
 		assert_eq!(first, [PathBuf::from("file")]);
 		// a word that is no hash never gets to git
 		let word = smol::block_on(sandbox.open(&folder).files_of(Some("--output=x")));
-		assert!(matches!(word, Err(GitError::Invocation(_))), "{word:?}");
+		assert!(matches!(word, Err(Failure::Invocation(_))), "{word:?}");
 	}
 
 	#[test]
@@ -351,7 +351,7 @@ mod tests {
 		assert!(made.expect("mkfifo runs").success());
 		let file = |content: &[u8]| Ok(Content::File(content.to_vec()));
 		let link = |target: &[u8]| Ok(Content::Link(target.to_vec()));
-		let unreadable = |kind: ErrorKind| Err(GitError::FileUnreadable(kind));
+		let unreadable = |kind: ErrorKind| Err(Failure::FileUnreadable(kind));
 		for (name, in_commit, on_disk) in [
 			("binary", file(b"\0\xff\r\n"), file(b"text now")),
 			("link", link(b"../elsewhere"), link(b"/etc/hosts")),
@@ -430,7 +430,7 @@ mod tests {
 		fs::write(outside.join("file"), "secret\n").expect("written");
 		fs::remove_dir_all(folder.join("sub")).expect("removed");
 		symlink(&outside, folder.join("sub")).expect("a link");
-		assert_eq!(sandbox.content(&folder, None, "sub/file"), Err(GitError::FileUnreadable(ErrorKind::NotADirectory)));
+		assert_eq!(sandbox.content(&folder, None, "sub/file"), Err(Failure::FileUnreadable(ErrorKind::NotADirectory)));
 	}
 
 	#[test]

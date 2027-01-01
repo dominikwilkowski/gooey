@@ -1,9 +1,9 @@
 use {
 	super::{DebugWindow, samples::Samples},
 	crate::{
-		git::{Action, Done, FetchFrom, GitError, MergeCommit, News, PullFrom},
+		git::{Action, Done, FetchFrom, MergeCommit, News, PullFrom},
 		ui::{Gooey, announcement::Announcement, session::Session},
-		vcs::RemoteBranch,
+		vcs::{Failure, RemoteBranch},
 	},
 	gpui::{App, Div, ParentElement, Window, div},
 	std::{
@@ -19,7 +19,7 @@ struct Notice {
 	label: &'static str,
 	about: &'static str,
 	action: fn() -> Action,
-	end: fn() -> Result<Done, GitError>,
+	end: fn() -> Result<Done, Failure>,
 }
 
 /// the page that has macos show every kind of notification there is, each on the way that a real one takes
@@ -56,13 +56,13 @@ impl Notices {
 			label: "Pull Hits a Conflict",
 			about: "It stopped and waits for you",
 			action: Self::pull,
-			end: || Err(GitError::InConflict),
+			end: || Err(Failure::InConflict),
 		},
 		Notice {
 			label: "Pulled, My Changes Conflict",
 			about: "The pull worked, putting your changes back didn't",
 			action: Self::pull,
-			end: || Err(GitError::BackInConflict),
+			end: || Err(Failure::BackInConflict),
 		},
 		Notice {
 			label: "Push Is Rejected",
@@ -74,13 +74,13 @@ impl Notices {
 			label: "Merge Hits a Conflict",
 			about: "It stopped and waits for you",
 			action: || Action::Merge("refs/heads/topic".into(), MergeCommit::WhenNeeded),
-			end: || Err(GitError::InConflict),
+			end: || Err(Failure::InConflict),
 		},
 		Notice {
 			label: "Check Out Hook Fails",
 			about: "The branch is checked out all the same",
 			action: || Action::Switch("topic".into()),
-			end: || Err(GitError::HookFailedAfterwards(Box::new(Samples::refused("The hook says no\n")))),
+			end: || Err(Failure::HookFailedAfterwards(Box::new(Samples::refused("The hook says no\n")))),
 		},
 		Notice { label: "Commit Fails", about: "Can't sign", action: Samples::commit, end: || Err(Samples::not_signed()) },
 	];
@@ -95,7 +95,7 @@ impl Notices {
 			label: "Fetch Is Stopped",
 			about: "You did that yourself",
 			action: Self::fetch,
-			end: || Err(GitError::Stopped),
+			end: || Err(Failure::Stopped),
 		},
 		Notice {
 			label: "Commit Works",
@@ -111,7 +111,7 @@ impl Notices {
 		end: || Ok(Done::Quietly),
 	};
 
-	const fn found(label: &'static str, about: &'static str, end: fn() -> Result<Done, GitError>) -> Notice {
+	const fn found(label: &'static str, about: &'static str, end: fn() -> Result<Done, Failure>) -> Notice {
 		Notice { label, about, action: || Action::FetchInBackground, end }
 	}
 
@@ -124,7 +124,7 @@ impl Notices {
 	}
 
 	/// what a fetch in the background brought, which are other commits each time, because none is told twice
-	fn news(commits: usize, branches: usize) -> Result<Done, GitError> {
+	fn news(commits: usize, branches: usize) -> Result<Done, Failure> {
 		static MADE: AtomicUsize = AtomicUsize::new(1);
 		let some = |name: &str, count| {
 			let made = (0..count).map(|_| MADE.fetch_add(1, Ordering::Relaxed));
@@ -144,7 +144,7 @@ impl Notices {
 	fn never_began(cx: &mut App) {
 		DebugWindow::in_repository(cx, |session, _, cx| {
 			let folder = session.read(cx).repository.folder().to_path_buf();
-			Announcement::failed(&folder, &GitError::NotAsked("Merge"), cx);
+			Announcement::failed(&folder, &Failure::NotAsked("Merge"), cx);
 		});
 	}
 

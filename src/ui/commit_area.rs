@@ -11,9 +11,9 @@ use {
 		session::{Finished, Refreshed, Session},
 	},
 	crate::{
-		git::{Action, GitError, Hooks, LastCommit, Operation, Repository, SignOff},
+		git::{Action, Hooks, LastCommit, Operation, Repository, SignOff},
 		settings::{Hooked, SettingsFile},
-		vcs::Head,
+		vcs::{Failure, Head},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, ParentElement, Pixels, Render,
@@ -42,7 +42,7 @@ impl Global for Committed {}
 impl Committed {
 	/// takes in the end of a commit and says whether it was made, which one that only has no undo was
 	fn hear(sent: &Committing, session: &Entity<Session>, finished: &Finished, cx: &mut App) -> bool {
-		let is_made = matches!(&finished.result, Ok(_) | Err(GitError::NotRecorded(_)));
+		let is_made = matches!(&finished.result, Ok(_) | Err(Failure::NotRecorded(_)));
 		if is_made {
 			let folder = session.read(cx).repository.folder().to_path_buf();
 			let made = (folder, sent.message.clone());
@@ -91,7 +91,7 @@ impl Amend {
 	/// of, and the amend is refused once another commit is the last one
 	fn take_in(
 		&mut self,
-		last: Result<Option<LastCommit>, GitError>,
+		last: Result<Option<LastCommit>, Failure>,
 		typed: (String, String),
 	) -> Option<(String, String)> {
 		match (mem::replace(self, Self::Off), last) {
@@ -187,7 +187,7 @@ pub struct CommitArea {
 	is_restored: bool,
 	committing: Option<Committing>,
 	/// git is asked once more what the last commit is, before an amend is sent or asked about
-	checking: Option<Task<Result<(), GitError>>>,
+	checking: Option<Task<Result<(), Failure>>>,
 	/// the fields and the tick boxes, which stay in sight while the keyboard is in any of them
 	focus: FocusHandle,
 	/// where the keyboard goes once the message has done its work
@@ -334,15 +334,15 @@ impl CommitArea {
 		sign_off: SignOff,
 		hooks: Hooks,
 		shown: &str,
-		last: Result<Option<LastCommit>, GitError>,
-	) -> Result<(Action, Option<Question>), GitError> {
+		last: Result<Option<LastCommit>, Failure>,
+	) -> Result<(Action, Option<Question>), Failure> {
 		match last? {
 			Some(last) if last.hash == shown => {
 				let rewrite = last.rewrite.clone();
 				let amend = Action::Amend(message, sign_off, hooks, last);
 				Ok((amend.clone(), Question::amend(&rewrite, amend)))
 			}
-			_ => Err(GitError::AmendsAnother),
+			_ => Err(Failure::AmendsAnother),
 		}
 	}
 
@@ -461,7 +461,7 @@ impl CommitArea {
 		// an amend that git was asked something for goes away with this, and nothing else would say so
 		if self.checking.is_some() {
 			let repository = self.session.read(cx).repository.clone();
-			Announcement::failed(repository.folder(), &GitError::NotAsked("Amend"), cx);
+			Announcement::failed(repository.folder(), &Failure::NotAsked("Amend"), cx);
 		}
 		let last = self.keep_the_last(cx);
 		let Some(sent) = self.committing.take() else {
@@ -718,7 +718,7 @@ impl CommitArea {
 	}
 
 	/// takes in what git said about the last commit, and says so where it could not be read
-	fn loaded(&mut self, last: Result<Option<LastCommit>, GitError>, window: &mut Window, cx: &mut Context<Self>) {
+	fn loaded(&mut self, last: Result<Option<LastCommit>, Failure>, window: &mut Window, cx: &mut Context<Self>) {
 		// an answer that comes after the amend is over is about nothing
 		if self.amend == Amend::Off {
 			return;
@@ -869,13 +869,14 @@ mod tests {
 	use {
 		super::{Amend, CommitArea, Tab},
 		crate::{
-			git::{Action, Done, GitError, Hooks, LastCommit, Repository, Rewrite, SignOff, Unreadable},
+			git::{Action, Done, Hooks, LastCommit, Repository, Rewrite, SignOff},
 			sandbox::Sandbox,
 			settings::{Hooked, SettingsFile},
 			ui::{
 				Commit, Gooey, Undo, announcement::Announcement, main_window::MainWindow, message_view::MessageView,
 				question::Question, session::Session,
 			},
+			vcs::{Failure, Unreadable},
 		},
 		gpui::{
 			AppContext, Context, Entity, EntityId, Focusable, InteractiveElement, IntoElement, KeyBinding, Modifiers,
@@ -1031,7 +1032,7 @@ mod tests {
 	}
 
 	impl CommitArea {
-		fn last(hash: &str, rewrite: Rewrite) -> Result<Option<LastCommit>, GitError> {
+		fn last(hash: &str, rewrite: Rewrite) -> Result<Option<LastCommit>, Failure> {
 			Ok(Some(LastCommit { hash: String::from(hash), message: String::from("message\n"), rewrite }))
 		}
 	}
@@ -1125,7 +1126,7 @@ mod tests {
 		assert_eq!(amend.end(), Some(typed.clone()));
 		assert_eq!(amend, Amend::Off);
 		// without a commit to show, the fields are never written, so what was typed stays where it is
-		let unreadable = GitError::Unreadable(Unreadable::Commit);
+		let unreadable = Failure::Unreadable(Unreadable::Commit);
 		for answer in [Ok(None), Err(unreadable)] {
 			let mut amend = Amend::Asked;
 			assert_eq!(amend.take_in(answer, typed.clone()), None);
@@ -1136,7 +1137,7 @@ mod tests {
 
 	#[test]
 	fn take_in_test_failed_read_leaves_the_message_in_the_fields_and_the_box_ticked() {
-		let unreadable = GitError::Unreadable(Unreadable::Commit);
+		let unreadable = Failure::Unreadable(Unreadable::Commit);
 		// the message as the commit has it, and one that i am editing, which is nowhere else
 		for typed in [Amend::text("Subject", "Body"), Amend::text("Subject, edited", "Body\n\nwith a new paragraph")] {
 			let mut amend = Amend::shown();
@@ -1253,9 +1254,9 @@ mod tests {
 			before("abc", Ok(None)),
 		];
 		for refused in refused {
-			assert_eq!(refused.map(|_| ()), Err(GitError::AmendsAnother));
+			assert_eq!(refused.map(|_| ()), Err(Failure::AmendsAnother));
 		}
-		let unreadable = GitError::Unreadable(Unreadable::Commit);
+		let unreadable = Failure::Unreadable(Unreadable::Commit);
 		assert_eq!(before("abc", Err(unreadable.clone())).map(|_| ()), Err(unreadable));
 	}
 
@@ -1298,7 +1299,7 @@ mod tests {
 
 	#[test]
 	fn commit_test_amend_whose_question_lost_its_place_is_dropped_and_said_and_can_be_asked_for_again() {
-		for (leaves, told) in [(true, vec![format!("message: {}", GitError::NotAsked("Amend"))]), (false, Vec::new())] {
+		for (leaves, told) in [(true, vec![format!("message: {}", Failure::NotAsked("Amend"))]), (false, Vec::new())] {
 			let sandbox = Sandbox::new();
 			let mut app = TestAppContext::single();
 			let (area, folder, mut cx) = Pane::shared(&sandbox, &mut app);
@@ -1315,7 +1316,7 @@ mod tests {
 			});
 			Pane::until(&area, cx, |area, cx| area.session.read(cx).report.is_some());
 			let report = area.read_with(cx, |area, cx| area.session.read(cx).report.clone());
-			assert_eq!(report, Some(Err(GitError::NotAsked("Amend"))));
+			assert_eq!(report, Some(Err(Failure::NotAsked("Amend"))));
 			assert_eq!(Announcement::told(cx), told);
 			if !leaves {
 				cx.simulate_keystrokes("escape");

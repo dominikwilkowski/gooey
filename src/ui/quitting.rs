@@ -4,7 +4,10 @@ use {
 		main_window::MainWindow,
 		session::{Finished, Session},
 	},
-	crate::git::{Done, GitError, Reach},
+	crate::{
+		git::{Done, Reach},
+		vcs::Failure,
+	},
 	gpui::{App, Entity, Global, InteractiveElement, IntoElement, ParentElement, Styled, Task, Text, WeakEntity, div},
 	gpui_component::{ActiveTheme, Sizable, StyledExt, button::Button, h_flex, v_flex},
 	std::path::PathBuf,
@@ -55,7 +58,7 @@ impl Quitting {
 			// that left my changes in a stash is that too, as is a stash that stopped at a conflict
 			let is_plain = match &finished.result {
 				Ok(done) => !matches!(done, Done::AppliedWithConflicts { .. }),
-				Err(error) => matches!(error, GitError::Stopped | GitError::NotStarted),
+				Err(error) => matches!(error, Failure::Stopped | Failure::NotStarted),
 			};
 			// a fetch that nobody asked for says how it went by its line alone
 			let mut activity = session.read(cx).activity.iter();
@@ -233,19 +236,22 @@ impl Quitting {
 #[cfg(test)]
 mod tests {
 	use {
-		super::super::{
-			gh_warning::GhWarning,
-			repositories::{RepositoriesView, ShowRepositories},
-			session::{Finished, Session},
+		super::{
+			super::{
+				gh_warning::GhWarning,
+				repositories::{RepositoriesView, ShowRepositories},
+				session::{Finished, Session},
+			},
+			Asked, Quitting,
 		},
-		super::{Asked, Quitting},
 		crate::{
-			git::{Action, Done, GitError, Hooks, MergeCommit, SignOff},
+			git::{Action, Done, Hooks, MergeCommit, SignOff},
 			github::Unanswered,
 			repository::{Folder, Move},
 			sandbox::Sandbox,
 			settings::SettingsFile,
 			ui::{Gooey, Quit, main_window::MainWindow, session::Opened},
+			vcs::Failure,
 		},
 		gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size},
 		gpui_component::Root,
@@ -397,7 +403,7 @@ mod tests {
 			// before the commit has ended
 			Quitting::call_off(cx);
 		});
-		assert_eq!(opened.result(commit), Err(GitError::Stopped));
+		assert_eq!(opened.result(commit), Err(Failure::Stopped));
 		assert_eq!(Quitting::asked(&mut opened), Asked::No);
 		opened.cx.update(Quitting::ask);
 		assert_eq!(Quitting::asked(&mut opened), Asked::Waits);
@@ -431,7 +437,7 @@ mod tests {
 		assert!(opened.cx.update(|cx| Quitting::notice(cx).is_some()));
 		fs::write(goes_on, "1").expect("written");
 		let refused = opened.result(commit);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(Quitting::asked(&mut opened), Asked::No);
 		assert_eq!(Quitting::count(&sandbox, &folder), "1");
 		// and a quit after that has nothing to wait for
@@ -451,7 +457,7 @@ mod tests {
 		assert_eq!(Quitting::asked(&mut opened), Asked::No);
 		opened.cx.update(Quitting::ask);
 		opened.cx.update(Quitting::stop);
-		assert_eq!(opened.result(commit), Err(GitError::Stopped));
+		assert_eq!(opened.result(commit), Err(Failure::Stopped));
 		assert_eq!(Quitting::asked(&mut opened), Asked::Quits);
 		assert_eq!(Quitting::count(&sandbox, &folder), "1");
 		assert!(!goes_on.exists());
@@ -483,7 +489,7 @@ mod tests {
 		assert_eq!(opened.cx.windows(), windows);
 		assert_eq!(opened.cx.update(|cx| cx.active_window()), Some(windows[0]));
 		opened.cx.update(Quitting::stop);
-		assert_eq!(opened.result(commit), Err(GitError::Stopped));
+		assert_eq!(opened.result(commit), Err(Failure::Stopped));
 		assert_eq!(Quitting::asked(&mut opened), Asked::Quits);
 		assert_eq!(Quitting::count(&sandbox, &folder), "1");
 	}
@@ -511,7 +517,7 @@ mod tests {
 			assert_eq!(opened.cx.windows(), windows);
 		}
 		opened.cx.update(Quitting::stop);
-		assert_eq!(opened.result(commit), Err(GitError::Stopped));
+		assert_eq!(opened.result(commit), Err(Failure::Stopped));
 		assert_eq!(Quitting::asked(&mut opened), Asked::Quits);
 	}
 

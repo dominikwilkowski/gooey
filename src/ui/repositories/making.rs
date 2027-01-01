@@ -7,10 +7,11 @@ use {
 	},
 	crate::{
 		activities::{Activities, Job, Stops, Work},
-		git::{GitError, Repository},
+		git::Repository,
 		repository::{CreateError, Folder, NewRepository},
 		settings::Settings,
 		ui::question::Question,
+		vcs::Failure,
 	},
 	gpui::{App, Context, Window},
 	gpui_kit_assets::IconName,
@@ -119,13 +120,13 @@ impl RepositoriesView {
 				this.clones.retain(|clone| *clone != key);
 				match cloned {
 					Ok(()) => this.arrived(folder, &name, "Cloned", cx),
-					Err(CreateError::Git(GitError::Stopped)) => {
+					Err(CreateError::Git(Failure::Stopped)) => {
 						let text = format!(
 							"Stopped cloning \u{201c}{name}\u{201d}. Nothing was left behind"
 						);
 						this.notify(Notice::done(text, None), cx);
 					}
-					Err(CreateError::Git(GitError::FileUnwritable(kind))) if Activities::is_stopped(&key, cx) => {
+					Err(CreateError::Git(Failure::FileUnwritable(kind))) if Activities::is_stopped(&key, cx) => {
 						let text = format!(
 							"Stopped cloning \u{201c}{name}\u{201d}, but couldn't remove what it had already fetched: {kind}. Look for it in \u{201c}{folder}\u{201d}"
 						);
@@ -164,7 +165,7 @@ impl RepositoriesView {
 	/// the words of git go into the sheet for them, and everything else into a line
 	fn refused(&mut self, error: CreateError, window: &mut Window, cx: &mut Context<Self>) {
 		match error {
-			CreateError::Git(error) if error.is_from_git() => Question::show_refusal(&error, window, cx, |_| {}),
+			CreateError::Git(error) if error.is_from_tool() => Question::show_refusal(&error, window, cx, |_| {}),
 			error => self.notify(Notice::failed(error), cx),
 		}
 	}

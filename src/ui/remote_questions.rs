@@ -8,7 +8,8 @@ use {
 	},
 	crate::{
 		command::Redacted,
-		git::{Action, GitError, GoesWithRemote, Remote, Repository, SharedBranch},
+		git::{Action, GoesWithRemote, Remote, Repository, SharedBranch},
+		vcs::Failure,
 	},
 	gpui::{App, WeakEntity, Window},
 	std::{
@@ -30,12 +31,12 @@ pub enum RemoteTask {
 
 impl RemoteTask {
 	/// reads what the question has to say, at the moment that it is asked
-	async fn question(self, repository: Repository, name: OsString) -> Result<Question, GitError> {
+	async fn question(self, repository: Repository, name: OsString) -> Result<Question, Failure> {
 		Ok(match self {
 			Self::Edit => {
 				let mut remotes = repository.remotes().await?.into_iter();
 				let remote = remotes.find(|remote| remote.name == name);
-				Question::edit_remote(remote.ok_or(GitError::RemoteSetElsewhere)?)
+				Question::edit_remote(remote.ok_or(Failure::RemoteSetElsewhere)?)
 			}
 			Self::Rename => {
 				let goes = repository.goes_with_remote(&name).await?;
@@ -95,7 +96,7 @@ impl Question {
 		}
 	}
 
-	fn rename_remote(name: &OsStr, no_undo: Option<&GitError>) -> Self {
+	fn rename_remote(name: &OsStr, no_undo: Option<&Failure>) -> Self {
 		Self {
 			fields: vec![(Field::Name, name.to_string_lossy().into_owned())],
 			is_final: no_undo.is_some(),
@@ -206,7 +207,7 @@ impl Question {
 	}
 
 	/// why nothing brings a remote back, for the end of a sentence about it
-	fn without_undo(reason: Option<&GitError>) -> String {
+	fn without_undo(reason: Option<&Failure>) -> String {
 		let reason = reason.map(|reason| format!(" This can't be undone. {reason}."));
 		reason.unwrap_or_default()
 	}
@@ -268,16 +269,17 @@ mod tests {
 	use {
 		super::RemoteTask,
 		crate::{
-			git::{Done, GitError},
+			git::Done,
 			sandbox::Sandbox,
 			ui::question::{Field, Question},
+			vcs::Failure,
 		},
 		gpui_component::button::ButtonVariant,
 		std::{ffi::OsString, path::Path},
 	};
 
 	impl RemoteTask {
-		fn asks(self, sandbox: &Sandbox, folder: &Path, name: &str) -> Result<Question, GitError> {
+		fn asks(self, sandbox: &Sandbox, folder: &Path, name: &str) -> Result<Question, Failure> {
 			let question = self.question(sandbox.open(folder), OsString::from(name));
 			smol::block_on(question)
 		}
@@ -341,10 +343,10 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.committed("gone", &[("file", b"1\n")]);
 		let edit = RemoteTask::Edit.asks(&sandbox, &folder, "elsewhere");
-		assert_eq!(edit.err(), Some(GitError::RemoteSetElsewhere));
+		assert_eq!(edit.err(), Some(Failure::RemoteSetElsewhere));
 		for task in [RemoteTask::RenameBranch, RemoteTask::DeleteBranch] {
 			let asked = task.asks(&sandbox, &folder, "origin/gone");
-			assert_eq!(asked.err(), Some(GitError::NoSuchReference), "{task:?}");
+			assert_eq!(asked.err(), Some(Failure::NoSuchReference), "{task:?}");
 		}
 	}
 

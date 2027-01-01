@@ -6,8 +6,9 @@ use {
 	},
 	crate::{
 		command::Redacted,
-		git::{Done, GitError, Reach},
+		git::{Done, Reach},
 		settings::{Notification, Settings},
+		vcs::Failure,
 	},
 	gpui::{App, Entity, SystemNotification},
 	std::{
@@ -31,7 +32,7 @@ impl Announcement {
 			let session = session.read(cx);
 			let silenced = Settings::current(cx).silenced;
 			// a question is only lost here with its window, and another one of the same repository knows nothing of it
-			let lost_its_window = matches!(finished.result, Err(GitError::NotAsked(_)));
+			let lost_its_window = matches!(finished.result, Err(Failure::NotAsked(_)));
 			let is_away = lost_its_window || !Self::is_in_sight(session, cx);
 			let is_told = |kind| is_away && !silenced.contains(&kind);
 			let ended_as = match &finished.result {
@@ -69,7 +70,7 @@ impl Announcement {
 	}
 
 	/// says why nothing came of something that i asked for and that never became an action, out of my sight
-	pub(super) fn failed(folder: &Path, error: &GitError, cx: &mut App) {
+	pub(super) fn failed(folder: &Path, error: &Failure, cx: &mut App) {
 		let silenced = Settings::current(cx).silenced;
 		if !silenced.contains(&Notification::Failed) {
 			Self::show(folder, &error.to_string(), cx);
@@ -138,9 +139,10 @@ mod tests {
 			Announcement,
 		},
 		crate::{
-			git::{Action, Done, FetchFrom, GitError, Hooks, Lands, MergeCommit, PullFrom, PushTo, SignOff},
+			git::{Action, Done, FetchFrom, Hooks, Lands, MergeCommit, PullFrom, PushTo, SignOff},
 			sandbox::Sandbox,
 			settings::{Notification, Settings, SettingsFile},
+			vcs::Failure,
 		},
 		gpui::{AnyWindowHandle, AppContext, Entity, SystemNotificationResponse, TestAppContext},
 		gpui_component::Root,
@@ -223,7 +225,7 @@ mod tests {
 		}
 
 		/// how a change ended
-		fn result(&mut self, session: &Entity<Session>, ticket: u64) -> Result<Done, GitError> {
+		fn result(&mut self, session: &Entity<Session>, ticket: u64) -> Result<Done, Failure> {
 			self.until(|cx| {
 				session.read_with(cx, |session, _| {
 					let mut activity = session.activity.iter();
@@ -233,7 +235,7 @@ mod tests {
 			})
 		}
 
-		fn done(&mut self, session: &Entity<Session>, action: Action) -> Result<Done, GitError> {
+		fn done(&mut self, session: &Entity<Session>, action: Action) -> Result<Done, Failure> {
 			let ticket = self.begin(session, action);
 			self.result(session, ticket)
 		}
@@ -254,7 +256,7 @@ mod tests {
 			opened
 		}
 
-		fn done(&mut self, action: Action) -> Result<Done, GitError> {
+		fn done(&mut self, action: Action) -> Result<Done, Failure> {
 			let ticket = self.act(action);
 			self.result(ticket)
 		}
@@ -349,7 +351,7 @@ mod tests {
 		assert!(left);
 		fs::write(goes_on, "").expect("written");
 		let refused = windows.result(&session, commit);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(windows.words()[2..], ["one: Commit failed"]);
 	}
 
@@ -378,7 +380,7 @@ mod tests {
 		let commit = opened.act(Action::Commit(String::from("mine"), SignOff::No, Hooks::Run));
 		opened.until(|_| began.exists());
 		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(commit, cx));
-		assert_eq!(opened.result(commit), Err(GitError::Stopped));
+		assert_eq!(opened.result(commit), Err(Failure::Stopped));
 		assert_eq!(opened.words().len(), 3);
 	}
 
@@ -444,7 +446,7 @@ mod tests {
 		assert!(Sandbox::journal_holds(&folder, b"HUNTER2"));
 		sandbox.commit(&folder, "file", "3\n");
 		let undone = opened.done(Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(opened.words(), ["typed: Undo failed: Commit \u{201c}see https://me:[removed]@example.com/x\u{201d}"]);
 	}
 

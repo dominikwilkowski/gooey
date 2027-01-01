@@ -1,9 +1,9 @@
 use {
 	crate::{
-		git::GitError,
 		repository::{CreateError, Folder},
 		settings::{Settings, SettingsFile},
 		ui::{Gooey, folder_field::FolderField, off::Off},
+		vcs::Failure,
 	},
 	gpui::{
 		App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -252,7 +252,7 @@ impl Sheet {
 		let is_unwritten = name.is_empty();
 		// the words that making it would fail with
 		let taken = match self.way {
-			Way::Clone { .. } => CreateError::Git(GitError::FolderTaken),
+			Way::Clone { .. } => CreateError::Git(Failure::FolderTaken),
 			Way::Create { .. } => CreateError::Exists,
 		};
 		let look = smol::unblock(move || {
@@ -437,10 +437,10 @@ mod tests {
 	use {
 		super::{Asked, Sheet, Source, Way},
 		crate::{
-			git::GitError,
 			repository::{CreateError, Folder, Unusable},
 			sandbox::Sandbox,
 			settings::{Settings, SettingsFile},
+			vcs::Failure,
 		},
 		gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, input::InputState},
@@ -572,7 +572,7 @@ mod tests {
 		let (sheet, cx) = Sheet::shown(Some("https://github.com/owner/foo.git"), &parent, cx);
 		let found = |cx: &mut VisualTestContext| sheet.read_with(cx, |sheet, _| sheet.found.clone());
 		// the name that the address gave is taken, which is said in the words of a clone that found it so
-		let taken = Some(Err(CreateError::Git(GitError::FolderTaken)));
+		let taken = Some(Err(CreateError::Git(Failure::FolderTaken)));
 		assert_eq!((Sheet::settled(&sheet, cx), found(cx)), (None, taken.clone()));
 		// and so is a name that follows another address while the sheet is open
 		let address = sheet.read_with(cx, |sheet, _| {

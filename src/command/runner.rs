@@ -584,10 +584,11 @@ mod tests {
 		super::{RunError, Runner},
 		crate::{
 			command::{ActivityLog, Effect, Invocation, LogError, Program},
-			git::{GitError, Repository, Side},
+			git::{Repository, Side},
 			github::{GitHub, Owner},
 			repository::{Folder, NewRepository},
 			sandbox::Sandbox,
+			vcs::Failure,
 		},
 		nix::sys::signal::SigSet,
 		smol::{Timer, future},
@@ -1058,7 +1059,7 @@ mod tests {
 		fn looks_through(&self, runner: &Arc<Runner>, folder: &Path) -> Vec<&'static str> {
 			let trace = self.root().join("ran");
 			let mut ran = Vec::new();
-			let mut look = |name, answer: Result<(), GitError>| {
+			let mut look = |name, answer: Result<(), Failure>| {
 				// a refusal by git is fine here, only a program that ran is not
 				drop(answer);
 				if fs::remove_file(&trace).is_ok() {
@@ -1068,7 +1069,7 @@ mod tests {
 			fs::remove_file(&trace).ok();
 			smol::block_on(async {
 				let mut opened = Repository::open(folder, Arc::clone(runner), &[]).await;
-				if let Err(GitError::NamesPrograms(asked)) = &opened {
+				if let Err(Failure::NamesPrograms(asked)) = &opened {
 					opened = Repository::open(folder, Arc::clone(runner), std::slice::from_ref(asked)).await;
 				}
 				let repository = opened.as_ref().ok().cloned();
@@ -1089,7 +1090,7 @@ mod tests {
 			let trace = self.root().join("ran");
 			fs::remove_file(&trace).ok();
 			let opened = smol::block_on(Repository::open(folder, Arc::clone(self.runner()), &[]));
-			matches!(opened, Err(GitError::NamesPrograms(_))) && !trace.exists()
+			matches!(opened, Err(Failure::NamesPrograms(_))) && !trace.exists()
 		}
 
 		/// a crafted partial clone, where git asks the remote for a missing object as soon as it needs one

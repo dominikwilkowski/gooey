@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Done, Field, GitError, Repository, Unreadable, Warnings},
+	super::{Commit, Done, Failure, Field, Repository, Unreadable, Warnings},
 	crate::{
 		command::{Effect, Invocation, InvocationError},
 		undo::{BranchState, Entry, JournalError, Kind, Own, State},
@@ -72,7 +72,7 @@ impl Repository {
 	const MERGE: [&'static str; 5] = ["merge", "--quiet", "--no-edit", "--strategy=ort", "--no-autostash"];
 
 	/// makes a branch, and checks it out where the dialog says so
-	pub(super) async fn create_branch(&self, new: &NewBranch) -> Result<Done, GitError> {
+	pub(super) async fn create_branch(&self, new: &NewBranch) -> Result<Done, Failure> {
 		let name = self.on_this_mac(&new.name).await?;
 		let reference = Self::reference_of(&name);
 		// the dialog decides what the new branch follows, not my settings
@@ -84,7 +84,7 @@ impl Repository {
 		// the name in the same moment
 		let (start, from) = if new.tracks {
 			let start = self.switched_to(&new.start).await?;
-			let start = start.ok_or(GitError::NoSuchCommit)?;
+			let start = start.ok_or(Failure::NoSuchCommit)?;
 			(start, new.start.clone())
 		} else {
 			let start = self.resolved(&new.start).await?;
@@ -123,9 +123,9 @@ impl Repository {
 					let left = entry.after.as_ref().unwrap_or(&entry.before);
 					match created {
 						Ok(_) => {
-							let stale = GitError::UndoStale(entry.title.clone());
+							let stale = Failure::UndoStale(entry.title.clone());
 							return match self.given_up(&entry, left, stale).await? {
-								GitError::UndoStale(_) => Ok(Done::Quietly),
+								Failure::UndoStale(_) => Ok(Done::Quietly),
 								kept => Err(kept),
 							};
 						}
@@ -159,7 +159,7 @@ impl Repository {
 
 	/// the name that a branch of mine gets for this one, where an accent of two signs is one sign
 	/// git on a mac reads the two signs in the name of a file as one, so the branch would have two names otherwise
-	pub(super) async fn on_this_mac(&self, name: &OsStr) -> Result<OsString, GitError> {
+	pub(super) async fn on_this_mac(&self, name: &OsStr) -> Result<OsString, Failure> {
 		if name.is_ascii() {
 			return Ok(OsString::from(name));
 		}
@@ -172,7 +172,7 @@ impl Repository {
 	}
 
 	/// gives a branch another name, which git refuses where a branch of that name is there already
-	pub(super) async fn rename_branch(&self, from: &OsStr, to: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn rename_branch(&self, from: &OsStr, to: &OsStr) -> Result<Done, Failure> {
 		let old = Self::reference_of(from);
 		self.can_go(&old).await?;
 		let new = self.new_reference(to, Some(&old)).await?;
@@ -187,12 +187,12 @@ impl Repository {
 
 	/// deletes a branch that is not checked out anywhere
 	/// its commit is kept for as long as the undo entry lives, so the commits that only it held can come back
-	pub(super) async fn delete_branch(&self, name: &OsStr, own_commits: OwnCommits) -> Result<Done, GitError> {
+	pub(super) async fn delete_branch(&self, name: &OsStr, own_commits: OwnCommits) -> Result<Done, Failure> {
 		let reference = Self::reference_of(name);
 		self.can_go(&reference).await?;
 		self.pack_names().await?;
 		if own_commits == OwnCommits::Keep && !self.only_on(&reference).await?.is_empty() {
-			return Err(GitError::OnlyOnThisBranch(OsString::from(name)));
+			return Err(Failure::OnlyOnThisBranch(OsString::from(name)));
 		}
 		let delete = self.deletion_of(&reference)?;
 		let title = format!("Delete branch {}", name.display());
@@ -202,17 +202,17 @@ impl Repository {
 	}
 
 	/// has a branch of mine follow a branch of a remote, named in full, or nothing
-	pub(super) async fn track(&self, name: &OsStr, followed: Option<&OsStr>) -> Result<Done, GitError> {
+	pub(super) async fn track(&self, name: &OsStr, followed: Option<&OsStr>) -> Result<Done, Failure> {
 		let reference = Self::reference_of(name);
 		let listed = self.listed().await?;
 		let own = listed.iter().find(|own| own.name == reference);
 		// what a name follows that only points at a branch, git can write into the settings of that branch
-		if !own.ok_or(GitError::NoSuchReference)?.points_at.is_empty() {
-			return Err(GitError::PointerReference);
+		if !own.ok_or(Failure::NoSuchReference)?.points_at.is_empty() {
+			return Err(Failure::PointerReference);
 		}
 		// git takes this name for what is checked out, and would change what that branch follows
 		if name == "HEAD" {
-			return Err(GitError::NotABranchName);
+			return Err(Failure::NotABranchName);
 		}
 		let track = Invocation::git(Effect::Writes, &self.folder, &["branch", "--quiet"]);
 		let (track, title) = match followed {
@@ -236,18 +236,18 @@ impl Repository {
 	}
 
 	/// gives a branch that is there its settings back, whatever commits it got since
-	async fn put_tracking_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	async fn put_tracking_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let (State::Branches(before), State::Branches(left), State::Branches(found)) = (&entry.before, after, now) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let ([before], [left], [found]) = (&before[..], &left[..], &found[..]) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// an undo that was stopped halfway has put back the first of the old settings
 		let begun = entry.own == Some(Own::Undoing) && before.settings.starts_with(&found.settings);
 		// the settings of a branch that is gone would go to the next one of its name
 		if found.commit.is_none() || (found.settings != left.settings && !begun) {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let section = Self::section_of(&before.name);
 		self.undo_section(entry, after, &section, &found.settings, &before.settings).await
@@ -255,7 +255,7 @@ impl Repository {
 
 	/// merges a branch, a tag or a commit into what is checked out, where a branch is named in full as in
 	/// `refs/heads/topic`
-	pub(super) async fn merge(&self, revision: &OsStr, commit: MergeCommit) -> Result<Done, GitError> {
+	pub(super) async fn merge(&self, revision: &OsStr, commit: MergeCommit) -> Result<Done, Failure> {
 		let theirs = self.resolved(revision).await?;
 		// a branch is named in full, because a tag of the same name would win, and under its short name where that
 		// means the same commit, because git writes the name it is given into the message of the merge
@@ -281,9 +281,9 @@ impl Repository {
 		known_as: &OsStr,
 		message: Option<OsString>,
 		commit: MergeCommit,
-	) -> Result<Option<u64>, GitError> {
+	) -> Result<Option<u64>, Failure> {
 		let State::Head { branch, commit: mine, .. } = self.head().await? else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// without a commit of my own, what arrives is their commit as it is
 		// it goes by its hash, because a file of mine can have the name it is known by, and git can't tell the two
@@ -364,7 +364,7 @@ impl Repository {
 	/// refuses a merge of two lines of commits where git itself would refuse it
 	/// git then puts every file back as the commit has it and applies my changes anew, which takes along what stands
 	/// in the place of a file that is gone, and writes every changed file through the filters of the repository
-	async fn has_room_for(&self, mine: &str, arriving: &str, before: &State) -> Result<(), GitError> {
+	async fn has_room_for(&self, mine: &str, arriving: &str, before: &State) -> Result<(), Failure> {
 		let changed = ["diff", "--name-only", "-z", "--no-renames"];
 		// git starts such a merge only where nothing is staged
 		// my commit is named by its hash, which no file of the repository can be taken for
@@ -373,7 +373,7 @@ impl Repository {
 		let staged = Self::read(&self.runner, staged, Warnings::AreBesideThePoint).await?;
 		let mut staged = staged.split(|byte| *byte == 0);
 		if let Some(name) = staged.next().filter(|name| !name.is_empty()) {
-			return Err(GitError::StagedInTheWay(Self::path(name)));
+			return Err(Failure::StagedInTheWay(Self::path(name)));
 		}
 		// what is copied is no reason to refuse: a file in which git sees no change
 		let copies = before.copies().iter();
@@ -394,7 +394,7 @@ impl Repository {
 		let mut changed = changed.split(|byte| *byte == 0);
 		let is_refused = |name: &[u8]| Self::is_in_the_way(name, &places) && !copied.contains(name);
 		if let Some(name) = changed.find(|name| is_refused(name)) {
-			return Err(GitError::ChangedInTheWay(Self::path(name)));
+			return Err(Failure::ChangedInTheWay(Self::path(name)));
 		}
 		// nor does it write where a file stands that it doesn't know, copied or not, unless it ignores the file
 		let mut untracked = self.untracked_at(written.clone()).await?;
@@ -405,14 +405,14 @@ impl Repository {
 		});
 		let ignored = self.ignored_among(&untracked).await?;
 		match untracked.into_iter().find(|path| !ignored.contains(path)) {
-			Some(path) => Err(GitError::UntrackedInTheWay(path)),
+			Some(path) => Err(Failure::UntrackedInTheWay(path)),
 			None => Ok(()),
 		}
 	}
 
 	/// the tree that a merge into what is checked out would make, which is the one way to know which files
 	/// arrive here
-	async fn merged_with(&self, known_as: &OsStr) -> Result<String, GitError> {
+	async fn merged_with(&self, known_as: &OsStr) -> Result<String, Failure> {
 		let merge = self.trial().await?.as_spelled();
 		let merge = merge.operand("HEAD")?.operand(known_as)?;
 		let (tree, _) = self.trial_merge(merge).await?;
@@ -420,14 +420,14 @@ impl Repository {
 	}
 
 	/// the way to compare lines that my settings name, which every merge goes by
-	pub(super) async fn diff_algorithm(&self) -> Result<Option<Vec<u8>>, GitError> {
+	pub(super) async fn diff_algorithm(&self) -> Result<Option<Vec<u8>>, Failure> {
 		let algorithm = ["config", "--get", "diff.algorithm"];
 		self.optional(Invocation::git(Effect::Reads, &self.folder, &algorithm)).await
 	}
 
 	/// a merge that only says what it would make
 	/// it goes by none of my own ways to compare lines, which every other merge of git does, so it is told
-	pub(super) async fn trial(&self) -> Result<Invocation, GitError> {
+	pub(super) async fn trial(&self) -> Result<Invocation, Failure> {
 		let algorithm = self.diff_algorithm().await?;
 		let options = ["merge-tree", "--write-tree", "--no-messages"];
 		let trial = Invocation::git(Effect::Writes, &self.folder, &options);
@@ -444,18 +444,18 @@ impl Repository {
 	/// it would get there without a conflict
 	/// git also names a tree when the merge would stop in a conflict, and says so with exit code 1, and where it
 	/// can't say there is none, which is a refusal in git's own words
-	pub(super) async fn trial_merge(&self, merge: Invocation) -> Result<(String, bool), GitError> {
-		let merged = self.runner.run(merge).await.map_err(GitError::Run)?;
+	pub(super) async fn trial_merge(&self, merge: Invocation) -> Result<(String, bool), Failure> {
+		let merged = self.runner.run(merge).await.map_err(Failure::Run)?;
 		let tree = merged.output.split(|byte| *byte == b'\n').next().and_then(Field::hash);
 		match (tree, merged.exit) {
 			(Some(tree), Some(0)) => Ok((tree, true)),
 			(Some(tree), Some(1)) => Ok((tree, false)),
-			_ => Err(GitError::Refused(merged)),
+			_ => Err(Failure::Refused(merged)),
 		}
 	}
 
 	/// checks out another branch, which git refuses where it would overwrite a change of mine
-	pub(super) async fn switch(&self, branch: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn switch(&self, branch: &OsStr) -> Result<Done, Failure> {
 		let options = ["switch", "--quiet", "--no-guess"];
 		let switch = Invocation::git(Effect::Writes, &self.folder, &options);
 		let switch = switch.as_spelled_in(branch).operand(branch)?;
@@ -476,7 +476,7 @@ impl Repository {
 	}
 
 	/// checks out a commit without a branch, to look at an old state of the files
-	pub(super) async fn check_out(&self, commit: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn check_out(&self, commit: &OsStr) -> Result<Done, Failure> {
 		// asked for by its hash, so that a word which is no commit is never taken for a branch, and as the commit
 		// of that hash, so that a branch which somebody named like the hash is not taken for it either
 		let hash = self.resolved(commit).await?;
@@ -491,7 +491,7 @@ impl Repository {
 
 	/// the commit that git's switch goes to by a name, which it takes for a branch first, also where a tag has the
 	/// same one, and then for a word such as `@{-1}`
-	pub(super) async fn switched_to(&self, name: &OsStr) -> Result<Option<String>, GitError> {
+	pub(super) async fn switched_to(&self, name: &OsStr) -> Result<Option<String>, Failure> {
 		match self.commit_of(&Self::reference_of(name)).await? {
 			Some(there) => Ok(Some(there)),
 			None => self.commit_of(name.as_bytes()).await,
@@ -499,13 +499,13 @@ impl Repository {
 	}
 
 	/// what is checked out, with the files that git writes over without a word on the way to a commit or tree
-	pub(super) async fn leaving(&self, to: Option<&str>) -> Result<State, GitError> {
+	pub(super) async fn leaving(&self, to: Option<&str>) -> Result<State, Failure> {
 		let from = self.leaves_from().await?;
 		self.leaving_for(&from, &Vec::from_iter(to)).await
 	}
 
 	/// the commit that a move of the files starts from, or the tree of no files
-	pub(super) async fn leaves_from(&self) -> Result<String, GitError> {
+	pub(super) async fn leaves_from(&self) -> Result<String, Failure> {
 		match self.commit_id().await? {
 			Some(commit) => Ok(commit),
 			// before the first commit git moves the files from no files at all, and the index can hold some
@@ -514,12 +514,12 @@ impl Repository {
 	}
 
 	/// every local branch as git lists it, which is the one place where a name means that name and nothing else
-	pub(super) async fn listed(&self) -> Result<Vec<Listed>, GitError> {
+	pub(super) async fn listed(&self) -> Result<Vec<Listed>, Failure> {
 		self.listed_under("refs/heads").await
 	}
 
 	/// every branch, every tag or every remote branch as git lists it
-	pub(super) async fn listed_under(&self, kind: &'static str) -> Result<Vec<Listed>, GitError> {
+	pub(super) async fn listed_under(&self, kind: &'static str) -> Result<Vec<Listed>, Failure> {
 		let options = ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", kind];
 		let list = Invocation::git(Effect::Reads, &self.folder, &options);
 		let list = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
@@ -531,24 +531,24 @@ impl Repository {
 			};
 			Some(Listed { name: name.to_vec(), object: Field::hash(object)?, points_at: points_at.to_vec() })
 		});
-		listed.collect::<Option<_>>().ok_or(GitError::Unreadable(Unreadable::References))
+		listed.collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::References))
 	}
 
 	/// the branches or the tags that a name in full is one of
-	async fn listed_with(&self, reference: &[u8]) -> Result<Vec<Listed>, GitError> {
+	async fn listed_with(&self, reference: &[u8]) -> Result<Vec<Listed>, Failure> {
 		let kind = if reference.starts_with(b"refs/tags/") { "refs/tags" } else { "refs/heads" };
 		self.listed_under(kind).await
 	}
 
 	/// what the branch or the tag points at that has exactly this name in full, where git's own lookup would also
 	/// try the name in other places
-	pub(super) async fn exact(&self, reference: &[u8]) -> Result<Option<String>, GitError> {
+	pub(super) async fn exact(&self, reference: &[u8]) -> Result<Option<String>, Failure> {
 		let found = self.listed_with(reference).await?.into_iter().find(|listed| listed.name == reference);
 		Ok(found.map(|listed| listed.object))
 	}
 
 	/// the commits of some branches, named in full, as they are now
-	pub(super) async fn along(&self, names: BTreeSet<&[u8]>) -> Result<Vec<(Vec<u8>, Option<String>)>, GitError> {
+	pub(super) async fn along(&self, names: BTreeSet<&[u8]>) -> Result<Vec<(Vec<u8>, Option<String>)>, Failure> {
 		if names.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -561,7 +561,7 @@ impl Repository {
 	}
 
 	/// some branches as they are now, named in full, in the form the undo journal compares
-	pub(super) async fn branches(&self, names: &[&[u8]]) -> Result<State, GitError> {
+	pub(super) async fn branches(&self, names: &[&[u8]]) -> Result<State, Failure> {
 		let settings = self.own_settings().await?;
 		let listed = self.listed().await?;
 		let branches = names.iter().map(|name| {
@@ -577,13 +577,13 @@ impl Repository {
 	}
 
 	/// takes back an action that made, renamed or deleted a branch without checking anything out
-	pub(super) async fn put_branches_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn put_branches_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		if entry.kind == Kind::Configured {
 			return self.put_tracking_back(entry, after, now).await;
 		}
-		let stale = || GitError::UndoStale(entry.title.clone());
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::Branches(before), State::Branches(left), State::Branches(found)) = (&entry.before, after, now) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// an undo that stopped after git had put the names back has only settings left to write
 		// where a rename goes back, git first gives the old name all that the new one had
@@ -632,7 +632,7 @@ impl Repository {
 				let again = git(&["branch", "--quiet", "--no-track"]).operand(short(deleted));
 				Some(again.and_then(|again| again.operand(commit.as_str())))
 			}
-			_ => return Err(GitError::Journal(JournalError::Damaged)),
+			_ => return Err(Failure::Journal(JournalError::Damaged)),
 		};
 		if let Some(back) = back {
 			// a name that git would take for an option can't be given to it, today or later
@@ -641,7 +641,7 @@ impl Repository {
 		// git moves and removes settings together with a branch, and takes along what was left under a name before
 		let names = before.iter().map(|branch| &branch.name[..]).collect::<Vec<_>>();
 		let State::Branches(current) = self.branches(&names).await? else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		for (recorded, current) in before.iter().zip(&current) {
 			let section = Self::section_of(&recorded.name);
@@ -652,7 +652,7 @@ impl Repository {
 	}
 
 	/// what the settings say about a branch that an action is about to make and check out, for the undo entry
-	pub(super) async fn settings_before(&self, reference: &[u8]) -> Result<Option<Own>, GitError> {
+	pub(super) async fn settings_before(&self, reference: &[u8]) -> Result<Option<Own>, Failure> {
 		let settings = self.own_settings().await?;
 		let settings = Self::settings_of(&Self::section_of(reference), &settings);
 		Ok((!settings.is_empty()).then_some(Own::Settings(settings)))
@@ -660,19 +660,19 @@ impl Repository {
 
 	/// deletes a branch that git made for an action that failed after that, and leaves the settings that stood
 	/// there before it
-	pub(super) async fn delete_left_behind(&self, reference: &[u8], own: Option<&Own>) -> Result<(), GitError> {
+	pub(super) async fn delete_left_behind(&self, reference: &[u8], own: Option<&Own>) -> Result<(), Failure> {
 		self.succeed(self.deletion_of(reference)?).await?;
 		self.put_settings_before(own, reference).await.map(drop)
 	}
 
 	/// deletes the branch that an action made, and leaves the settings that stood there before it
-	pub(super) async fn delete_made(&self, entry: &Entry, reference: &[u8], made: &String) -> Result<(), GitError> {
+	pub(super) async fn delete_made(&self, entry: &Entry, reference: &[u8], made: &String) -> Result<(), Failure> {
 		// a commit that came to it on the way back is under no other name
 		if self.exact(reference).await?.as_ref() != Some(made) {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let delete = self.deletion_of(reference);
-		let delete = delete.map_err(|_| GitError::UndoStale(entry.title.clone()))?;
+		let delete = delete.map_err(|_| Failure::UndoStale(entry.title.clone()))?;
 		self.succeed_among_names(delete).await?;
 		self.put_settings_before(entry.own.as_ref(), reference).await.map(drop)
 	}
@@ -686,7 +686,7 @@ impl Repository {
 		made: &[u8],
 		commit: &String,
 		can_tell: bool,
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		if self.exact(made).await?.is_none() {
 			return match &entry.own {
 				Some(own) => self.put_settings_before(Some(own), made).await,
@@ -706,7 +706,7 @@ impl Repository {
 	/// writes the settings again that stood there before an action made a branch, once that branch is gone, and
 	/// says whether it did
 	/// it goes on where an undo stopped halfway, and leaves whatever else the name got since
-	pub(super) async fn put_settings_before(&self, own: Option<&Own>, reference: &[u8]) -> Result<bool, GitError> {
+	pub(super) async fn put_settings_before(&self, own: Option<&Own>, reference: &[u8]) -> Result<bool, Failure> {
 		let Some(Own::Settings(settings)) = own else {
 			return Ok(false);
 		};
@@ -723,30 +723,30 @@ impl Repository {
 	/// makes room for it
 	/// git must take the name exactly as it is written, because the undo journal goes by the name, and `@{-1}`
 	/// for one is a way to say "the branch before this one"
-	pub(super) async fn new_reference(&self, name: &OsStr, makes_room: Option<&[u8]>) -> Result<Vec<u8>, GitError> {
+	pub(super) async fn new_reference(&self, name: &OsStr, makes_room: Option<&[u8]>) -> Result<Vec<u8>, Failure> {
 		// this command reads its words by their place, so the name can't be taken for an option
 		let check = Invocation::git(Effect::Reads, &self.folder, &["check-ref-format"]).option("--branch", name);
 		let checked = Self::read(&self.runner, check, Warnings::SpoilTheAnswer).await?;
 		// git makes a branch named `@` and then takes that name for what is checked out wherever it is used
 		if checked.trim_ascii_end() != name.as_bytes() || name == "@" {
-			return Err(GitError::NotABranchName);
+			return Err(Failure::NotABranchName);
 		}
 		let reference = Self::reference_of(name);
-		if self.in_the_way(&reference, makes_room).await?.is_empty() { Ok(reference) } else { Err(GitError::NameTaken) }
+		if self.in_the_way(&reference, makes_room).await?.is_empty() { Ok(reference) } else { Err(Failure::NameTaken) }
 	}
 
 	/// refuses unless a branch or a tag, named in full, can be renamed or deleted without leaving something behind
 	/// that leads nowhere
-	pub(super) async fn can_go(&self, reference: &[u8]) -> Result<(), GitError> {
+	pub(super) async fn can_go(&self, reference: &[u8]) -> Result<(), Failure> {
 		let listed = self.listed_with(reference).await?;
 		// git would take a word such as `@{-1}` for the branch that was checked out before, and the undo journal
 		// would know nothing of that branch
 		let Some(own) = listed.iter().find(|branch| branch.name == reference) else {
-			return Err(GitError::NoSuchReference);
+			return Err(Failure::NoSuchReference);
 		};
 		// a pointer would be left without its branch, or come back from an undo as a branch of its own
 		if !own.points_at.is_empty() || listed.iter().any(|branch| branch.points_at == reference) {
-			return Err(GitError::PointerReference);
+			return Err(Failure::PointerReference);
 		}
 		// git tells by the letters whether a branch is checked out, and this disk checks out `OTHER` where the
 		// branch is `other`, so the checkout would be left without its branch
@@ -754,7 +754,7 @@ impl Repository {
 		let checked_out = trees.iter().filter_map(|tree| tree.branch.as_deref());
 		for checked_out in checked_out.filter(|checked_out| *checked_out != reference) {
 			if self.on_disk(checked_out, reference)? == OnDisk::OneFile {
-				return Err(GitError::CheckedOutInAnotherSpelling);
+				return Err(Failure::CheckedOutInAnotherSpelling);
 			}
 		}
 		Ok(())
@@ -762,7 +762,7 @@ impl Repository {
 
 	/// moves every branch and tag out of a file of its own into the one list that git keeps, before one of them goes
 	/// this disk has one file for `v1` and `V1`, and where only one of them stands in it git would delete both
-	pub(super) async fn pack_names(&self) -> Result<(), GitError> {
+	pub(super) async fn pack_names(&self) -> Result<(), Failure> {
 		// git takes a file whose accent is two signs for the name with one sign, and would pack it over the branch
 		// or the tag that really has that name
 		let [listed, spelled] = self.listed_and_spelled().await?;
@@ -775,7 +775,7 @@ impl Repository {
 	}
 
 	/// every name with its object, first as git lists it on a mac and then as it is spelled
-	async fn listed_and_spelled(&self) -> Result<[BTreeMap<Vec<u8>, Vec<u8>>; 2], GitError> {
+	async fn listed_and_spelled(&self) -> Result<[BTreeMap<Vec<u8>, Vec<u8>>; 2], Failure> {
 		let options = ["for-each-ref", "--format=%(refname)%00%(objectname)"];
 		let list = Invocation::git(Effect::Reads, &self.folder, &options);
 		let read = async |list| {
@@ -783,7 +783,7 @@ impl Repository {
 			let lines = list.split(|byte| *byte == b'\n');
 			let names = lines.filter_map(|line| Field::split_once(line, b"\0"));
 			let names = names.map(|(name, object)| (name.to_vec(), object.to_vec()));
-			Ok::<_, GitError>(names.collect::<BTreeMap<_, _>>())
+			Ok::<_, Failure>(names.collect::<BTreeMap<_, _>>())
 		};
 		let listed = read(list.clone()).await?;
 		// a name with an accent has one in both lists, so without any there is nothing more to ask
@@ -797,13 +797,13 @@ impl Repository {
 	/// the same for a name that an undo has just brought back, which is in a file of its own again
 	/// git would also read that file for the names beside it, and on a mac it would list an accent that is written as
 	/// two signs as one
-	pub(super) async fn pack_returned(&self) -> Result<(), GitError> {
+	pub(super) async fn pack_returned(&self) -> Result<(), Failure> {
 		let pack = Invocation::git(Effect::Writes, &self.folder, &["pack-refs", "--all"]);
 		self.succeed(pack.as_spelled()).await.map(drop)
 	}
 
 	/// runs the command of an undo that takes a branch or a tag away or gives one its name back
-	pub(super) async fn succeed_among_names(&self, command: Invocation) -> Result<(), GitError> {
+	pub(super) async fn succeed_among_names(&self, command: Invocation) -> Result<(), Failure> {
 		self.pack_names().await?;
 		self.succeed(command).await?;
 		self.pack_returned().await
@@ -811,7 +811,7 @@ impl Repository {
 
 	/// has git list a name as it is spelled that an undo has just brought back or brought back before it was cut off
 	/// such a name is in a file of its own, and one with an accent of two signs is listed with one sign until then
-	pub(super) async fn pack_misspelled(&self, before: &State) -> Result<(), GitError> {
+	pub(super) async fn pack_misspelled(&self, before: &State) -> Result<(), Failure> {
 		let names = match before {
 			State::Remotes { references: Some(references), .. } => {
 				references.iter().map(|reference| &reference.name).collect()
@@ -842,7 +842,7 @@ impl Repository {
 	}
 
 	/// the names that share a file or a folder on this disk with the branch or the tag that an action takes away
-	pub(super) async fn beside(&self, before: &State) -> Result<Vec<Vec<u8>>, GitError> {
+	pub(super) async fn beside(&self, before: &State) -> Result<Vec<Vec<u8>>, Failure> {
 		let Some(gone) = Self::taken_away(before) else {
 			return Ok(Vec::new());
 		};
@@ -857,7 +857,7 @@ impl Repository {
 		entry: &Entry,
 		reference: &[u8],
 		makes_room: Option<&[u8]>,
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		let in_the_way = self.in_the_way(reference, makes_room).await?;
 		Ok(in_the_way.iter().any(|name| !entry.beside.contains(name)))
 	}
@@ -865,7 +865,7 @@ impl Repository {
 	/// the branches or the tags that a name in full would get in the way of
 	/// the branch that makes room in a rename may still need a folder where the new name is a file, or the other
 	/// way around, but two spellings of one name stay one name
-	pub(super) async fn in_the_way(&self, reference: &[u8], makes_room: Option<&[u8]>) -> Result<Vec<Vec<u8>>, GitError> {
+	pub(super) async fn in_the_way(&self, reference: &[u8], makes_room: Option<&[u8]>) -> Result<Vec<Vec<u8>>, Failure> {
 		let mut in_the_way = Vec::new();
 		for taken in self.listed_with(reference).await? {
 			let allowed: &[OnDisk] = match makes_room {
@@ -880,7 +880,7 @@ impl Repository {
 	}
 
 	/// whether this disk keeps two names in full apart, as files and in every folder on the way to them
-	pub(super) fn are_apart(&self, one: &[u8], other: &[u8]) -> Result<bool, GitError> {
+	pub(super) fn are_apart(&self, one: &[u8], other: &[u8]) -> Result<bool, Failure> {
 		Ok(self.on_disk(one, other)? == OnDisk::Apart)
 	}
 
@@ -888,7 +888,7 @@ impl Repository {
 	/// it has one name for upper and lower case and for more than that, for every folder of a name, and git only
 	/// notices while the older branch is a file of its own, so after a cleanup the newer branch would be read where
 	/// the older one is looked for
-	pub(super) fn on_disk(&self, one: &[u8], other: &[u8]) -> Result<OnDisk, GitError> {
+	pub(super) fn on_disk(&self, one: &[u8], other: &[u8]) -> Result<OnDisk, Failure> {
 		let is_slash = |byte: &u8| *byte == b'/';
 		let (mut parts, mut other_parts) = (one.split(is_slash), other.split(is_slash));
 		let mut spelled_in_two_ways = false;
@@ -907,7 +907,7 @@ impl Repository {
 	}
 
 	/// whether this disk keeps two parts of names in one file or folder
-	fn is_one_name(&self, part: &[u8], other: &[u8]) -> Result<bool, GitError> {
+	fn is_one_name(&self, part: &[u8], other: &[u8]) -> Result<bool, Failure> {
 		if part == other || (part.is_ascii() && other.is_ascii()) {
 			return Ok(part.eq_ignore_ascii_case(other));
 		}
@@ -956,7 +956,7 @@ mod tests {
 		super::{MergeCommit, NewBranch, OwnCommits},
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, GitError, NewTag, Repository},
+			git::{Action, Done, Failure, NewTag, Repository},
 			sandbox::Sandbox,
 			undo::{BranchState, Journal, Kind, State},
 		},
@@ -1052,9 +1052,9 @@ mod tests {
 			for checks_out in [false, true] {
 				let refused = sandbox.apply(&folder, Sandbox::new_branch(name, "main", false, checks_out));
 				if checks_out {
-					assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+					assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 				} else {
-					assert_eq!(refused, Err(GitError::NameTaken), "{name}");
+					assert_eq!(refused, Err(Failure::NameTaken), "{name}");
 				}
 				assert_eq!(sandbox.snapshot(&folder), start, "{name} {checks_out}");
 				assert_eq!(sandbox.branches(&folder), branches, "{name} {checks_out}");
@@ -1075,7 +1075,7 @@ mod tests {
 		// git would have to write over my file, and what it was asked for is the name i am on already
 		let create = Sandbox::new_branch("new", "refs/heads/other", false, true);
 		let refused = sandbox.apply(&folder, create);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -1136,7 +1136,7 @@ mod tests {
 			let made = sandbox.text(&folder, &["rev-parse", "HEAD"]);
 			sandbox.git(&folder, &["checkout", "--quiet", if checks_out { name } else { "main" }]);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{checks_out}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{checks_out}: {undone:?}");
 			assert_eq!(sandbox.text(&folder, &["rev-parse", name]), made, "{checks_out}");
 			sandbox.git(&folder, &["checkout", "--quiet", "main"]);
 		}
@@ -1175,10 +1175,7 @@ mod tests {
 		assert!(matches!(switched, Ok(Done::WroteOver { .. })), "{switched:?}");
 		let file = folder.join("secrets.env");
 		fs::write(&file, b"written since\n").expect("the file is written");
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::ChangedInTheWay(PathBuf::from("secrets.env")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::ChangedInTheWay(PathBuf::from("secrets.env"))));
 		assert_eq!(fs::read(&file).ok(), Some(b"written since\n".to_vec()));
 		// with the file as git wrote it, the way back is open again
 		fs::write(&file, b"committed there\n").expect("the file is written");
@@ -1205,7 +1202,7 @@ mod tests {
 		fs::write(&file, b"written since\n").expect("the file is written");
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("secrets.env")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("secrets.env")))
 		);
 		assert_eq!(fs::read(&file).ok(), Some(b"written since\n".to_vec()));
 	}
@@ -1230,7 +1227,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			for action in [Action::Switch(OsString::from("other")), Sandbox::new_branch("new", "other", false, true)] {
 				let refused = sandbox.apply(&folder, action);
-				assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+				assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 				assert_eq!(sandbox.snapshot(&folder), start);
 				let newest = sandbox.undoable(&folder);
 				assert_eq!(newest, Ok(Some(String::from("Create branch earlier"))));
@@ -1257,7 +1254,7 @@ mod tests {
 		// git keeps the folder on the way back for what i made in it
 		fs::write(folder.join("conf/new"), b"made since\n").expect("the file is written");
 		for _ in 0..2 {
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UntrackedInTheWay(PathBuf::from("conf"))));
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UntrackedInTheWay(PathBuf::from("conf"))));
 			let made = fs::read(folder.join("conf/new"));
 			assert_eq!(made.ok(), Some(b"made since\n".to_vec()));
 		}
@@ -1288,7 +1285,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Switch(OsString::from("other"))),
-			Err(GitError::IgnoredInTheWay(PathBuf::from("secrets.env")))
+			Err(Failure::IgnoredInTheWay(PathBuf::from("secrets.env")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -1321,22 +1318,22 @@ mod tests {
 		let (start, branches) = (sandbox.snapshot(&folder), sandbox.branches(&folder));
 		// each with the refusal of the app, and with none where git itself refuses the name
 		let pairs = [
-			("main", "other", Some(GitError::NameTaken)),
-			("other", "main", Some(GitError::NameTaken)),
+			("main", "other", Some(Failure::NameTaken)),
+			("other", "main", Some(Failure::NameTaken)),
 			("main", "-x", None),
-			("main", "@{-1}", Some(GitError::NotABranchName)),
+			("main", "@{-1}", Some(Failure::NotABranchName)),
 			("main", "a b", None),
 			("main", "", None),
-			("-x", "fine", Some(GitError::NoSuchReference)),
-			("nothing of that name", "fine", Some(GitError::NoSuchReference)),
-			("main", "main", Some(GitError::NameTaken)),
+			("-x", "fine", Some(Failure::NoSuchReference)),
+			("nothing of that name", "fine", Some(Failure::NoSuchReference)),
+			("main", "main", Some(Failure::NameTaken)),
 		];
 		for (from, to, expected) in pairs {
 			let renamed = Action::RenameBranch { from: OsString::from(from), to: OsString::from(to) };
 			let refused = sandbox.apply(&folder, renamed);
 			match expected {
 				Some(expected) => assert_eq!(refused, Err(expected), "{from:?} to {to:?}"),
-				None => assert!(matches!(refused, Err(GitError::Refused(_))), "{from:?} to {to:?}: {refused:?}"),
+				None => assert!(matches!(refused, Err(Failure::Refused(_))), "{from:?} to {to:?}: {refused:?}"),
 			}
 			assert_eq!(sandbox.branches(&folder), branches, "{from:?} to {to:?}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{from:?} to {to:?}");
@@ -1364,13 +1361,13 @@ mod tests {
 				Action::RenameBranch { from: OsString::from(old), to: OsString::from(new) },
 			];
 			for (number, attempt) in attempts.into_iter().enumerate() {
-				assert_eq!(sandbox.apply(&folder, attempt), Err(GitError::NameTaken), "{new} {number}");
+				assert_eq!(sandbox.apply(&folder, attempt), Err(Failure::NameTaken), "{new} {number}");
 				assert_eq!(sandbox.branches(&folder), branches, "{new} {number}");
 				assert_eq!(sandbox.snapshot(&folder), start, "{new} {number}");
 			}
 			// and the old branch still needs my word before it goes with its commit
 			let refused = sandbox.apply(&folder, Action::DeleteBranch(OsString::from(old), OwnCommits::Keep));
-			assert_eq!(refused, Err(GitError::OnlyOnThisBranch(OsString::from(old))), "{new}");
+			assert_eq!(refused, Err(Failure::OnlyOnThisBranch(OsString::from(old))), "{new}");
 		}
 	}
 
@@ -1406,7 +1403,7 @@ mod tests {
 		// branches then shows in another way than what is checked out says
 		for name in ["Feature/b", "feature/A", "FEATURE/a", "deep/ER/y", "Deep/er/x/y"] {
 			let refused = sandbox.apply(&folder, Sandbox::new_branch(name, "main", false, false));
-			assert_eq!(refused, Err(GitError::NameTaken), "{name}");
+			assert_eq!(refused, Err(Failure::NameTaken), "{name}");
 			assert_eq!(sandbox.branches(&folder), branches, "{name}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{name}");
 		}
@@ -1463,7 +1460,7 @@ mod tests {
 		sandbox.git(&folder, &["branch", "other", "main"]);
 		let branches = sandbox.branches(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.branches(&folder), branches);
 	}
 
@@ -1496,7 +1493,7 @@ mod tests {
 		let folder = sandbox.with_other_branch("own commits");
 		let branches = sandbox.branches(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::delete("other", OwnCommits::Keep));
-		assert_eq!(refused, Err(GitError::OnlyOnThisBranch(OsString::from("other"))));
+		assert_eq!(refused, Err(Failure::OnlyOnThisBranch(OsString::from("other"))));
 		assert_eq!(sandbox.branches(&folder), branches);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		let deleted = sandbox.apply(&folder, Sandbox::delete("other", OwnCommits::GiveUp));
@@ -1556,7 +1553,7 @@ mod tests {
 		sandbox.git(&folder, &["branch", "other", "main"]);
 		let branches = sandbox.branches(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.branches(&folder), branches);
 	}
 
@@ -1713,13 +1710,13 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		// while the merge waits an undo waits too, also after i went to work on the conflict
 		let merged = sandbox.apply(&folder, merge());
-		assert!(matches!(merged, Err(GitError::WroteOver { .. })), "{merged:?}");
+		assert!(matches!(merged, Err(Failure::WroteOver { .. })), "{merged:?}");
 		for solved in [false, true] {
 			if solved {
 				fs::write(folder.join("file"), b"solved\n").expect("written");
 				sandbox.git(&folder, &["add", "file"]);
 			}
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 		}
 		sandbox.git(&folder, &["merge", "--abort"]);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -1740,7 +1737,7 @@ mod tests {
 		let tag = NewTag { name: OsString::from("v1"), revision: OsString::from("HEAD"), message: None };
 		sandbox.apply(&folder, Action::CreateTag(tag)).expect("a tag");
 		let merged = sandbox.apply(&folder, Sandbox::merge("other", MergeCommit::WhenNeeded));
-		assert!(matches!(merged, Err(GitError::WroteOver { .. })), "{merged:?}");
+		assert!(matches!(merged, Err(Failure::WroteOver { .. })), "{merged:?}");
 		sandbox.git(&folder, &["merge", "--abort"]);
 		fs::write(folder.join("secrets.env"), b"nowhere else\n").expect("written");
 		let aborted = sandbox.snapshot(&folder);
@@ -1768,13 +1765,13 @@ mod tests {
 		sandbox.commit(&folder, "file", "mine\n");
 		fs::write(folder.join("secrets.env"), b"nowhere else\n").expect("the file is written");
 		let merged = sandbox.apply(&folder, Sandbox::merge("other", MergeCommit::WhenNeeded));
-		assert!(matches!(merged, Err(GitError::WroteOver { .. })), "{merged:?}");
+		assert!(matches!(merged, Err(Failure::WroteOver { .. })), "{merged:?}");
 		sandbox.commit(&folder, "file", "solved\n");
 		let start = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let reason = Sandbox::reason_beside_the_copy(undone);
-		assert!(matches!(reason, GitError::UndoStale(_)), "{reason:?}");
+		assert!(matches!(reason, Failure::UndoStale(_)), "{reason:?}");
 	}
 
 	#[test]
@@ -1849,7 +1846,7 @@ mod tests {
 		fs::write(folder.join("file"), b"my own work\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Switch(OsString::from("other")));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1983,7 +1980,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		// the branch to go back to is gone for good, which is said once and then no longer stands in the way
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
 	}
@@ -2013,8 +2010,8 @@ mod tests {
 		}
 		// a word that is no commit, and one that git would read as an option
 		let no_commit = ["", "nothing of that name", "main..other", "HEAD:file"];
-		let no_commit = no_commit.map(|word| (word, GitError::NoSuchCommit));
-		let option = GitError::Invocation(InvocationError::OperandLooksLikeOption);
+		let no_commit = no_commit.map(|word| (word, Failure::NoSuchCommit));
+		let option = Failure::Invocation(InvocationError::OperandLooksLikeOption);
 		let options = ["--orphan", "-", "--detach"].map(|word| (word, option.clone()));
 		for (word, expected) in no_commit.into_iter().chain(options) {
 			assert_eq!(sandbox.apply(&folder, Action::CheckOut(OsString::from(word))), Err(expected), "{word:?}");
@@ -2023,7 +2020,7 @@ mod tests {
 		// a change of mine that the commit would overwrite stops it
 		fs::write(folder.join("file"), b"changed\n").expect("written");
 		let start = sandbox.snapshot(&folder);
-		assert!(matches!(sandbox.apply(&folder, Action::CheckOut(OsString::from(other))), Err(GitError::Refused(_))));
+		assert!(matches!(sandbox.apply(&folder, Action::CheckOut(OsString::from(other))), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -2083,7 +2080,7 @@ mod tests {
 			let current = sandbox.text(&folder, &["branch", "--show-current"]);
 			assert_eq!(current, branch, "{said}");
 			assert_eq!(fs::read(folder.join("file")).ok(), Some(b"2\n".to_vec()));
-			let Err(GitError::HookFailedAfterwards(refusal)) = &done else {
+			let Err(Failure::HookFailedAfterwards(refusal)) = &done else {
 				panic!("{said}: {done:?}");
 			};
 			assert_eq!(refusal.to_string(), "no luck", "{said}");
@@ -2108,7 +2105,7 @@ mod tests {
 			sandbox.with_my_config("[filter \"remote\"]\n\tsmudge = false\n\trequired\n");
 			fs::write(folder.join(".git/info/attributes"), "video filter=remote\n").expect("written");
 			let refused = sandbox.apply(&folder, action);
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			let current = sandbox.text(&folder, &["branch", "--show-current"]);
 			assert_eq!(current, "main");
 		}
@@ -2302,7 +2299,7 @@ mod tests {
 		// the pointer leads nowhere once the branch is gone, so the branch stays whatever i say about its commits
 		for own_commits in [OwnCommits::Keep, OwnCommits::GiveUp] {
 			let refused = sandbox.apply(&folder, Sandbox::delete("other", own_commits));
-			assert_eq!(refused, Err(GitError::PointerReference), "{own_commits:?}");
+			assert_eq!(refused, Err(Failure::PointerReference), "{own_commits:?}");
 			assert_eq!(sandbox.branches(&folder), branches, "{own_commits:?}");
 		}
 	}
@@ -2603,7 +2600,7 @@ mod tests {
 						assert_eq!(fs::read(folder.join(hidden)).expect("readable"), b"nowhere else\n", "{case}");
 						// a merge of two lines of commits is not even tried while any file is hidden
 						if diverged || commit == MergeCommit::Always {
-							assert_eq!(merged, Err(GitError::CanNotBeSaved(PathBuf::from(hidden))), "{case}");
+							assert_eq!(merged, Err(Failure::CanNotBeSaved(PathBuf::from(hidden))), "{case}");
 						}
 						// and where the branch only moves forward, past a hidden file that the merge leaves alone, it
 						// goes through
@@ -2750,9 +2747,9 @@ mod tests {
 	#[test]
 	fn merge_test_git_is_never_left_to_refuse_a_merge_of_two_lines_and_put_the_files_back() {
 		let cases = [
-			("mine", GitError::StagedInTheWay(PathBuf::from("mine"))),
-			("file", GitError::ChangedInTheWay(PathBuf::from("file"))),
-			("theirs", GitError::UntrackedInTheWay(PathBuf::from("theirs"))),
+			("mine", Failure::StagedInTheWay(PathBuf::from("mine"))),
+			("file", Failure::ChangedInTheWay(PathBuf::from("file"))),
+			("theirs", Failure::UntrackedInTheWay(PathBuf::from("theirs"))),
 		];
 		for commit in MergeCommit::EACH {
 			for (written, expected) in &cases {
@@ -2889,7 +2886,7 @@ mod tests {
 				// a rebase that stopped with nothing in conflict takes what is staged into its next commit
 				assert!(matches!(squashed, Ok(Done::Merged(_))), "{squashed:?}");
 				let left = sandbox.snapshot(&folder);
-				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 				assert_eq!(sandbox.snapshot(&folder), left);
 				assert!(matches!(sandbox.undoable(&folder), Ok(Some(_))));
 				continue;
@@ -3023,7 +3020,7 @@ mod tests {
 		sandbox.git(&folder, &["update-ref", "refs/heads/main", "refs/heads/other"]);
 		let start = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3054,7 +3051,7 @@ mod tests {
 			"[ \"$(git symbolic-ref --short HEAD)\" = topic ] || exit 0\ngit checkout --quiet other\nexit 1",
 		);
 		let created = sandbox.apply(&folder, Sandbox::new_branch("topic", "main", false, true));
-		assert!(matches!(created, Err(GitError::Refused(_))), "{created:?}");
+		assert!(matches!(created, Err(Failure::Refused(_))), "{created:?}");
 		assert_eq!(sandbox.text(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/other");
 		let branches = sandbox.branches(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -3066,8 +3063,8 @@ mod tests {
 	impl Sandbox {
 		/// the reason why the action can't be undone, after a look at whether the ignored file is named and the
 		/// folder that is named with it holds the old content
-		fn reason_beside_the_copy(result: Result<Done, GitError>) -> GitError {
-			let Err(GitError::CopiesKept { refusal, files, folder, .. }) = result else { panic!("{result:?}") };
+		fn reason_beside_the_copy(result: Result<Done, Failure>) -> Failure {
+			let Err(Failure::CopiesKept { refusal, files, folder, .. }) = result else { panic!("{result:?}") };
 			assert_eq!(files, [PathBuf::from("secrets.env")]);
 			let copy = fs::read(folder.join("0"));
 			assert_eq!(copy.ok(), Some(b"nowhere else\n".to_vec()));
@@ -3088,13 +3085,13 @@ mod tests {
 			);
 			let created = sandbox.apply(&folder, Sandbox::new_branch("topic", "other", false, true));
 			// only a refusal of git is shown in the sheet with git's own words
-			let is_from_git = matches!(&created, Err(error) if error.is_from_git());
+			let is_from_git = matches!(&created, Err(error) if error.is_from_tool());
 			assert_eq!(is_from_git, exit == 1, "{created:?}");
 			let reason = Sandbox::reason_beside_the_copy(created);
 			// the words of git about a failure stay, and a branch that was made stays as well
 			match exit {
-				0 => assert!(matches!(reason, GitError::UndoStale(_)), "{reason:?}"),
-				_ => assert!(matches!(reason, GitError::Refused(_)), "{reason:?}"),
+				0 => assert!(matches!(reason, Failure::UndoStale(_)), "{reason:?}"),
+				_ => assert!(matches!(reason, Failure::Refused(_)), "{reason:?}"),
 			}
 			let branches = sandbox.branches(&folder);
 			assert_eq!(branches.contains("topic"), exit == 0, "{branches}");
@@ -3113,7 +3110,7 @@ mod tests {
 		let created = sandbox.apply(&folder, Sandbox::new_branch("@{-1}", "other", false, true));
 		assert_eq!(sandbox.text(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/before");
 		let reason = Sandbox::reason_beside_the_copy(created);
-		assert!(matches!(reason, GitError::UndoStale(_)), "{reason:?}");
+		assert!(matches!(reason, Failure::UndoStale(_)), "{reason:?}");
 	}
 
 	#[test]
@@ -3126,7 +3123,7 @@ mod tests {
 		let branches = sandbox.branches(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		let reason = Sandbox::reason_beside_the_copy(undone);
-		assert!(matches!(reason, GitError::UndoStale(_)), "{reason:?}");
+		assert!(matches!(reason, Failure::UndoStale(_)), "{reason:?}");
 		assert_eq!(sandbox.branches(&folder), branches);
 	}
 
@@ -3139,7 +3136,7 @@ mod tests {
 		let folder = sandbox.with_other_branch("create halfway");
 		let (start, branches) = (sandbox.snapshot(&folder), sandbox.branches(&folder));
 		let stopped = sandbox.apply(&folder, Sandbox::new_branch("topic", "refs/heads/other", false, true));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_eq!(fs::read(folder.join("file")).expect("readable"), b"2\n");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create branch topic"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -3213,7 +3210,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Action::Switch(OsString::from("main")));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{staged} {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{staged} {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{staged}");
 		}
 		sandbox.git(&folder, &["rm", "--quiet", "--force", "file"]);
@@ -3356,7 +3353,7 @@ mod tests {
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(sandbox.snapshot(&folder), detached, "{undone:?}");
 			let stale = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(stale, Err(GitError::UndoStale(_))), "{stale:?}");
+			assert!(matches!(stale, Err(Failure::UndoStale(_))), "{stale:?}");
 			assert_eq!(sandbox.snapshot(&folder), detached);
 		}
 	}
@@ -3453,7 +3450,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		for word in ["-", "--force", ""] {
 			let refused = sandbox.apply(&folder, Action::Switch(OsString::from(word)));
-			assert!(matches!(refused, Err(GitError::Invocation(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Invocation(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{word:?}");
 		}
 	}
@@ -3497,7 +3494,7 @@ mod tests {
 		fs::write(folder.join("other"), b"mine\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::merge("refs/heads/other", MergeCommit::WhenNeeded));
-		let Err(GitError::Refused(outcome)) = &refused else { panic!("{refused:?}") };
+		let Err(Failure::Refused(outcome)) = &refused else { panic!("{refused:?}") };
 		let words = String::from_utf8_lossy(&outcome.errors);
 		assert!(words.contains("unrelated histories"), "{words}");
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -3553,7 +3550,7 @@ mod tests {
 		sandbox.commit(&tree, "file", "made in the linked one\n");
 		let start = sandbox.snapshot(&tree);
 		let refused = apply(Action::Switch(OsString::from("main")));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&tree), start);
 		assert_eq!(apply(Action::Switch(OsString::from("other"))), Ok(Done::Quietly));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
@@ -3745,7 +3742,7 @@ mod tests {
 		assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(refused, Err(GitError::HiddenInTheWay(PathBuf::from("file"))));
+		assert_eq!(refused, Err(Failure::HiddenInTheWay(PathBuf::from("file"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// and with the file moved away the way back is open
 		fs::rename(folder.join("file"), sandbox.root().join("kept")).expect("moved");
@@ -3799,7 +3796,7 @@ mod tests {
 		// this disk keeps both names in one place, so the file would take the place of the folder
 		assert_eq!(
 			sandbox.apply(&folder, Action::Switch(OsString::from("in-capitals"))),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("INNER/.git")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("INNER/.git")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -3819,7 +3816,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Switch(OsString::from("in-capitals"))),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("DEPS/inner/.git")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("DEPS/inner/.git")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -3859,7 +3856,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Switch(OsString::from("both"))),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("INNER/.git")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("INNER/.git")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -3877,7 +3874,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let switched = sandbox.apply(&folder, Action::Switch(OsString::from("main")));
 		assert!(inner.join(".git").is_dir(), "the only copy of {mine} is gone: {switched:?}");
-		assert_eq!(switched, Err(GitError::UntrackedInTheWay(PathBuf::from("INNER/.git"))));
+		assert_eq!(switched, Err(Failure::UntrackedInTheWay(PathBuf::from("INNER/.git"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), mine);
 	}
@@ -3953,7 +3950,7 @@ mod tests {
 		let lock = folder.join(".git/HEAD.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&lock).expect("the test's own lock");
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
@@ -3986,7 +3983,7 @@ mod tests {
 			"[ \"$(git symbolic-ref --short HEAD)\" = main ] || exit 0\ncp ../naming .git/read-in\ntouch -t 200001010000 file",
 		);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		assert!(!ran.exists(), "the program ran");
 	}
 
@@ -4018,7 +4015,7 @@ mod tests {
 		// a change of mine that the start of the new branch would overwrite
 		fs::write(folder.join("file"), b"mine\n").expect("written");
 		let refused = sandbox.apply(&folder, Sandbox::new_branch("topic", "refs/heads/other", false, true));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage staged"))));
 	}
 
@@ -4070,7 +4067,7 @@ mod tests {
 		let lock = folder.join(".git/refs/heads/topic.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&lock).expect("the test's own lock");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(undone, Ok(Done::Undone(String::from("Create branch topic"))), "{refused:?}");
@@ -4174,7 +4171,7 @@ mod tests {
 		let lock = folder.join(".git/refs/heads/topic.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&lock).expect("the test's own lock");
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
@@ -4260,7 +4257,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let switched = sandbox.apply(&folder, Action::Switch(OsString::from("other")));
 		assert!(
-			matches!(&switched, Err(GitError::WroteOver { files, .. }) if files == &[PathBuf::from("secrets.env")]),
+			matches!(&switched, Err(Failure::WroteOver { files, .. }) if files == &[PathBuf::from("secrets.env")]),
 			"{switched:?}"
 		);
 		// nobody touched anything since, and the report has just said that an undo brings the old content back
@@ -4351,7 +4348,7 @@ mod tests {
 		let new = Sandbox::new_branch("topic", "other", true, true);
 		let created = sandbox.apply(&folder, new);
 		assert!(
-			matches!(&created, Err(GitError::WroteOver { files, .. }) if files == &[PathBuf::from("secrets.env")]),
+			matches!(&created, Err(Failure::WroteOver { files, .. }) if files == &[PathBuf::from("secrets.env")]),
 			"{created:?}"
 		);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -4389,8 +4386,8 @@ mod tests {
 			assert_eq!(current, branch, "{word}");
 		}
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(typed("nothing"), Err(GitError::NoSuchCommit));
-		assert!(matches!(typed("--detach"), Err(GitError::Invocation(_))));
+		assert_eq!(typed("nothing"), Err(Failure::NoSuchCommit));
+		assert!(matches!(typed("--detach"), Err(Failure::Invocation(_))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -4457,7 +4454,7 @@ mod tests {
 			let done = sandbox.apply(&folder, gone);
 			if asks {
 				// git would read theirs under the name of mine, and then nothing seems to be only on mine
-				let refusal = GitError::OnlyOnThisBranch(OsString::from("other"));
+				let refusal = Failure::OnlyOnThisBranch(OsString::from("other"));
 				assert_eq!(done, Err(refusal));
 				assert_eq!(sandbox.branches(&folder), branches);
 				continue;
@@ -4506,7 +4503,7 @@ mod tests {
 		);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Create branch topic")))
+			Err(Failure::UndoStale(String::from("Create branch topic")))
 		);
 		assert_eq!(sandbox.text(&folder, &["log", "--format=%s", "-1", "refs/heads/topic"]), "new");
 	}
@@ -4617,7 +4614,7 @@ mod tests {
 		as_an_older_version_wrote_it(&folder);
 		let title = String::from("Delete branch other");
 		let left_out = vec![(b"remote".to_vec(), String::from("https://somebody:[removed]@example.com/some.git"))];
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoneInPart { title, left_out }));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoneInPart { title, left_out }));
 		// every setting that the entry holds in full is back, and the one that it doesn't is not made up
 		assert_eq!(
 			sandbox.text(&folder, &["config", "--get-regexp", "^branch\\.other\\."]),
@@ -4684,7 +4681,7 @@ mod tests {
 			fs::write(&lock, b"").expect("a lock");
 			let create = Sandbox::new_branch("topic", "refs/heads/other", true, true);
 			let created = sandbox.apply(&folder, create);
-			assert!(matches!(created, Err(GitError::Refused(_))), "{created:?}");
+			assert!(matches!(created, Err(Failure::Refused(_))), "{created:?}");
 			fs::remove_file(&lock).expect("the test's own lock");
 			assert_eq!(sandbox.text(&folder, &["config", setting]), value);
 			assert_eq!(sandbox.text(&folder, &["for-each-ref", "refs/heads/topic"]), "", "{setting}");
@@ -4841,7 +4838,7 @@ mod tests {
 				assert!(done.is_ok(), "{done:?}");
 				fs::write(sandbox.root().join("armed"), b"").expect("written");
 				let first = sandbox.apply(&folder, Action::Undo(None));
-				assert!(matches!(first, Err(GitError::Refused(_))), "{first:?}");
+				assert!(matches!(first, Err(Failure::Refused(_))), "{first:?}");
 				if changes {
 					let words = ["config", "branch.other.description", "newer"];
 					sandbox.git(&folder, &words);
@@ -4849,7 +4846,7 @@ mod tests {
 				let left = state(&sandbox, &folder);
 				let second = sandbox.apply(&folder, Action::Undo(None));
 				if changes {
-					assert!(matches!(second, Err(GitError::UndoStale(_))), "{second:?}");
+					assert!(matches!(second, Err(Failure::UndoStale(_))), "{second:?}");
 					assert_eq!(state(&sandbox, &folder), left);
 				} else {
 					assert!(matches!(second, Ok(Done::Undone(_))), "{second:?}");
@@ -4900,7 +4897,7 @@ mod tests {
 		sandbox.git(&folder, &other);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Remove tracking from main")))
+			Err(Failure::UndoStale(String::from("Remove tracking from main")))
 		);
 		assert_eq!(sandbox.text(&folder, &["config", "branch.main.merge"]), "refs/heads/other");
 	}
@@ -4914,7 +4911,7 @@ mod tests {
 		sandbox.git(&folder, &alias);
 		let start = sandbox.text(&folder, &["config", "--local", "--list"]);
 		for (word, refusal) in
-			[("@{-1}", GitError::NoSuchReference), ("gone", GitError::NoSuchReference), ("alias", GitError::PointerReference)]
+			[("@{-1}", Failure::NoSuchReference), ("gone", Failure::NoSuchReference), ("alias", Failure::PointerReference)]
 		{
 			for followed in [Some("refs/remotes/origin/main"), None] {
 				let refused = sandbox.apply(&folder, Sandbox::track(word, followed));
@@ -4941,7 +4938,7 @@ mod tests {
 		let done = sandbox.apply(&folder, Sandbox::track("main", None));
 		assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 		let stopped = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		let again = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(settings(), start, "after {again:?}");
 	}
@@ -4958,7 +4955,7 @@ mod tests {
 		let lock = folder.join(".git/config.lock");
 		fs::write(&lock, b"").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&lock).expect("removed");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");
@@ -4968,7 +4965,7 @@ mod tests {
 		sandbox.git(&folder, &["branch", "--unset-upstream", "main"]);
 		let left = sandbox.branches(&folder);
 		let stale = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(stale, Err(GitError::UndoStale(_))), "{stale:?}");
+		assert!(matches!(stale, Err(Failure::UndoStale(_))), "{stale:?}");
 		assert_eq!(sandbox.branches(&folder), left);
 	}
 
@@ -4981,7 +4978,7 @@ mod tests {
 		sandbox.git(&folder, &["config", "branch.main.remote", "origin"]);
 		let left = sandbox.branches(&folder);
 		let stale = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(stale, Err(GitError::UndoStale(_))), "{stale:?}");
+		assert!(matches!(stale, Err(Failure::UndoStale(_))), "{stale:?}");
 		assert_eq!(sandbox.branches(&folder), left);
 	}
 
@@ -4998,7 +4995,7 @@ mod tests {
 		let deleted = sandbox.apply(&folder, Sandbox::delete("topic", OwnCommits::Keep));
 		assert!(matches!(deleted, Ok(Done::Deleted(_))), "{deleted:?}");
 		let stopped = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_ne!(sandbox.branches(&folder), start);
 		let again = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(again, Ok(Done::Undone(_))), "{again:?}");

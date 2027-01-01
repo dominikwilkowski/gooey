@@ -1,6 +1,6 @@
 use {
 	super::{
-		Committer, Done, Field, GitError, Repository, Signature, SignedBy, SigningKey, Undoable, Unreadable, Warnings,
+		Committer, Done, Failure, Field, Repository, Signature, SignedBy, SigningKey, Undoable, Unreadable, Warnings,
 		host_keys::{HostFiles, Lead},
 		whole_file::WholeFile,
 	},
@@ -134,12 +134,12 @@ impl Setting {
 	/// the name of a file as a setting holds it
 	/// git reads a name that is not whole from the folder of each repository, and where it starts like a key,
 	/// as the key itself, and a zero byte would cut short the word that carries the name to git
-	pub(super) fn whole(file: &Path) -> Result<Vec<u8>, GitError> {
+	pub(super) fn whole(file: &Path) -> Result<Vec<u8>, Failure> {
 		let name = file.as_os_str().as_bytes();
 		if file.is_absolute() && !name.contains(&0) {
 			Ok(name.to_vec())
 		} else {
-			Err(GitError::FileUnreadable(ErrorKind::InvalidFilename))
+			Err(Failure::FileUnreadable(ErrorKind::InvalidFilename))
 		}
 	}
 
@@ -173,7 +173,7 @@ impl Setting {
 		folder: &Path,
 		file: ConfigFile,
 		settings: &[Self],
-	) -> Result<Vec<(Self, Vec<Vec<u8>>)>, GitError> {
+	) -> Result<Vec<(Self, Vec<Vec<u8>>)>, Failure> {
 		let options = ["config", file.option(), "--null", "--get-regexp"];
 		let asked = Invocation::git(Effect::Reads, folder, &options).operand(Self::pattern(settings))?;
 		let listed = Repository::answer(runner, asked).await?.unwrap_or_default();
@@ -188,7 +188,7 @@ impl Setting {
 				None if is_switch => Some(Ok(b"true".to_vec())),
 				// git stops at any other setting without a value, and written back it would be a value that
 				// nobody gave it
-				None => Some(Err(GitError::Unreadable(Unreadable::Config))),
+				None => Some(Err(Failure::Unreadable(Unreadable::Config))),
 			});
 			Ok((*setting, values.collect::<Result<_, _>>()?))
 		};
@@ -207,7 +207,7 @@ impl Setting {
 		folder: &Path,
 		file: ConfigFile,
 		found: &[(Self, Vec<Vec<u8>>)],
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		// git names the kind of a file as the option for it does
 		let place = file.option().trim_start_matches('-').as_bytes();
 		let options = [file.apart(), &["config", "--show-scope", "--null", "--get-regexp"]];
@@ -233,18 +233,18 @@ impl Setting {
 		entry: &Entry,
 		after: &State,
 		now: &State,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let (State::Settings(before), State::Settings(after), State::Settings(now)) = (&entry.before, after, now) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a value that was written since is somebody's decision, and this would overwrite it
 		let mut settings = now.iter();
 		let is_as_left = settings.all(|setting| after.contains(setting) || before.contains(setting));
 		if !is_as_left {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		if !Self::are_only_in(runner, folder, file, now).await? {
-			return Err(GitError::DecidedElsewhere(entry.title.clone()));
+			return Err(Failure::DecidedElsewhere(entry.title.clone()));
 		}
 		let Err(refusal) = Self::write(runner, folder, file, now, before).await else {
 			return Self::put_lines_back(runner, folder, file, &entry.lines).await;
@@ -318,7 +318,7 @@ impl Setting {
 		folder: &Path,
 		file: ConfigFile,
 		lines: &[(Self, Vec<Vec<u8>>)],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		if lines.is_empty() {
 			return Ok(());
 		}
@@ -348,7 +348,7 @@ impl Setting {
 		let draft = config.draft(&content)?;
 		let swapped = draft.swap(|now| now == Some(&read[..]));
 		swapped.map_err(|error| match error {
-			GitError::FileChangedSince(_) => GitError::FileUnwritable(ErrorKind::ResourceBusy),
+			Failure::FileChangedSince(_) => Failure::FileUnwritable(ErrorKind::ResourceBusy),
 			error => error,
 		})
 	}
@@ -360,7 +360,7 @@ impl Setting {
 		file: ConfigFile,
 		now: &[(Self, Vec<Vec<u8>>)],
 		wanted: &[(Self, Vec<Vec<u8>>)],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let changed = wanted.iter().filter(|wanted| !now.contains(wanted));
 		let written = Self::write_each(runner, folder, file, changed.clone()).await;
 		// git puts a key or a format that my own config did not have at its end, behind what reads the keys of the
@@ -379,7 +379,7 @@ impl Setting {
 		folder: &Path,
 		file: ConfigFile,
 		changed: impl Iterator<Item = &(Self, Vec<Vec<u8>>)>,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		for (setting, values) in changed {
 			let git = |mode: &'static str| {
 				Invocation::git(Effect::Writes, folder, &["config", file.option(), mode])
@@ -438,7 +438,7 @@ impl Setup {
 		file: ConfigFile,
 		title: String,
 		wanted: Vec<Wanted>,
-	) -> Result<Self, GitError> {
+	) -> Result<Self, Failure> {
 		let asked = wanted.iter().map(|(setting, _)| *setting);
 		let found = Setting::read(runner, folder, file, &asked.collect::<Vec<_>>()).await?;
 		let settings = found.into_iter().zip(wanted);
@@ -477,11 +477,11 @@ impl Setup {
 		runner: &Runner,
 		folder: &Path,
 		file: ConfigFile,
-	) -> Result<Vec<(Setting, Vec<Vec<u8>>)>, GitError> {
+	) -> Result<Vec<(Setting, Vec<Vec<u8>>)>, Failure> {
 		let asked = Setting::named(&self.wanted());
 		let found = Setting::read(runner, folder, file, &asked).await?;
 		// either what was shown is written, into the file it was shown for, or nothing is
-		if self.found_in(file).as_ref() == Some(&found) { Ok(found) } else { Err(GitError::SettingsChangedSince) }
+		if self.found_in(file).as_ref() == Some(&found) { Ok(found) } else { Err(Failure::SettingsChangedSince) }
 	}
 
 	fn wanted(&self) -> Vec<(Setting, Vec<Vec<u8>>)> {
@@ -591,28 +591,28 @@ impl Signature {
 impl Repository {
 	/// what a signing setup would write into the config of this repository, to show before it is written
 	/// whose keys count is no part of it, because only my own config says that
-	pub async fn signing_setup(&self, key: impl Into<SigningKey>) -> Result<Setup, GitError> {
+	pub async fn signing_setup(&self, key: impl Into<SigningKey>) -> Result<Setup, Failure> {
 		let (file, title) = (ConfigFile::OfTheRepository, String::from(Setup::OF_SIGNING));
 		let wanted = key.into().wanted()?;
 		Setup::shown(&self.runner, &self.folder, file, title, wanted).await
 	}
 
 	/// what leaving it to my own config to say what signs here would write, to show before it is written
-	pub async fn default_signing_setup(&self) -> Result<Setup, GitError> {
+	pub async fn default_signing_setup(&self) -> Result<Setup, Failure> {
 		let (file, title) = (ConfigFile::OfTheRepository, String::from("Sign the default way"));
 		let wanted = Setting::OF_A_KEY.map(|setting| (setting, None));
 		Setup::shown(&self.runner, &self.folder, file, title, wanted.to_vec()).await
 	}
 
 	/// what the config of the repository holds for some settings, in the form the undo journal compares
-	pub(super) async fn settings(&self, settings: &[Setting]) -> Result<State, GitError> {
+	pub(super) async fn settings(&self, settings: &[Setting]) -> Result<State, Failure> {
 		let file = ConfigFile::OfTheRepository;
 		let found = Setting::read(&self.runner, &self.folder, file, settings).await?;
 		Ok(State::Settings(found))
 	}
 
 	/// writes a setup into the config of the repository, if its settings are still as the setup was shown
-	pub(super) async fn configure(&self, setup: &Setup) -> Result<Done, GitError> {
+	pub(super) async fn configure(&self, setup: &Setup) -> Result<Done, Failure> {
 		let (file, wanted) = (ConfigFile::OfTheRepository, setup.wanted());
 		let found = setup.found_again(&self.runner, &self.folder, file).await?;
 		let write = Setting::write(&self.runner, &self.folder, file, &found, &wanted);
@@ -622,7 +622,7 @@ impl Repository {
 	}
 
 	/// takes back a setup, if every setting still has the value that the setup gave it
-	pub(super) async fn put_settings_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn put_settings_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let (file, journal) = (ConfigFile::OfTheRepository, self.journal());
 		Setting::put_back(&self.runner, &self.folder, file, &journal, entry, after, now).await?;
 		journal.retire(entry.id)?;
@@ -630,20 +630,20 @@ impl Repository {
 	}
 
 	/// what the signature of each of some commits is worth, in the order they are named
-	pub async fn signatures(&self, commits: &[String]) -> Result<Vec<(String, Signature)>, GitError> {
+	pub async fn signatures(&self, commits: &[String]) -> Result<Vec<(String, Signature)>, Failure> {
 		let checked = self.checked(commits).await?.into_iter();
 		Ok(checked.map(|(commit, signed)| (commit, signed.signature)).collect())
 	}
 
 	/// what the signature of one commit is worth, with the words that say why
-	pub async fn signed_by(&self, commit: &str) -> Result<SignedBy, GitError> {
+	pub async fn signed_by(&self, commit: &str) -> Result<SignedBy, Failure> {
 		let mut checked = self.checked(&[String::from(commit)]).await?;
-		let (_, signed) = checked.pop().ok_or(GitError::NoSuchCommit)?;
+		let (_, signed) = checked.pop().ok_or(Failure::NoSuchCommit)?;
 		Ok(signed)
 	}
 
 	/// the commits that carry a signature are checked by one command for all of them, and the others by none
-	async fn checked(&self, commits: &[String]) -> Result<Vec<(String, SignedBy)>, GitError> {
+	async fn checked(&self, commits: &[String]) -> Result<Vec<(String, SignedBy)>, Failure> {
 		// git starts the program that the settings name for the check
 		self.check_programs().await?;
 		let line = |commit: &String| [commit.as_bytes(), b"\n"].concat();
@@ -655,7 +655,7 @@ impl Repository {
 		// without a file of allowed signers, so what the commit holds says whether it is signed
 		// each line of the input is one name to this command and never an option, and the hashes it answers with
 		// are all that the check below is given
-		let unknown = Signature::stored(&stored).ok_or(GitError::NoSuchCommit)?;
+		let unknown = Signature::stored(&stored).ok_or(Failure::NoSuchCommit)?;
 		let unknown = unknown.into_iter().map(|(commit, signature)| {
 			let signed = SignedBy { signature, person: String::new(), key: String::new() };
 			(commit, signed)
@@ -671,9 +671,9 @@ impl Repository {
 		while !unchecked.is_empty() {
 			let list = check.clone().input(unchecked.iter().flat_map(line).collect());
 			// git says on its error output what a check ran into, which is no part of the list
-			let outcome = self.runner.run(list).await.map_err(GitError::Run)?;
-			outcome.logged.map_err(GitError::Unlogged)?;
-			let listed = Signature::listed(&outcome.output).ok_or(GitError::Unreadable(Unreadable::Signatures))?;
+			let outcome = self.runner.run(list).await.map_err(Failure::Run)?;
+			outcome.logged.map_err(Failure::Unlogged)?;
+			let listed = Signature::listed(&outcome.output).ok_or(Failure::Unreadable(Unreadable::Signatures))?;
 			for ((commit, signed), fingerprint) in signatures.iter_mut().zip(&mut fingerprints) {
 				let checked = listed.iter().find(|(listed, ..)| listed == commit);
 				let checked = checked.filter(|(_, checked, _)| checked.signature != Signature::Unsigned);
@@ -688,7 +688,7 @@ impl Repository {
 			// at a signature of a kind that git does not know, git gives up on every commit that follows, so
 			// that one stays unverified and the ones behind it are asked about again
 			if outcome.exit.is_none() || listed.len() >= unchecked.len() {
-				return Err(GitError::Refused(outcome));
+				return Err(Failure::Refused(outcome));
 			}
 			unchecked.drain(..=listed.len());
 		}
@@ -704,10 +704,10 @@ impl Repository {
 		// the history shows what a reference of the repository puts in the place of a commit, and neither a tick
 		// nor words that say that a signature fits may stand beside words that nobody signed
 		let is_signed = |signed: &SignedBy| !matches!(signed.signature, Signature::Unsigned | Signature::Bad);
-		let stored = Signature::commits(&stored).ok_or(GitError::NoSuchCommit)?;
+		let stored = Signature::commits(&stored).ok_or(Failure::NoSuchCommit)?;
 		if signatures.iter().any(|(_, signed)| is_signed(signed)) {
 			let shown = Self::read(&self.runner, shown, Warnings::SpoilTheAnswer).await?;
-			let shown = Signature::commits(&shown).ok_or(GitError::NoSuchCommit)?;
+			let shown = Signature::commits(&shown).ok_or(Failure::NoSuchCommit)?;
 			let shown = stored.iter().zip(&shown);
 			for ((_, signed), (stored, shown)) in signatures.iter_mut().zip(shown) {
 				if is_signed(signed) && stored != shown {
@@ -721,7 +721,7 @@ impl Repository {
 
 	/// a command that checks signatures, where my own config alone says whose keys count and which are revoked: the
 	/// config of a repository comes from whoever made the repository, who would otherwise name a file of their own
-	async fn check(&self, options: &[&'static str]) -> Result<Invocation, GitError> {
+	async fn check(&self, options: &[&'static str]) -> Result<Invocation, Failure> {
 		let mut check = Invocation::git(Effect::Reads, &self.folder, options).setting(Signature::REPLACING, "false");
 		for setting in [Signature::TRUSTED, Signature::REVOKED] {
 			let file = Signing::named_by_me(&self.runner, &self.folder, &[], setting).await?;
@@ -898,15 +898,15 @@ impl Signing {
 	/// the kinds of keys that the installed openssh can make, by the names it has for them and in its order, with the
 	/// ones that need a device at the end
 	/// certificates are no kind for a new key, so openssh is asked for the plain ones
-	pub async fn key_types(&self) -> Result<Vec<String>, GitError> {
+	pub async fn key_types(&self) -> Result<Vec<String>, Failure> {
 		let options = ["-Q", "key-plain"];
 		let asked = Invocation::tool(Program::Ssh, Effect::Reads, &self.folder, &options);
 		let answer = self.openssh(asked).await?;
 		if !answer.succeeded() {
-			return Err(GitError::Refused(answer));
+			return Err(Failure::Refused(answer));
 		}
 		let types = Self::types(&answer.output);
-		let mut types = types.ok_or(GitError::Unreadable(Unreadable::KeyTypes))?;
+		let mut types = types.ok_or(Failure::Unreadable(Unreadable::KeyTypes))?;
 		types.sort_by_key(|kind| Self::is_in_hardware(kind));
 		Ok(types)
 	}
@@ -932,10 +932,10 @@ impl Signing {
 
 	/// the public keys in a folder, normally `~/.ssh`, which is every file with a name that ends in `.pub` and
 	/// a first line that openssh takes for a key
-	pub async fn public_keys(&self, folder: &Path) -> Result<Vec<PublicKey>, GitError> {
+	pub async fn public_keys(&self, folder: &Path) -> Result<Vec<PublicKey>, Failure> {
 		let folder = folder.to_path_buf();
 		let found = smol::unblock(move || PublicKey::candidates(&folder)).await;
-		let found = found.map_err(GitError::unreadable)?;
+		let found = found.map_err(Failure::unreadable)?;
 		let texts = found.iter().map(|(_, text)| text).collect::<Vec<_>>();
 		let fingerprints = self.fingerprints(&texts).await?;
 		let keys = found.into_iter().zip(fingerprints);
@@ -947,7 +947,7 @@ impl Signing {
 	}
 
 	/// what openssh shows to tell each of some keys apart, and nothing for a text that it takes for no key
-	pub async fn fingerprints(&self, keys: &[&KeyText]) -> Result<Vec<Option<String>>, GitError> {
+	pub async fn fingerprints(&self, keys: &[&KeyText]) -> Result<Vec<Option<String>>, Failure> {
 		if keys.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -960,20 +960,20 @@ impl Signing {
 			Invocation::tool(Program::SshKeygen, Effect::Reads, &self.folder, &options).input(numbered.into_bytes());
 		// openssh ends with a failure when none of the lines is a key, which is an answer like any other
 		let printed = self.openssh(asked).await?.output;
-		PublicKey::fingerprints(&printed, keys.len()).ok_or(GitError::Unreadable(Unreadable::Fingerprints))
+		PublicKey::fingerprints(&printed, keys.len()).ok_or(Failure::Unreadable(Unreadable::Fingerprints))
 	}
 
 	/// the public key that somebody pasted, if openssh takes it for one
-	pub async fn pasted_key(&self, text: &str) -> Result<KeyText, GitError> {
-		let key = KeyText::pasted(text).ok_or(GitError::NotAPublicKey)?;
+	pub async fn pasted_key(&self, text: &str) -> Result<KeyText, Failure> {
+		let key = KeyText::pasted(text).ok_or(Failure::NotAPublicKey)?;
 		let fingerprints = self.fingerprints(&[&key]).await?;
 		let is_key = fingerprints.iter().any(Option::is_some);
-		is_key.then_some(key).ok_or(GitError::NotAPublicKey)
+		is_key.then_some(key).ok_or(Failure::NotAPublicKey)
 	}
 
 	/// what a signing setup would write into my own config, to show before it is written
 	/// the list of allowed signers is about keys of openssh alone, so with a key of gpg it stays as it is
-	pub async fn setup(&self, key: impl Into<SigningKey>, signers: &Path) -> Result<Setup, GitError> {
+	pub async fn setup(&self, key: impl Into<SigningKey>, signers: &Path) -> Result<Setup, Failure> {
 		let (file, title) = (ConfigFile::MyOwn, String::from(Setup::OF_SIGNING));
 		let key = key.into();
 		let mut wanted = key.wanted()?;
@@ -986,7 +986,7 @@ impl Signing {
 	}
 
 	/// what switching the signing of every commit or of every tag on or off would write
-	pub async fn switch(&self, switch: Switch, is_on: bool) -> Result<Setup, GitError> {
+	pub async fn switch(&self, switch: Switch, is_on: bool) -> Result<Setup, Failure> {
 		let things = match switch {
 			Switch::Commits => "commits",
 			Switch::Tags => "tags",
@@ -1000,14 +1000,14 @@ impl Signing {
 	}
 
 	/// what naming a file of allowed signers would write, for a config that signs and names none
-	pub async fn signers_setup(&self, signers: &Path) -> Result<Setup, GitError> {
+	pub async fn signers_setup(&self, signers: &Path) -> Result<Setup, Failure> {
 		let title = String::from("Set the allowed signers file");
 		let wanted = vec![(Setting::AllowedSigners, Some(Setting::whole(signers)?))];
 		Setup::shown(&self.runner, &self.folder, ConfigFile::MyOwn, title, wanted).await
 	}
 
 	/// writes a setup into my own config, if its settings are still as the setup was shown
-	pub async fn set_up(&self, setup: &Setup) -> Result<Done, GitError> {
+	pub async fn set_up(&self, setup: &Setup) -> Result<Done, Failure> {
 		let journal = self.journal();
 		let _alone = smol::unblock(move || journal.lock()).await?;
 		self.forget_the_expired()?;
@@ -1028,7 +1028,7 @@ impl Signing {
 	/// takes the line of a signer out of the file of allowed signers
 	/// the line is written down in the folder of the app before it goes, so that an undo can put it back, also
 	/// after a crash or on another day
-	pub async fn remove_signer(&self, signers: &AllowedSigners, signer: &Signer) -> Result<Done, GitError> {
+	pub async fn remove_signer(&self, signers: &AllowedSigners, signer: &Signer) -> Result<Done, Failure> {
 		let journal = self.journal();
 		let _alone = smol::unblock(move || journal.lock()).await?;
 		self.forget_the_expired()?;
@@ -1047,8 +1047,8 @@ impl Signing {
 		&self,
 		entry: Entry,
 		after: State,
-		changed: Result<(), GitError>,
-	) -> Result<Option<u64>, GitError> {
+		changed: Result<(), Failure>,
+	) -> Result<Option<u64>, Failure> {
 		let id = entry.id;
 		let recorded = if after == entry.before {
 			self.journal().remove(id).map(|()| None)
@@ -1058,7 +1058,7 @@ impl Signing {
 		match (changed, recorded) {
 			// the refusal itself explains more than a failure to write down what it left behind
 			(Err(refusal), _) => Err(refusal),
-			(Ok(()), Err(unrecorded)) => Err(GitError::NotRecorded(Box::new(unrecorded.into()))),
+			(Ok(()), Err(unrecorded)) => Err(Failure::NotRecorded(Box::new(unrecorded.into()))),
 			(Ok(()), Ok(entry)) => Ok(entry),
 		}
 	}
@@ -1070,12 +1070,12 @@ impl Signing {
 
 	/// takes back the newest setup of my own config or removal of an allowed signer, if what it changed is
 	/// still as it left it, and if it is the one with the number that is meant, where one is
-	pub async fn undo(&self, only: Option<u64>) -> Result<Done, GitError> {
+	pub async fn undo(&self, only: Option<u64>) -> Result<Done, Failure> {
 		let journal = self.journal();
 		let _alone = smol::unblock(move || journal.lock()).await?;
 		self.forget_the_expired()?;
 		let is_meant = |id: u64| match only {
-			Some(only) if only != id => Err(GitError::NotTheLastAction),
+			Some(only) if only != id => Err(Failure::NotTheLastAction),
 			_ => Ok(()),
 		};
 		for id in self.journal().ids()? {
@@ -1093,7 +1093,7 @@ impl Signing {
 				}
 				is_meant(id)?;
 				self.journal().retire(id)?;
-				return Err(GitError::UndoInterrupted(entry.title));
+				return Err(Failure::UndoInterrupted(entry.title));
 			};
 			is_meant(id)?;
 			let put_back = self.put_back(&entry, after, &now).await;
@@ -1103,11 +1103,11 @@ impl Signing {
 				put_back,
 				Ok(())
 					| Err(
-						GitError::UndoStale(_)
-							| GitError::DecidedElsewhere(_)
-							| GitError::HostKeyGone(_)
-							| GitError::HostHasAKey { .. }
-							| GitError::HostTriesOthers { .. }
+						Failure::UndoStale(_)
+							| Failure::DecidedElsewhere(_)
+							| Failure::HostKeyGone(_)
+							| Failure::HostHasAKey { .. }
+							| Failure::HostTriesOthers { .. }
 					)
 			);
 			if is_over {
@@ -1116,13 +1116,13 @@ impl Signing {
 			return put_back.map(|()| Done::Undone(entry.title));
 		}
 		match only {
-			Some(_) => Err(GitError::NotTheLastAction),
+			Some(_) => Err(Failure::NotTheLastAction),
 			None => Ok(Done::NothingToUndo),
 		}
 	}
 
 	/// the settings or the line that a recorded state describes, as they are now
-	pub(super) async fn current(&self, recorded: &State) -> Result<State, GitError> {
+	pub(super) async fn current(&self, recorded: &State) -> Result<State, Failure> {
 		match recorded {
 			State::Settings(recorded) => {
 				let now = self.settings(&Setting::named(recorded)).await?;
@@ -1130,13 +1130,13 @@ impl Signing {
 			}
 			State::Signer { file, line, .. } => AllowedSigners::recorded(file).times(line),
 			State::HostKey { host, used, .. } => self.host_key(host, *used),
-			_ => Err(GitError::Journal(JournalError::Damaged)),
+			_ => Err(Failure::Journal(JournalError::Damaged)),
 		}
 	}
 
 	/// puts back what an entry found, and says `UndoStale` where what the entry left is no longer as it left it
-	async fn put_back(&self, entry: &Entry, after: &State, now: &State) -> Result<(), GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	async fn put_back(&self, entry: &Entry, after: &State, now: &State) -> Result<(), Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		match (&entry.before, after, now) {
 			(State::Settings(_), State::Settings(_), State::Settings(_)) => {
 				let (file, journal) = (ConfigFile::MyOwn, self.journal());
@@ -1153,7 +1153,7 @@ impl Signing {
 					return Err(stale());
 				}
 				// only what the app lists as a signer goes into the file that says whose keys count
-				let signer = Signer::parse(line).ok_or(GitError::Journal(JournalError::Damaged))?;
+				let signer = Signer::parse(line).ok_or(Failure::Journal(JournalError::Damaged))?;
 				AllowedSigners::recorded(file).put_back(&signer, *place)
 			}
 			(State::HostKey { .. }, left, now) => {
@@ -1163,12 +1163,12 @@ impl Signing {
 				}
 				self.put_host_key_back(entry, now).await
 			}
-			_ => Err(GitError::Journal(JournalError::Damaged)),
+			_ => Err(Failure::Journal(JournalError::Damaged)),
 		}
 	}
 
 	/// the file of allowed signers that my own config names, and none where it names none
-	pub async fn allowed_signers(&self) -> Result<Option<AllowedSigners>, GitError> {
+	pub async fn allowed_signers(&self) -> Result<Option<AllowedSigners>, Failure> {
 		let (apart, setting) = (&Self::NO_REPOSITORY, Signature::TRUSTED);
 		let named = Self::named_by_me(&self.runner, &self.folder, apart, setting).await?;
 		Ok(named.map(AllowedSigners::new))
@@ -1182,7 +1182,7 @@ impl Signing {
 		folder: &Path,
 		apart: &[&'static str],
 		setting: &'static str,
-	) -> Result<Option<PathBuf>, GitError> {
+	) -> Result<Option<PathBuf>, Failure> {
 		// git itself knows what a `~` in front stands for
 		// it is asked about no single file, because my own config can be two files, of which git reads both and
 		// answers a question about my own config from the first one alone
@@ -1202,18 +1202,18 @@ impl Signing {
 	}
 
 	/// an entry lives as long as one of a repository, and these have nothing else to let go of
-	pub(super) fn forget_the_expired(&self) -> Result<(), GitError> {
+	pub(super) fn forget_the_expired(&self) -> Result<(), Failure> {
 		for expired in self.journal().expired()? {
 			self.journal().remove(expired)?;
 		}
 		Ok(())
 	}
 
-	async fn settings(&self, settings: &[Setting]) -> Result<Vec<(Setting, Vec<Vec<u8>>)>, GitError> {
+	async fn settings(&self, settings: &[Setting]) -> Result<Vec<(Setting, Vec<Vec<u8>>)>, Failure> {
 		Setting::read(&self.runner, &self.folder, ConfigFile::MyOwn, settings).await
 	}
 
-	async fn write(&self, now: &[(Setting, Vec<Vec<u8>>)], wanted: &[(Setting, Vec<Vec<u8>>)]) -> Result<(), GitError> {
+	async fn write(&self, now: &[(Setting, Vec<Vec<u8>>)], wanted: &[(Setting, Vec<Vec<u8>>)]) -> Result<(), Failure> {
 		Setting::write(&self.runner, &self.folder, ConfigFile::MyOwn, now, wanted).await
 	}
 
@@ -1222,12 +1222,12 @@ impl Signing {
 	}
 
 	/// what openssh answers, where an openssh that can't be started is called by its name
-	async fn openssh(&self, asked: Invocation) -> Result<Outcome, GitError> {
+	async fn openssh(&self, asked: Invocation) -> Result<Outcome, Failure> {
 		let outcome = match self.runner.run(asked).await {
-			Err(RunError::Start(kind)) => return Err(GitError::NoOpenSsh(kind)),
-			outcome => outcome.map_err(GitError::Run)?,
+			Err(RunError::Start(kind)) => return Err(Failure::NoOpenSsh(kind)),
+			outcome => outcome.map_err(Failure::Run)?,
 		};
-		outcome.logged.map_err(GitError::Unlogged)?;
+		outcome.logged.map_err(Failure::Unlogged)?;
 		Ok(outcome)
 	}
 }
@@ -1336,7 +1336,7 @@ impl AllowedSigners {
 
 	/// how often a line stands in the file and where the first of them stands, in the form the undo journal
 	/// compares
-	fn times(&self, line: &[u8]) -> Result<State, GitError> {
+	fn times(&self, line: &[u8]) -> Result<State, Failure> {
 		let content = self.read()?;
 		let lines = content.split_inclusive(|byte| *byte == b'\n');
 		let mut places =
@@ -1350,7 +1350,7 @@ impl AllowedSigners {
 	}
 
 	/// the lines that name a key, in the order of the file
-	pub fn list(&self) -> Result<Vec<Signer>, GitError> {
+	pub fn list(&self) -> Result<Vec<Signer>, Failure> {
 		Ok(Self::signers(&self.read()?).collect())
 	}
 
@@ -1361,9 +1361,9 @@ impl AllowedSigners {
 
 	/// adds a line that says a key stands for one person, at the end, unless a line says so already
 	/// the key is trusted for what git signs and for nothing else
-	pub fn add(&self, principal: &str, key: &KeyText) -> Result<(), GitError> {
+	pub fn add(&self, principal: &str, key: &KeyText) -> Result<(), Failure> {
 		if !Signer::is_principal(principal) {
-			return Err(GitError::NotAPrincipal);
+			return Err(Failure::NotAPrincipal);
 		}
 		let content = self.read()?;
 		// a line with other options about the same person and key says something else, such as a day on which
@@ -1382,23 +1382,23 @@ impl AllowedSigners {
 
 	/// removes the line of a signer as it was listed, and nothing when the line is no longer there
 	/// the app removes through `Signing::remove_signer`, which writes the line down first
-	fn remove(&self, signer: &Signer) -> Result<(), GitError> {
+	fn remove(&self, signer: &Signer) -> Result<(), Failure> {
 		let content = self.read()?;
 		let mut lines = content.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
-		let place = lines.iter().position(|line| Signer::without_end(line) == signer.line).ok_or(GitError::NoSuchSigner)?;
+		let place = lines.iter().position(|line| Signer::without_end(line) == signer.line).ok_or(Failure::NoSuchSigner)?;
 		lines.remove(place);
 		self.write(&content, &lines.concat())
 	}
 
 	/// takes a removal back: the line of the signer stands in the file again, with every option it had, at the
 	/// place it had, so that it is back among the lines and under the comment it stood with
-	fn put_back(&self, signer: &Signer, place: Option<usize>) -> Result<(), GitError> {
+	fn put_back(&self, signer: &Signer, place: Option<usize>) -> Result<(), Failure> {
 		self.write_with(&self.read()?, &signer.line, place)
 	}
 
 	/// writes the file with one more line, which gets so many lines in front of it, or stands at the end where
 	/// no place is given or the file has fewer lines
-	fn write_with(&self, read: &[u8], line: &[u8], place: Option<usize>) -> Result<(), GitError> {
+	fn write_with(&self, read: &[u8], line: &[u8], place: Option<usize>) -> Result<(), Failure> {
 		let lines = read.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
 		let (front, behind) = lines.split_at(place.map_or(lines.len(), |place| place.min(lines.len())));
 		let mut content = front.concat();
@@ -1413,13 +1413,13 @@ impl AllowedSigners {
 	}
 
 	/// what the file holds, where no file yet is a list without a line
-	fn read(&self) -> Result<Vec<u8>, GitError> {
+	fn read(&self) -> Result<Vec<u8>, Failure> {
 		Ok(self.whole().read()?.unwrap_or_default())
 	}
 
 	/// puts new content in the place of the file in one step, only while the file still holds what the new content
 	/// was made from
-	fn write(&self, read: &[u8], content: &[u8]) -> Result<(), GitError> {
+	fn write(&self, read: &[u8], content: &[u8]) -> Result<(), Failure> {
 		let draft = self.whole().draft(content)?;
 		draft.swap(|now| now.unwrap_or_default() == read)
 	}
@@ -1437,7 +1437,7 @@ mod tests {
 		},
 		crate::{
 			command::{ActivityLog, Effect, Invocation, Program, Runner},
-			git::{Action, Done, GitError, Repository, Unreadable},
+			git::{Action, Done, Failure, Repository, Unreadable},
 			sandbox::{Random, Sandbox},
 			undo::{Entry, Journal, JournalError, Kind, State},
 		},
@@ -1755,7 +1755,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let missing = sandbox.signing_through(sandbox.without_openssh());
 		let refused = smol::block_on(missing.key_types());
-		assert_eq!(refused, Err(GitError::NoOpenSsh(ErrorKind::NotFound)));
+		assert_eq!(refused, Err(Failure::NoOpenSsh(ErrorKind::NotFound)));
 		assert_eq!(
 			refused.map_err(|refusal| refusal.to_string()),
 			Err(String::from("The OpenSSH that Gooey uses is gone. Choose another one in the Signing tab of Preferences"))
@@ -1766,7 +1766,7 @@ mod tests {
 		let silent = sandbox.finding("ssh", "true");
 		assert_eq!(
 			smol::block_on(sandbox.signing_through(silent).key_types()),
-			Err(GitError::Unreadable(Unreadable::KeyTypes))
+			Err(Failure::Unreadable(Unreadable::KeyTypes))
 		);
 	}
 
@@ -1781,13 +1781,13 @@ mod tests {
 		let ssh = sandbox.finding("ssh", &spoiling);
 		let types = smol::block_on(sandbox.signing_through(ssh).key_types());
 		open(sandbox.root());
-		assert!(matches!(types, Err(GitError::Unlogged(_))), "{types:?}");
+		assert!(matches!(types, Err(Failure::Unlogged(_))), "{types:?}");
 		let spoiling = "cd \"$(dirname \"$0\")\" && rm -f log/* && chmod 500 log; exit 1";
 		let sandbox = Sandbox::with_program(spoiling);
 		let (key, signers) = (Path::new("/keys/id.pub"), Path::new("/keys/signers"));
 		let setup = smol::block_on(sandbox.signing().setup(key, signers));
 		open(sandbox.root());
-		assert!(matches!(setup, Err(GitError::Unlogged(_))), "{setup:?}");
+		assert!(matches!(setup, Err(Failure::Unlogged(_))), "{setup:?}");
 	}
 
 	#[test]
@@ -1879,7 +1879,7 @@ mod tests {
 		fs::set_permissions(&missing, Permissions::from_mode(0o000)).expect("closed");
 		let closed = smol::block_on(sandbox.signing().public_keys(&missing));
 		fs::set_permissions(&missing, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert_eq!(closed, Err(GitError::FileUnreadable(ErrorKind::PermissionDenied)));
+		assert_eq!(closed, Err(Failure::FileUnreadable(ErrorKind::PermissionDenied)));
 	}
 
 	#[test]
@@ -1888,11 +1888,11 @@ mod tests {
 		let folder = sandbox.root().join("keys");
 		sandbox.key(&folder, "id", "ed25519", "");
 		let missing = sandbox.signing_through(sandbox.without_openssh());
-		assert_eq!(smol::block_on(missing.public_keys(&folder)), Err(GitError::NoOpenSsh(ErrorKind::NotFound)));
+		assert_eq!(smol::block_on(missing.public_keys(&folder)), Err(Failure::NoOpenSsh(ErrorKind::NotFound)));
 		let talkative = sandbox.finding("ssh-keygen", "echo 'usage: ssh-keygen'");
 		assert_eq!(
 			smol::block_on(sandbox.signing_through(talkative).public_keys(&folder)),
-			Err(GitError::Unreadable(Unreadable::Fingerprints))
+			Err(Failure::Unreadable(Unreadable::Fingerprints))
 		);
 	}
 
@@ -1966,7 +1966,7 @@ mod tests {
 		let whole = Path::new("/keys/file");
 		// git looks for these in the folder of each repository, or takes them for the key itself
 		for part in ["keys/id.pub", "ssh-keys/id.pub", "key::ssh-ed25519 AAAA", "", "~/.ssh/id.pub", "/keys/zero\0byte"] {
-			let refused = GitError::FileUnreadable(ErrorKind::InvalidFilename);
+			let refused = Failure::FileUnreadable(ErrorKind::InvalidFilename);
 			assert_eq!(
 				smol::block_on(sandbox.open(&folder).signing_setup(Path::new(part))),
 				Err(refused.clone()),
@@ -2063,7 +2063,7 @@ mod tests {
 				let decided = fs::read(folder.join(".git/config")).expect("readable");
 				assert_eq!(
 					sandbox.apply(&folder, Action::Configure(setup.expect("a setup"))),
-					Err(GitError::SettingsChangedSince),
+					Err(Failure::SettingsChangedSince),
 					"{name} {was_set}"
 				);
 				assert_eq!(fs::read(folder.join(".git/config")).expect("readable"), decided, "{name} {was_set}");
@@ -2089,7 +2089,7 @@ mod tests {
 			let decided = fs::read(folder.join(".git/config")).expect("readable");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Set up signing"))),
+				Err(Failure::UndoStale(String::from("Set up signing"))),
 				"{name}"
 			);
 			assert_eq!(fs::read(folder.join(".git/config")).expect("readable"), decided, "{name}");
@@ -2197,7 +2197,7 @@ mod tests {
 		// somebody else is writing the config, or left the lock behind
 		fs::write(&lock, b"held").expect("written");
 		let refused = sandbox.apply(&folder, Action::Configure(setup.clone()));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(config(), start);
 		assert_eq!(fs::read(&lock).expect("the lock is still there"), b"held");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2208,7 +2208,7 @@ mod tests {
 		let set_up = config();
 		fs::write(&lock, b"held").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(config(), set_up);
 		assert_eq!(fs::read(&lock).expect("the lock is still there"), b"held");
 		fs::remove_file(&lock).expect("the other one lets go");
@@ -2263,7 +2263,7 @@ mod tests {
 		let left = fs::read(folder.join(".git/config")).expect("readable");
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Set up signing")))
+			Err(Failure::UndoInterrupted(String::from("Set up signing")))
 		);
 		assert_eq!(fs::read(folder.join(".git/config")).expect("readable"), left);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
@@ -2291,7 +2291,7 @@ mod tests {
 		wanted[1].1 = vec![b"touch /tmp/ran".to_vec()];
 		plant(State::Settings(wanted.clone()), &|json| json.replace("\"signing_key\"", "\"core.sshCommand\""));
 		let config = fs::read(folder.join(".git/config")).expect("readable");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::Journal(JournalError::Damaged)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::Journal(JournalError::Damaged)));
 		assert_eq!(fs::read(folder.join(".git/config")).expect("readable"), config);
 		// an entry that is sound can only give the repository's own config what its author could have written
 		// there anyway, and my own config, which holds for every repository, stays out of its reach
@@ -2379,7 +2379,7 @@ mod tests {
 		let setup = smol::block_on(signing.setup(key, signers)).expect("a setup");
 		sandbox.git(sandbox.root(), &["config", "--global", "commit.gpgSign", "false"]);
 		let decided = fs::read(sandbox.root().join("home/.gitconfig")).expect("readable");
-		assert_eq!(smol::block_on(signing.set_up(&setup)), Err(GitError::SettingsChangedSince));
+		assert_eq!(smol::block_on(signing.set_up(&setup)), Err(Failure::SettingsChangedSince));
 		assert_eq!(fs::read(sandbox.root().join("home/.gitconfig")).expect("readable"), decided);
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::NothingToUndo));
 	}
@@ -2395,8 +2395,8 @@ mod tests {
 		let local = smol::block_on(sandbox.open(&folder).signing_setup(key));
 		let local = local.expect("a setup");
 		let config = fs::read(folder.join(".git/config")).expect("readable");
-		assert_eq!(sandbox.apply(&folder, Action::Configure(mine)), Err(GitError::SettingsChangedSince));
-		assert_eq!(smol::block_on(signing.set_up(&local)), Err(GitError::SettingsChangedSince));
+		assert_eq!(sandbox.apply(&folder, Action::Configure(mine)), Err(Failure::SettingsChangedSince));
+		assert_eq!(smol::block_on(signing.set_up(&local)), Err(Failure::SettingsChangedSince));
 		assert_eq!(fs::read(folder.join(".git/config")).expect("readable"), config);
 		assert!(!sandbox.root().join("home/.gitconfig").exists());
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2514,7 +2514,7 @@ mod tests {
 		// in a terminal i pick a third key, which no undo may take away
 		key("/keys/third.pub");
 		let decided = config();
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoStale(String::from("Set up signing"))));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoStale(String::from("Set up signing"))));
 		assert_eq!(config(), decided);
 		// and once everything is as the first setup left it, that one can still be taken back
 		key("/keys/first.pub");
@@ -2544,7 +2544,7 @@ mod tests {
 		// killed after one setting was written
 		begin();
 		sandbox.git(sandbox.root(), &["config", "--global", "gpg.format", "ssh"]);
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoInterrupted(String::from("Set up signing"))));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoInterrupted(String::from("Set up signing"))));
 		assert_eq!(sandbox.settings_in(sandbox.root(), "--global"), ["gpg.format\nssh"]);
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::NothingToUndo));
 	}
@@ -2570,7 +2570,7 @@ mod tests {
 		let (key, signers) = (Path::new("/keys/id.pub"), Path::new("/keys/signers"));
 		let setup = smol::block_on(signing.setup(key, signers)).expect("a setup");
 		let refused = smol::block_on(signing.set_up(&setup));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		let entry = fs::read(&seen).expect("the entry was there when git started");
 		let entry = serde_json::from_slice::<Entry>(&entry).expect("an entry");
 		let old = (Setting::SigningKey, vec![b"/old/key".to_vec()]);
@@ -2616,7 +2616,7 @@ mod tests {
 	#[test]
 	fn signing_setup_test_setting_that_git_stops_at_without_a_value_is_never_read_as_a_yes() {
 		let (key, signers) = (Path::new("/keys/id.pub"), Path::new("/keys/signers"));
-		let unreadable = GitError::Unreadable(Unreadable::Config);
+		let unreadable = Failure::Unreadable(Unreadable::Config);
 		for without_a_value in ["[user]\n\tsigningKey\n", "[gpg]\n\tformat\n", "[gpg \"ssh\"]\n\tallowedSignersFile\n"] {
 			let sandbox = Sandbox::new();
 			let folder = sandbox.repository("no value");
@@ -2657,7 +2657,7 @@ mod tests {
 		let done = sandbox.apply(&folder, Action::Configure(setup.expect("a setup")));
 		assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// one setting is back, and the key is still the one of the setup
 		assert_eq!(sandbox.values_in(&folder, "--local", "gpg.format"), [b""; 0]);
 		assert_eq!(sandbox.values_in(&folder, "--local", "user.signingKey"), [b"/keys/id.pub"]);
@@ -2676,7 +2676,7 @@ mod tests {
 		let done = smol::block_on(signing.set_up(&setup));
 		assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 		let refused = smol::block_on(signing.undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.values_in(sandbox.root(), "--global", "gpg.format"), [b""; 0]);
 		assert_eq!(sandbox.values_in(sandbox.root(), "--global", "user.signingKey"), [b"/keys/id.pub"]);
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::Undone(String::from("Set up signing"))));
@@ -2699,7 +2699,7 @@ mod tests {
 		};
 		set_up();
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// the first old key is back and the second is in no place but the undo entry
 		assert_eq!(key(), [b"/old/one"]);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Set up signing"))));
@@ -2708,7 +2708,7 @@ mod tests {
 		// a key that i took out in a terminal since is no undo that stopped halfway
 		set_up();
 		sandbox.git(&folder, &["config", "--unset-all", "user.signingKey"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Set up signing"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Set up signing"))));
 		assert_eq!(key(), [b""; 0]);
 	}
 
@@ -2724,7 +2724,7 @@ mod tests {
 		let done = smol::block_on(signing.set_up(&setup));
 		assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 		let refused = smol::block_on(signing.undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(key(), [b"/old/one"]);
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::Undone(String::from("Set up signing"))));
 		assert_eq!(key(), [b"/old/one", b"/old/two"]);
@@ -2760,7 +2760,7 @@ mod tests {
 		set_up("/keys/second.pub");
 		// a key of my own choice in a terminal retires the second entry, and the first stays one to undo
 		sandbox.configured_for_me("user.signingKey", "/keys/third.pub");
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoStale(String::from("Set up signing"))));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoStale(String::from("Set up signing"))));
 		assert_eq!(sandbox.my_entries(), 2);
 		sandbox.age_my_entries();
 		set_up("/keys/fourth.pub");
@@ -2885,7 +2885,7 @@ mod tests {
 			"no\u{a0}break@example.invalid",
 			"bell\u{7}@example.invalid",
 		] {
-			assert_eq!(signers.add(name, &key), Err(GitError::NotAPrincipal), "{name:?}");
+			assert_eq!(signers.add(name, &key), Err(Failure::NotAPrincipal), "{name:?}");
 			assert!(!file.exists(), "{name:?}");
 		}
 		// what is odd and still one name is taken, and a file that was not there is for my eyes only
@@ -2960,11 +2960,11 @@ mod tests {
 			String::new(),
 		] {
 			fs::write(&file, &edited).expect("written");
-			assert_eq!(signers.remove(&listed[0]), Err(GitError::NoSuchSigner));
+			assert_eq!(signers.remove(&listed[0]), Err(Failure::NoSuchSigner));
 			assert_eq!(fs::read_to_string(&file).expect("readable"), edited);
 		}
 		fs::remove_file(&file).expect("removed");
-		assert_eq!(signers.remove(&listed[0]), Err(GitError::NoSuchSigner));
+		assert_eq!(signers.remove(&listed[0]), Err(Failure::NoSuchSigner));
 		assert!(!file.exists());
 	}
 
@@ -3000,7 +3000,7 @@ mod tests {
 		symlink(sandbox.root().join("not there yet"), &dangling).expect("a link");
 		assert_eq!(
 			AllowedSigners::new(dangling.clone()).add("one@example.invalid", &key),
-			Err(GitError::FileUnwritable(ErrorKind::NotFound))
+			Err(Failure::FileUnwritable(ErrorKind::NotFound))
 		);
 		assert!(fs::symlink_metadata(&dangling).expect("there").is_symlink());
 		assert!(!sandbox.root().join("not there yet").exists());
@@ -3021,12 +3021,12 @@ mod tests {
 		let added = signers.add("two@example.invalid", &key);
 		let removed = signers.remove(&listed[0]);
 		fs::set_permissions(&folder, Permissions::from_mode(0o700)).expect("open for cleanup");
-		let refused = Err(GitError::FileUnwritable(ErrorKind::PermissionDenied));
+		let refused = Err(Failure::FileUnwritable(ErrorKind::PermissionDenied));
 		assert_eq!((added, removed), (refused.clone(), refused));
 		assert_eq!(fs::read(signers.file()).expect("readable"), before);
 		// and where the folder of the file is missing, none is made up
 		let nowhere = AllowedSigners::new(sandbox.root().join("no such folder/signers"));
-		assert_eq!(nowhere.add("one@example.invalid", &key), Err(GitError::FileUnwritable(ErrorKind::NotFound)));
+		assert_eq!(nowhere.add("one@example.invalid", &key), Err(Failure::FileUnwritable(ErrorKind::NotFound)));
 		assert_eq!(nowhere.list(), Ok(Vec::new()));
 	}
 
@@ -3043,7 +3043,7 @@ mod tests {
 		// an editor saves a line of its own after the app read the file and before the app puts its new file there
 		let saved = [&read[..], b"# a note that is nowhere else\n"].concat();
 		fs::write(&file, &saved).expect("written");
-		let changed = Err(GitError::FileChangedSince(file.clone()));
+		let changed = Err(Failure::FileChangedSince(file.clone()));
 		assert_eq!(signers.write(&read, new), changed);
 		assert_eq!(fs::read(&file).expect("readable"), saved);
 		// a file that came to be since is not replaced either, and one that went away is not made again
@@ -3056,7 +3056,7 @@ mod tests {
 		let mut left = left.filter(|name| name.contains("signers")).collect::<Vec<_>>();
 		assert_eq!(left.pop(), None, "the file or its unfinished copy is there");
 		assert_eq!(
-			GitError::FileChangedSince(file.clone()).to_string(),
+			Failure::FileChangedSince(file.clone()).to_string(),
 			format!("Something else just changed {}, so nothing was written. Try again", file.display())
 		);
 		// and the next change, which reads what is there now, goes through
@@ -3165,7 +3165,7 @@ mod tests {
 		fs::set_permissions(&entries, Permissions::from_mode(0o500)).expect("read-only");
 		let refused = smol::block_on(signing.remove_signer(&signers, &listed[0]));
 		fs::set_permissions(&entries, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert_eq!(refused, Err(GitError::Journal(JournalError::Write(ErrorKind::PermissionDenied))));
+		assert_eq!(refused, Err(Failure::Journal(JournalError::Write(ErrorKind::PermissionDenied))));
 		assert_eq!(signers.content(), start);
 	}
 
@@ -3179,7 +3179,7 @@ mod tests {
 		// in an editor the line got an option
 		let edited = format!("one@example.invalid namespaces=\"git\" {key}\n");
 		fs::write(signers.file(), &edited).expect("written");
-		assert_eq!(smol::block_on(signing.remove_signer(&signers, &listed[0])), Err(GitError::NoSuchSigner));
+		assert_eq!(smol::block_on(signing.remove_signer(&signers, &listed[0])), Err(Failure::NoSuchSigner));
 		assert_eq!(signers.content(), edited);
 		assert_eq!(sandbox.my_entries(), 0);
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::NothingToUndo));
@@ -3247,7 +3247,7 @@ mod tests {
 			let signers = removed(&sandbox, &start);
 			fs::write(signers.file(), &by_hand).expect("written");
 			let signing = sandbox.signing();
-			assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoStale(title.clone())));
+			assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoStale(title.clone())));
 			assert_eq!(signers.content(), by_hand);
 			assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::NothingToUndo));
 		}
@@ -3277,7 +3277,7 @@ mod tests {
 		// killed when the file was written, and before the app wrote down that it was
 		begin();
 		assert_eq!(signers.remove(&listed[0]), Ok(()));
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoInterrupted(String::from("Remove one"))));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoInterrupted(String::from("Remove one"))));
 		assert_eq!(signers.content(), "");
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::NothingToUndo));
 	}
@@ -3310,7 +3310,7 @@ mod tests {
 		let line = "export PATH=/planted";
 		let begun = journal.begin(Kind::Deleted, String::from("Remove"), signers.counted(line, Some(0)));
 		journal.finish(begun.expect("written"), signers.counted(line, None)).expect("written");
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::Journal(JournalError::Damaged)));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::Journal(JournalError::Damaged)));
 		assert_eq!(signers.content(), "# nobody yet\n");
 	}
 
@@ -3323,7 +3323,7 @@ mod tests {
 		let line = format!("* cert-authority {}", KeyText::SAMPLE);
 		let begun = journal.begin(Kind::Deleted, String::from("Stage file"), signers.counted(&line, Some(0)));
 		journal.finish(begun.expect("written"), signers.counted(&line, None)).expect("written");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::Journal(JournalError::Damaged)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::Journal(JournalError::Damaged)));
 		assert_eq!(signers.content(), "# nobody yet\n");
 	}
 
@@ -3337,7 +3337,7 @@ mod tests {
 		// a setting can name anything as the file
 		let pipe = Command::new("mkfifo").arg(&file).status();
 		assert!(pipe.expect("mkfifo runs").success());
-		let no_file = Err(GitError::FileUnreadable(ErrorKind::InvalidInput));
+		let no_file = Err(Failure::FileUnreadable(ErrorKind::InvalidInput));
 		assert_eq!(signers.list(), no_file.clone().map(|()| Vec::new()));
 		assert_eq!(signers.add("one@example.invalid", &key), no_file.clone());
 		fs::remove_file(&file).expect("removed");
@@ -3348,7 +3348,7 @@ mod tests {
 		}
 		let huge = fs::File::create(&file).expect("created");
 		huge.set_len(WholeFile::LARGEST + 1).expect("a file of holes");
-		assert_eq!(signers.add("one@example.invalid", &key), Err(GitError::TooLargeToShow));
+		assert_eq!(signers.add("one@example.invalid", &key), Err(Failure::TooLargeToShow));
 		assert_eq!(fs::metadata(&file).expect("there").len(), WholeFile::LARGEST + 1);
 	}
 
@@ -3767,7 +3767,7 @@ mod tests {
 			"v1",
 		] {
 			let words = [commit.clone(), String::from(word)];
-			assert_eq!(smol::block_on(sandbox.open(&folder).signatures(&words)), Err(GitError::NoSuchCommit), "{word:?}");
+			assert_eq!(smol::block_on(sandbox.open(&folder).signatures(&words)), Err(Failure::NoSuchCommit), "{word:?}");
 		}
 		assert_eq!(sandbox.logged("git log"), 0, "what is no commit reached the check");
 		// a short hash or a name for a commit is answered under the whole hash, which is all the check is given
@@ -3808,14 +3808,14 @@ mod tests {
 				Some(signature) => {
 					assert_eq!(answer, Ok(vec![(String::from("abc123"), signature)]), "{check}");
 				}
-				None => assert!(matches!(answer, Err(GitError::Refused(_))), "{check}: {answer:?}"),
+				None => assert!(matches!(answer, Err(Failure::Refused(_))), "{check}: {answer:?}"),
 			}
 		}
 		// and a check whose end could not be written into the activity log counts for nothing
 		let sandbox = git("cd \"$(dirname \"$0\")\" && rm -f log/* && chmod 500 log && printf 'abc123\\000G\\000\\000\\n'");
 		let answer = asked(&sandbox);
 		fs::set_permissions(sandbox.root().join("log"), Permissions::from_mode(0o700)).expect("writable again for cleanup");
-		assert!(matches!(answer, Err(GitError::Unlogged(_))), "{answer:?}");
+		assert!(matches!(answer, Err(Failure::Unlogged(_))), "{answer:?}");
 	}
 
 	#[test]
@@ -3831,7 +3831,7 @@ mod tests {
 		sandbox.set(&folder, "gpg.ssh.program", &planted);
 		sandbox.set(&folder, "gpg.ssh.allowedSignersFile", "/dev/null");
 		let answer = smol::block_on(sandbox.open(&folder).signatures(&[signed]));
-		assert!(matches!(answer, Err(GitError::NamesPrograms(_))), "{answer:?}");
+		assert!(matches!(answer, Err(Failure::NamesPrograms(_))), "{answer:?}");
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 	}
 
@@ -3911,11 +3911,11 @@ mod tests {
 			String::from("ssh-ed25519"),
 			format!("{line}\n{line}"),
 		] {
-			assert_eq!(pasted(&secret), Err(GitError::NotAPublicKey));
+			assert_eq!(pasted(&secret), Err(Failure::NotAPublicKey));
 		}
 		assert_eq!(sandbox.entries().len(), runs);
 		// bytes that only look like a key are for openssh to refuse
-		assert_eq!(pasted("ssh-ed25519 AAAAnonsense friend"), Err(GitError::NotAPublicKey));
+		assert_eq!(pasted("ssh-ed25519 AAAAnonsense friend"), Err(Failure::NotAPublicKey));
 	}
 
 	#[test]
@@ -4190,7 +4190,7 @@ mod tests {
 		// both files in one paste, as a field of one line leaves it, would end up in the list of signers
 		let both = format!("{line}{private}").replace('\n', " ");
 		let pasted = smol::block_on(sandbox.signing().pasted_key(&both));
-		assert_eq!(pasted, Err(GitError::NotAPublicKey));
+		assert_eq!(pasted, Err(Failure::NotAPublicKey));
 	}
 
 	#[test]
@@ -4224,10 +4224,10 @@ mod tests {
 		};
 		let switched = sandbox.settings_of_mine();
 		let undo = |id: u64| smol::block_on(signing.undo(Some(id)));
-		assert_eq!(undo(older), Err(GitError::NotTheLastAction));
+		assert_eq!(undo(older), Err(Failure::NotTheLastAction));
 		assert_eq!(sandbox.settings_of_mine(), switched);
 		assert_eq!(undo(newest), Ok(Done::Undone(String::from("Stop signing tags"))));
-		assert_eq!(undo(newest), Err(GitError::NotTheLastAction));
+		assert_eq!(undo(newest), Err(Failure::NotTheLastAction));
 		assert_eq!(sandbox.settings_of_mine(), chosen);
 	}
 

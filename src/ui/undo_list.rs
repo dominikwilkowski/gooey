@@ -11,9 +11,10 @@ use {
 		sticky::StickyHeading,
 	},
 	crate::{
-		git::{Action, Back, Done, GitError, Past},
+		git::{Action, Back, Done, Past},
 		settings::{Settings, SettingsFile},
 		undo::Journal,
+		vcs::Failure,
 	},
 	gpui::{
 		AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Global, IntoElement,
@@ -76,13 +77,13 @@ enum Row {
 pub struct UndoWindow {
 	session: Option<WeakEntity<Session>>,
 	/// nothing until it was read
-	past: Option<Result<Vec<Past>, GitError>>,
+	past: Option<Result<Vec<Past>, Failure>>,
 	rows: Vec<Row>,
 	selected: Option<u64>,
 	open: BTreeSet<u64>,
 	/// the undo that i asked for here last, and how it went
 	asked: Option<u64>,
-	outcome: Option<Result<Done, GitError>>,
+	outcome: Option<Result<Done, Failure>>,
 	scroll: UniformListScrollHandle,
 	focus: FocusHandle,
 	_reading: Task<()>,

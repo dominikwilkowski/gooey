@@ -1,7 +1,5 @@
 use {
-	super::{
-		Allowed, Commit, Done, Field, FileStatus, GitError, IndexEntry, IndexPath, Repository, Unreadable, Warnings,
-	},
+	super::{Allowed, Commit, Done, Failure, Field, FileStatus, IndexEntry, IndexPath, Repository, Unreadable, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		undo::{Entry, Journal, JournalError, Kind, SectionSetting, State},
@@ -144,10 +142,10 @@ impl Worktree {
 
 impl Repository {
 	/// every working tree of the repository, the one that was opened included
-	pub async fn worktrees(&self) -> Result<Vec<Worktree>, GitError> {
+	pub async fn worktrees(&self) -> Result<Vec<Worktree>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, &Worktree::LIST);
 		let output = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
-		let mut trees = Worktree::parse(&output).ok_or(GitError::Unreadable(Unreadable::Worktrees))?;
+		let mut trees = Worktree::parse(&output).ok_or(Failure::Unreadable(Unreadable::Worktrees))?;
 		// git lists the working tree that a submodule was made with under its git directory, which only names the
 		// folder with the files
 		if let Some(main) = trees.first_mut().filter(|main| !main.is_bare)
@@ -165,7 +163,7 @@ impl Repository {
 
 	/// every working tree of a repository that has more than one, and none of any other, which the disk alone tells
 	/// so that most repositories cost no command
-	pub async fn several_worktrees(&self) -> Result<Vec<Worktree>, GitError> {
+	pub async fn several_worktrees(&self) -> Result<Vec<Worktree>, Failure> {
 		match Self::holds_anything(&self.shared_directory().await?.join("worktrees"))? {
 			true => self.worktrees().await,
 			false => Ok(Vec::new()),
@@ -174,7 +172,7 @@ impl Repository {
 
 	/// what removing the working tree in a folder would take along, for the warning that names it before
 	/// anybody agrees to it
-	pub async fn at_stake(&self, folder: &Path) -> Result<AtStake, GitError> {
+	pub async fn at_stake(&self, folder: &Path) -> Result<AtStake, Failure> {
 		let tree = self.removable(folder).await?;
 		let (stake, _) = self.stake_of(&tree).await?;
 		Ok(stake)
@@ -182,7 +180,7 @@ impl Repository {
 
 	/// adds a working tree in a new folder, for a branch that is there or for one that is made for it
 	/// git is never told to force it, so a branch that is checked out somewhere stays where it is
-	pub(super) async fn create_worktree(&self, new: &NewWorktree) -> Result<Done, GitError> {
+	pub(super) async fn create_worktree(&self, new: &NewWorktree) -> Result<Done, Failure> {
 		let folder = Self::new_folder(&new.folder).await?;
 		let (reference, made_at, add) = match &new.branch {
 			TreeBranch::Existing(name) => {
@@ -190,7 +188,7 @@ impl Repository {
 				let mut listed = self.listed().await?.into_iter();
 				// git would take a word that is no branch for a commit, and check that out without a branch
 				let Some(branch) = listed.find(|branch| branch.name == reference) else {
-					return Err(GitError::NoSuchReference);
+					return Err(Failure::NoSuchReference);
 				};
 				// git lists a working tree under the branch that a pointer leads to
 				let reference = if branch.points_at.is_empty() { reference } else { branch.points_at };
@@ -234,12 +232,12 @@ impl Repository {
 	}
 
 	/// removes the working tree in a folder, if what it holds is exactly what i agreed to lose with it
-	pub(super) async fn remove_worktree(&self, folder: &Path, agreed: &AtStake) -> Result<Done, GitError> {
+	pub(super) async fn remove_worktree(&self, folder: &Path, agreed: &AtStake) -> Result<Done, Failure> {
 		let tree = self.removable(folder).await?;
 		// read again at the last moment, because a file can have been written since the warning was shown
 		let (stake, journal) = self.stake_of(&tree).await?;
 		if stake != *agreed {
-			return Err(GitError::NotAsAgreed);
+			return Err(Failure::NotAsAgreed);
 		}
 		// what its undo entries keep alive is held by references of the repository, which stay when the journal
 		// goes, also those of entries that are too old to be anything to lose
@@ -280,12 +278,12 @@ impl Repository {
 
 	/// the working tree in a folder as it is now, in the form the undo journal compares, with the branch that
 	/// an action is about while no working tree stands there
-	pub(super) async fn tree_at(&self, folder: &[u8], branch: &Option<Vec<u8>>) -> Result<State, GitError> {
+	pub(super) async fn tree_at(&self, folder: &[u8], branch: &Option<Vec<u8>>) -> Result<State, Failure> {
 		let mut trees = self.worktrees().await?.into_iter();
 		if let Some(tree) = trees.find(|tree| tree.path.as_os_str().as_bytes() == folder) {
 			let names = tree.branch.iter().map(Vec::as_slice).collect::<Vec<_>>();
 			let State::Branches(branches) = self.branches(&names).await? else {
-				return Err(GitError::Journal(JournalError::Damaged));
+				return Err(Failure::Journal(JournalError::Damaged));
 			};
 			let settings = branches.into_iter().flat_map(|branch| branch.settings);
 			// the one that holds the repository has no place there, and no action here adds or removes it
@@ -309,12 +307,12 @@ impl Repository {
 	}
 
 	/// takes back an action that added or removed a working tree
-	pub(super) async fn put_worktree_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_worktree_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::Worktree { is_there: was_there, .. }, State::Worktree { is_there: is_left, .. }) =
 			(&entry.before, after)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a working tree that got a commit, a lock, another branch or another setting of its branch since, or a
 		// folder that has a working tree again, would be lost or overwritten
@@ -328,7 +326,7 @@ impl Repository {
 			// git refused the removal after the lock was taken off, and the lock could not be put back
 			(Kind::Deleted, true, true) => return Err(stale()),
 			(Kind::Deleted, true, false) => self.add_worktree_again(entry).await?,
-			_ => return Err(GitError::Journal(JournalError::Damaged)),
+			_ => return Err(Failure::Journal(JournalError::Damaged)),
 		}
 		self.journal().retire(entry.id)?;
 		Ok(Done::Undone(entry.title.clone()))
@@ -337,7 +335,7 @@ impl Repository {
 	/// whether a working tree that an action added, and that is gone from its folder, was only moved
 	/// it still has its branch checked out, which the first one, that no move takes anywhere, can have by now, or git's
 	/// own folder for it is there, which was made while the action ran and stays where it is
-	pub(super) async fn stands_elsewhere(&self, entry: &Entry, branch: &Option<Vec<u8>>) -> Result<bool, GitError> {
+	pub(super) async fn stands_elsewhere(&self, entry: &Entry, branch: &Option<Vec<u8>>) -> Result<bool, Failure> {
 		let trees = self.worktrees().await?;
 		if trees.iter().skip(1).any(|tree| tree.branch == *branch) {
 			return Ok(true);
@@ -353,14 +351,14 @@ impl Repository {
 	}
 
 	/// removes the working tree that an action added, and deletes the branch that was made for it
-	async fn take_worktree_away(&self, entry: &Entry, left: &State) -> Result<(), GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	async fn take_worktree_away(&self, entry: &Entry, left: &State) -> Result<(), Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (
 			State::Worktree { path, branch, commit, .. },
 			State::Worktree { is_there, branch: branch_left, commit: commit_left, .. },
 		) = (&entry.before, left)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a hook can have checked out another branch there, which is not the one that was made
 		if branch_left != branch {
@@ -381,7 +379,7 @@ impl Repository {
 			// something else by now or is missing, because it may only have been moved
 			match self.at_stake(&folder).await {
 				Ok(stake) if stake == AtStake::default() => {}
-				Ok(_) | Err(GitError::HoldsSubmodules | GitError::HoldsWorkingTrees | GitError::NoSuchWorkingTree) => {
+				Ok(_) | Err(Failure::HoldsSubmodules | Failure::HoldsWorkingTrees | Failure::NoSuchWorkingTree) => {
 					return Err(stale());
 				}
 				Err(refusal) => return Err(refusal),
@@ -391,7 +389,7 @@ impl Repository {
 		}
 		if let Some((commit, reference)) = made {
 			let deleted = self.delete_made(entry, reference, commit).await;
-			let is_refused = matches!(&deleted, Err(refusal) if !matches!(refusal, GitError::UndoStale(_)));
+			let is_refused = matches!(&deleted, Err(refusal) if !matches!(refusal, Failure::UndoStale(_)));
 			if *is_there && is_refused && self.exact(reference).await?.is_some() {
 				// the working tree is gone, so nothing is left to try again, and git says why the branch stays
 				self.journal().retire(entry.id)?;
@@ -402,10 +400,10 @@ impl Repository {
 	}
 
 	/// adds the working tree that an action removed again, in its folder and with its branch and its lock
-	async fn add_worktree_again(&self, entry: &Entry) -> Result<(), GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	async fn add_worktree_again(&self, entry: &Entry) -> Result<(), Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let State::Worktree { path, branch, commit, locked, draft, .. } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a working tree that had no commit yet can't be added again as it was
 		let Some(commit) = commit else {
@@ -418,14 +416,14 @@ impl Repository {
 		let logged = removals.map(|options| {
 			let removal = self.tree_command(options).operand(&folder)?;
 			let has_started = self.runner.log().has_started(&removal);
-			has_started.map_err(GitError::Unlogged)
+			has_started.map_err(Failure::Unlogged)
 		});
 		// one proof is enough, and a day that can't be read counts only where neither removal is found
 		if !logged.contains(&Ok(true)) {
 			for answer in logged {
 				answer?;
 			}
-			return Err(GitError::RemovalNotLogged(entry.title.clone()));
+			return Err(Failure::RemovalNotLogged(entry.title.clone()));
 		}
 		// what was checked out must still be here
 		if !self.holds(std::iter::once(commit)).await? {
@@ -437,7 +435,7 @@ impl Repository {
 			Err(error) if error.kind() == ErrorKind::NotFound => {}
 			// git forgets a working tree also where it can't delete all of its files
 			Ok(left) if left.created().is_ok_and(|made| made < removed_at) => {
-				return Err(GitError::LeftInTheWay(folder));
+				return Err(Failure::LeftInTheWay(folder));
 			}
 			_ => return Err(stale()),
 		}
@@ -473,7 +471,7 @@ impl Repository {
 
 	/// adds a working tree with a command that writes no files, and writes them the way git does it, once the
 	/// programs were asked about that its own settings name, which can hold for one branch or one folder alone
-	async fn add_tree(&self, add: Invocation, folder: &Path) -> Result<(), GitError> {
+	async fn add_tree(&self, add: Invocation, folder: &Path) -> Result<(), Failure> {
 		self.succeed(add).await?;
 		let filled = async {
 			let linked = self.linked(folder).await?;
@@ -504,37 +502,37 @@ impl Repository {
 	}
 
 	/// the working tree that git lists under a folder, if it is not the one that holds the repository
-	async fn removable(&self, folder: &Path) -> Result<Worktree, GitError> {
+	async fn removable(&self, folder: &Path) -> Result<Worktree, Failure> {
 		let trees = self.worktrees().await?;
 		// git lists the working tree that the repository was made with first, and that one holds the repository
 		if trees.first().is_some_and(|main| main.path == folder) {
-			return Err(GitError::MainWorkingTree);
+			return Err(Failure::MainWorkingTree);
 		}
 		let tree = trees.into_iter().find(|tree| tree.path == folder);
-		tree.ok_or(GitError::NoSuchWorkingTree)
+		tree.ok_or(Failure::NoSuchWorkingTree)
 	}
 
 	/// what a working tree holds that is in no commit or under no name, and what else stands against removing
 	/// it without a word, together with its undo journal, which lives in what git removes with it
-	async fn stake_of(&self, tree: &Worktree) -> Result<(AtStake, Journal), GitError> {
+	async fn stake_of(&self, tree: &Worktree) -> Result<(AtStake, Journal), Failure> {
 		let mut stake = AtStake { locked: tree.locked.clone(), ..AtStake::default() };
 		// git goes on listing a working tree under the path it was made with, in other letters than the disk has or
 		// through a link, so places are compared by what they are and not by how they are spelled
 		let real = |place: &Path| {
 			let real = place.canonicalize();
-			real.map_err(GitError::unreadable)
+			real.map_err(Failure::unreadable)
 		};
 		let kept = real(&self.kept_for(&tree.path).await?)?;
 		// the undo journal of the working tree that is open lives in what git removes with it
 		if kept == real(&self.git_directory)? {
-			return Err(GitError::OpenWorkingTree);
+			return Err(Failure::OpenWorkingTree);
 		}
 		match fs::symlink_metadata(&tree.path).await {
 			// a folder that is gone holds no files that could be looked at, while git still keeps the rest of the
 			// working tree and removes all of it
 			Err(error) if error.kind() == ErrorKind::NotFound => {
 				if Self::holds_anything(&kept.join("modules"))? {
-					return Err(GitError::HoldsSubmodules);
+					return Err(Failure::HoldsSubmodules);
 				}
 				// a commit that is checked out without a branch may be under no other name than this working tree
 				if let (None, Some(commit)) = (&tree.branch, &tree.commit) {
@@ -545,29 +543,29 @@ impl Repository {
 				stake.is_missing = true;
 				return Ok((stake, journal));
 			}
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 			Ok(_) => {}
 		}
 		let linked = self.linked(&tree.path).await?;
 		// what stands there can be a link to another working tree, or another repository, and what that holds is
 		// not what goes with this working tree
 		if kept != real(&linked.git_directory)? {
-			return Err(GitError::NoSuchWorkingTree);
+			return Err(Failure::NoSuchWorkingTree);
 		}
 		// git removes the whole folder, also what is locked or open in there
 		let around = real(&tree.path)?;
 		let trees = self.worktrees().await?;
 		let mut others = trees.iter().filter(|other| other.path != tree.path);
 		if others.any(|other| real(&other.path).is_ok_and(|other| other.starts_with(&around))) {
-			return Err(GitError::HoldsWorkingTrees);
+			return Err(Failure::HoldsWorkingTrees);
 		}
 		let read = |options: &[&'static str]| {
 			let asked = Invocation::git(Effect::Reads, &linked.folder, options);
 			Self::read(&linked.runner, asked, Warnings::SpoilTheAnswer)
 		};
-		let index = IndexPath::parse(&read(&IndexPath::LIST).await?).ok_or(GitError::Unreadable(Unreadable::Index))?;
+		let index = IndexPath::parse(&read(&IndexPath::LIST).await?).ok_or(Failure::Unreadable(Unreadable::Index))?;
 		if linked.holds_submodules(&index)? {
-			return Err(GitError::HoldsSubmodules);
+			return Err(Failure::HoldsSubmodules);
 		}
 		let ignored = Invocation::git(Effect::Reads, &linked.folder, &Worktree::IGNORED);
 		let ignored = linked.listed_names(ignored).await?;
@@ -605,7 +603,7 @@ impl Repository {
 
 	/// the folders among some and below them that hold a repository of their own, where one inside another goes with it
 	/// no link is followed, so this ends, and what goes away meanwhile is nothing to lose
-	fn repositories_in(top: &Path, mut unsearched: Vec<PathBuf>) -> Result<Vec<PathBuf>, GitError> {
+	fn repositories_in(top: &Path, mut unsearched: Vec<PathBuf>) -> Result<Vec<PathBuf>, Failure> {
 		let mut repositories = Vec::new();
 		unsearched.retain(|name| {
 			let found = top.join(name).symlink_metadata();
@@ -620,10 +618,10 @@ impl Repository {
 			}
 			let entries = match on_disk.read_dir() {
 				Err(error) if error.kind() == ErrorKind::NotFound => continue,
-				entries => entries.map_err(GitError::unreadable)?,
+				entries => entries.map_err(Failure::unreadable)?,
 			};
 			for entry in entries {
-				let entry = entry.map_err(GitError::unreadable)?;
+				let entry = entry.map_err(Failure::unreadable)?;
 				if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
 					unsearched.push(folder.join(entry.file_name()));
 				}
@@ -635,7 +633,7 @@ impl Repository {
 
 	/// the files that hold other bytes than git writes for them while git sees no change in them, beside the ones
 	/// that are named already
-	async fn changed_unseen(&self, index: &[IndexPath], named: &BTreeSet<&PathBuf>) -> Result<Vec<PathBuf>, GitError> {
+	async fn changed_unseen(&self, index: &[IndexPath], named: &BTreeSet<&PathBuf>) -> Result<Vec<PathBuf>, Failure> {
 		let mut files = Vec::new();
 		for path in index {
 			let file = Self::path(&path.path);
@@ -652,13 +650,13 @@ impl Repository {
 
 	/// where git keeps what belongs to the working tree in a folder alone, which no command of git says for a
 	/// working tree whose folder is gone
-	async fn kept_for(&self, folder: &Path) -> Result<PathBuf, GitError> {
+	async fn kept_for(&self, folder: &Path) -> Result<PathBuf, Failure> {
 		let shared = self.shared_directory().await?;
 		// every working tree that was added has a folder there, with a file that names the `.git` file of its own
 		// folder
 		let link = folder.join(".git");
-		for kept in shared.join("worktrees").read_dir().map_err(GitError::unreadable)? {
-			let kept = kept.map_err(GitError::unreadable)?.path();
+		for kept in shared.join("worktrees").read_dir().map_err(Failure::unreadable)? {
+			let kept = kept.map_err(Failure::unreadable)?.path();
 			let Ok(named) = fs::read(kept.join("gitdir")).await else {
 				continue;
 			};
@@ -678,15 +676,15 @@ impl Repository {
 			}
 		}
 		// what can't be found can't be looked at, and is not removed on the guess that it holds nothing
-		Err(GitError::Unreadable(Unreadable::Worktrees))
+		Err(Failure::Unreadable(Unreadable::Worktrees))
 	}
 
 	/// whether anything stands in a folder, which a folder that is not there says no to
-	fn holds_anything(folder: &Path) -> Result<bool, GitError> {
+	fn holds_anything(folder: &Path) -> Result<bool, Failure> {
 		match folder.read_dir() {
 			Ok(mut names) => Ok(names.next().is_some()),
 			Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
-			Err(error) => Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => Err(Failure::FileUnreadable(error.kind())),
 		}
 	}
 
@@ -694,7 +692,7 @@ impl Repository {
 	/// another repository between tracked files, which can have commits and changes that are nowhere else
 	/// git refuses to remove a working tree with a submodule that was set up, but only while it is not told that
 	/// changed files can go
-	fn holds_submodules(&self, index: &[IndexPath]) -> Result<bool, GitError> {
+	fn holds_submodules(&self, index: &[IndexPath]) -> Result<bool, Failure> {
 		// the repository of a submodule stays with the working tree when the submodule leaves the index
 		if Self::holds_anything(&self.git_directory.join("modules"))? {
 			return Ok(true);
@@ -719,7 +717,7 @@ impl Repository {
 
 	/// whether a working tree has other settings of its own than this one, or leaves out other files
 	/// git copies both from here when it adds the working tree again, and nothing keeps those that were there
-	async fn differs_in_settings(&self, linked: &Self) -> Result<bool, GitError> {
+	async fn differs_in_settings(&self, linked: &Self) -> Result<bool, Failure> {
 		if linked.kept("config.worktree").await? != self.kept("config.worktree").await? {
 			return Ok(true);
 		}
@@ -731,10 +729,10 @@ impl Repository {
 	/// a working tree of this repository as a repository of its own, for which the programs count as allowed
 	/// that were allowed here, beside those that were allowed for its own folder
 	/// git is run in its folder, so its own settings are asked about first
-	pub(super) async fn linked(&self, folder: &Path) -> Result<Self, GitError> {
+	pub(super) async fn linked(&self, folder: &Path) -> Result<Self, Failure> {
 		// a folder without this file is no working tree, whatever stands there by now
 		if fs::symlink_metadata(folder.join(".git")).await.is_err() {
-			return Err(GitError::NoSuchWorkingTree);
+			return Err(Failure::NoSuchWorkingTree);
 		}
 		// the settings of the repository are one file for all its working trees
 		let shared = Allowed { folder: folder.to_path_buf(), programs: self.allowed_here() };
@@ -744,24 +742,24 @@ impl Repository {
 
 	/// the folder of a new working tree under its real name, which must not be there yet, inside a folder
 	/// that is
-	async fn new_folder(folder: &Path) -> Result<PathBuf, GitError> {
+	async fn new_folder(folder: &Path) -> Result<PathBuf, Failure> {
 		let (true, Some(around), Some(name)) = (folder.is_absolute(), folder.parent(), folder.file_name()) else {
-			return Err(GitError::NotANewFolder);
+			return Err(Failure::NotANewFolder);
 		};
 		// git lists a working tree by its real path, and the undo journal finds it by that
 		let around = match fs::canonicalize(around).await {
 			Ok(around) => around,
 			Err(error) if error.kind() == ErrorKind::NotFound => {
-				return Err(GitError::NotANewFolder);
+				return Err(Failure::NotANewFolder);
 			}
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 		};
 		let folder = around.join(name);
 		match fs::symlink_metadata(&folder).await {
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(folder),
-			Err(error) => Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => Err(Failure::FileUnreadable(error.kind())),
 			// git would take a folder that is empty, and a link would lead to another place
-			Ok(_) => Err(GitError::NotANewFolder),
+			Ok(_) => Err(Failure::NotANewFolder),
 		}
 	}
 
@@ -783,7 +781,7 @@ mod tests {
 		super::{AtStake, NewWorktree, TreeBranch, Worktree},
 		crate::{
 			command::{Effect, Invocation, LogError},
-			git::{Action, Allowed, Change, Conflict, Done, FileState, FileStatus, GitError, Repository, Unreadable, Upto},
+			git::{Action, Allowed, Change, Conflict, Done, Failure, FileState, FileStatus, Repository, Unreadable, Upto},
 			sandbox::{Random, Sandbox},
 			undo::{Journal, JournalError, Kind, State},
 		},
@@ -842,7 +840,7 @@ mod tests {
 			Action::RemoveWorktree(tree.to_path_buf(), agreed.clone())
 		}
 
-		fn at_stake(&self, folder: &Path, tree: &Path) -> Result<AtStake, GitError> {
+		fn at_stake(&self, folder: &Path, tree: &Path) -> Result<AtStake, Failure> {
 			smol::block_on(self.open(folder).at_stake(tree))
 		}
 
@@ -1069,12 +1067,12 @@ mod tests {
 		let start = sandbox.trees_and_branches(&folder);
 		for branch in [TreeBranch::existing("other"), TreeBranch::new("topic", "refs/heads/other", true)] {
 			let refused = sandbox.apply(&folder, Sandbox::new_tree(&tree, branch));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.trees_and_branches(&folder), start);
 			assert_eq!(sandbox.undoable(&folder), Ok(None));
 			assert!(Sandbox::is_gone(&tree));
 		}
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NoSuchWorkingTree));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::NoSuchWorkingTree));
 	}
 
 	#[test]
@@ -1112,11 +1110,7 @@ mod tests {
 			PathBuf::new(),
 		] {
 			for branch in [TreeBranch::existing("other"), TreeBranch::new("topic", "refs/heads/other", false)] {
-				assert_eq!(
-					sandbox.apply(&folder, Sandbox::new_tree(&place, branch)),
-					Err(GitError::NotANewFolder),
-					"{place:?}"
-				);
+				assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&place, branch)), Err(Failure::NotANewFolder), "{place:?}");
 				assert_eq!(sandbox.trees_and_branches(&folder), start, "{place:?}");
 			}
 		}
@@ -1142,7 +1136,7 @@ mod tests {
 		let start = sandbox.trees_and_branches(&folder);
 		for branch in [TreeBranch::existing("other"), TreeBranch::new("topic", "refs/heads/main", false)] {
 			let refused = sandbox.apply(&folder, Sandbox::new_tree(&gone, branch));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.trees_and_branches(&folder), start);
 			assert_eq!(sandbox.undoable(&folder), Ok(None));
 			assert!(Sandbox::is_gone(&gone));
@@ -1171,7 +1165,7 @@ mod tests {
 		// checked out here and in another working tree, where git is never told to force it
 		for name in ["main", "elsewhere"] {
 			let refused = add(TreeBranch::existing(name));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{name}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{name}: {refused:?}");
 		}
 		for name in [
 			"",
@@ -1189,7 +1183,7 @@ mod tests {
 			"other ",
 			"nothing of that name",
 		] {
-			assert_eq!(add(TreeBranch::existing(name)), Err(GitError::NoSuchReference), "{name:?}");
+			assert_eq!(add(TreeBranch::existing(name)), Err(Failure::NoSuchReference), "{name:?}");
 		}
 		for name in ["other", "OTHER", "main", "-x", "--force", "", "a b", "a..b", "@{-1}", "@", "x.lock", "HEAD"] {
 			for tracks in [false, true] {
@@ -1203,7 +1197,7 @@ mod tests {
 		}
 		// a tag is nothing that a branch could follow
 		let refused = add(TreeBranch::new("topic", "v1", true));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
 
@@ -1213,9 +1207,9 @@ mod tests {
 		let folder = sandbox.repository("no commit");
 		let tree = sandbox.root().join("tree");
 		let add = |branch: TreeBranch| sandbox.apply(&folder, Sandbox::new_tree(&tree, branch));
-		assert_eq!(add(TreeBranch::existing("main")), Err(GitError::NoSuchReference));
+		assert_eq!(add(TreeBranch::existing("main")), Err(Failure::NoSuchReference));
 		for start_at in ["HEAD", "refs/heads/main"] {
-			assert_eq!(add(TreeBranch::new("topic", start_at, false)), Err(GitError::NoSuchCommit), "{start_at}");
+			assert_eq!(add(TreeBranch::new("topic", start_at, false)), Err(Failure::NoSuchCommit), "{start_at}");
 		}
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.worktrees(&folder).len(), 1);
@@ -1235,7 +1229,7 @@ mod tests {
 		let branch = TreeBranch::new("topic", "refs/heads/other", false);
 		let refused = sandbox.apply(&folder, Sandbox::new_tree(&closed.join("tree"), branch));
 		fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1254,7 +1248,7 @@ mod tests {
 		let created = sandbox.apply(&folder, Sandbox::new_tree(&tree, branch));
 		assert_eq!(sandbox.text(&tree, &["symbolic-ref", "HEAD"]), "refs/heads/other", "{created:?}");
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 	}
 
@@ -1270,7 +1264,7 @@ mod tests {
 		let created = sandbox.apply(&folder, Sandbox::new_tree(&tree, branch));
 		assert!(ran.exists(), "a hook is never skipped: {created:?}");
 		// git made the working tree and then ended with the failure of the hook, which is what the app says too
-		assert!(matches!(created, Err(GitError::Refused(_))), "{created:?}");
+		assert!(matches!(created, Err(Failure::Refused(_))), "{created:?}");
 		assert_eq!(fs::read(tree.join("file")).expect("checked out"), b"2\n", "{created:?}");
 		fs::remove_file(folder.join(".git/hooks/post-checkout")).expect("the test's own hook");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
@@ -1339,7 +1333,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add worktree tree"))),
+				Err(Failure::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left, "{since}");
@@ -1361,7 +1355,7 @@ mod tests {
 			sandbox.cut_off(&folder, removal);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoInterrupted(String::from("Remove worktree tree"))),
+				Err(Failure::UndoInterrupted(String::from("Remove worktree tree"))),
 				"{gone}"
 			);
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{gone}");
@@ -1383,7 +1377,7 @@ mod tests {
 		assert!(tree.join("file").exists() && !tree.join("made").exists());
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Remove worktree tree")))
+			Err(Failure::UndoInterrupted(String::from("Remove worktree tree")))
 		);
 	}
 
@@ -1405,7 +1399,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&moved));
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add worktree tree"))),
+				Err(Failure::UndoStale(String::from("Add worktree tree"))),
 				"{since:?}"
 			);
 			let now = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&moved));
@@ -1434,14 +1428,14 @@ mod tests {
 		journal.begin(Kind::Created, create.clone(), now(Some("topic"))).expect("written");
 		sandbox.added_tree(&folder, "tree", &["worktree", "add", "--quiet", "-b", "topic"], "other");
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(create)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(create)));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 		// the app is killed after git removed a working tree
 		let remove = String::from("Remove worktree tree");
 		journal.begin(Kind::Deleted, remove.clone(), now(None)).expect("written");
 		sandbox.tree_git(&folder, &["worktree", "remove"], &tree);
 		let left = sandbox.trees_and_branches(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(remove)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(remove)));
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1470,11 +1464,11 @@ mod tests {
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder), sandbox.snapshot(&tree));
 		for (kind, before, after, refusal) in [
 			// the first working tree and its branch, as if the app had made them
-			(Kind::Created, gone(&folder, "main"), now(&folder, None), GitError::MainWorkingTree),
+			(Kind::Created, gone(&folder, "main"), now(&folder, None), Failure::MainWorkingTree),
 			// a working tree that is there, as if its removal had left it
-			(Kind::Deleted, gone(&tree, "other"), now(&tree, None), GitError::Journal(JournalError::Damaged)),
+			(Kind::Deleted, gone(&tree, "other"), now(&tree, None), Failure::Journal(JournalError::Damaged)),
 			// and one that was there before, as if the app had made it
-			(Kind::Created, now(&tree, None), now(&tree, None), GitError::Journal(JournalError::Damaged)),
+			(Kind::Created, now(&tree, None), now(&tree, None), Failure::Journal(JournalError::Damaged)),
 		] {
 			let planted = journal.begin(kind, String::from("Planted"), before).expect("written");
 			let id = planted.id;
@@ -1662,7 +1656,7 @@ mod tests {
 			// without my word, and with my word for something else
 			let something_else = AtStake { ignored: vec![PathBuf::from("something else")], ..expected.clone() };
 			for agreed in [AtStake::default(), something_else] {
-				assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::NotAsAgreed), "{work}");
+				assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(Failure::NotAsAgreed), "{work}");
 				assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left, "{work}");
 			}
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{work}");
@@ -1704,7 +1698,7 @@ mod tests {
 				_ => sandbox.tree_git(&folder, &["worktree", "lock"], &tree),
 			}
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &shown)), Err(GitError::NotAsAgreed), "{later}");
+			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &shown)), Err(Failure::NotAsAgreed), "{later}");
 			assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left, "{later}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{later}");
 		}
@@ -1721,12 +1715,12 @@ mod tests {
 		let everything = AtStake { files: vec![FileStatus::of("new", FileState::Untracked)], ..AtStake::default() };
 		for agreed in [AtStake::default(), everything] {
 			let first = Sandbox::removal(&folder, &agreed);
-			assert_eq!(sandbox.apply(&folder, first.clone()), Err(GitError::MainWorkingTree));
-			assert_eq!(smol::block_on(from_the_tree.apply(first)), Err(GitError::MainWorkingTree));
-			assert_eq!(smol::block_on(from_the_tree.apply(Sandbox::removal(&tree, &agreed))), Err(GitError::OpenWorkingTree));
+			assert_eq!(sandbox.apply(&folder, first.clone()), Err(Failure::MainWorkingTree));
+			assert_eq!(smol::block_on(from_the_tree.apply(first)), Err(Failure::MainWorkingTree));
+			assert_eq!(smol::block_on(from_the_tree.apply(Sandbox::removal(&tree, &agreed))), Err(Failure::OpenWorkingTree));
 		}
-		assert_eq!(sandbox.at_stake(&folder, &folder), Err(GitError::MainWorkingTree));
-		assert_eq!(smol::block_on(from_the_tree.at_stake(&tree)), Err(GitError::OpenWorkingTree));
+		assert_eq!(sandbox.at_stake(&folder, &folder), Err(Failure::MainWorkingTree));
+		assert_eq!(smol::block_on(from_the_tree.at_stake(&tree)), Err(Failure::OpenWorkingTree));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder), sandbox.snapshot(&tree)), left);
 	}
 
@@ -1753,10 +1747,10 @@ mod tests {
 			PathBuf::from("-x"),
 			PathBuf::new(),
 		] {
-			assert_eq!(sandbox.at_stake(&folder, &place), Err(GitError::NoSuchWorkingTree), "{place:?}");
+			assert_eq!(sandbox.at_stake(&folder, &place), Err(Failure::NoSuchWorkingTree), "{place:?}");
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::removal(&place, &AtStake::default())),
-				Err(GitError::NoSuchWorkingTree),
+				Err(Failure::NoSuchWorkingTree),
 				"{place:?}"
 			);
 		}
@@ -1775,7 +1769,7 @@ mod tests {
 		// nobody can look at files that are gone, and git removes more than it would forget
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(AtStake::gone()));
 		let left = sandbox.trees_and_branches(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::NotAsAgreed));
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		assert!(folder.join(".git/worktrees/tree/index").exists());
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1825,13 +1819,9 @@ mod tests {
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder), sandbox.snapshot(&stranger));
 		let mine = AtStake { files: vec![FileStatus::of("mine", FileState::Untracked)], ..AtStake::default() };
 		for tree in plain.iter().chain([&link, &stranger]) {
-			assert_eq!(sandbox.at_stake(&folder, tree), Err(GitError::NoSuchWorkingTree), "{tree:?}");
+			assert_eq!(sandbox.at_stake(&folder, tree), Err(Failure::NoSuchWorkingTree), "{tree:?}");
 			for agreed in [&AtStake::default(), &mine] {
-				assert_eq!(
-					sandbox.apply(&folder, Sandbox::removal(tree, agreed)),
-					Err(GitError::NoSuchWorkingTree),
-					"{tree:?}"
-				);
+				assert_eq!(sandbox.apply(&folder, Sandbox::removal(tree, agreed)), Err(Failure::NoSuchWorkingTree), "{tree:?}");
 				assert_eq!(fs::read(tree.join("mine")).expect("still there"), b"nowhere else\n", "{tree:?}");
 			}
 		}
@@ -1852,10 +1842,10 @@ mod tests {
 		fs::write(inner.join("file"), b"and a change on top of it\n").expect("written");
 		let left =
 			(sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree), sandbox.text(&inner, &["rev-parse", "HEAD"]));
-		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::HoldsSubmodules));
+		assert_eq!(sandbox.at_stake(&folder, &tree), Err(Failure::HoldsSubmodules));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::HoldsSubmodules));
 		// the app removes no such working tree, so the undo can't either, and says so once
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		assert_eq!(
 			(sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree), sandbox.text(&inner, &["rev-parse", "HEAD"])),
@@ -1895,11 +1885,11 @@ mod tests {
 			fs::write(tree.join("new"), b"nowhere else\n").expect("written");
 			let left =
 				(sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree), sandbox.text(&inner, &["rev-parse", "HEAD"]));
-			assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules), "{kept}");
+			assert_eq!(sandbox.at_stake(&folder, &tree), Err(Failure::HoldsSubmodules), "{kept}");
 			// my word for the files alone, which is all that a list of them would have named
 			let files = AtStake { files: would_be_shown, ..AtStake::default() };
 			for agreed in [AtStake::default(), files] {
-				assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::HoldsSubmodules), "{kept}");
+				assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(Failure::HoldsSubmodules), "{kept}");
 			}
 			assert_eq!(
 				(sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree), sandbox.text(&inner, &["rev-parse", "HEAD"])),
@@ -1940,7 +1930,7 @@ mod tests {
 		let agreed = AtStake { locked: Some(OsString::from("on a stick")), ..AtStake::default() };
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
 		let refused = sandbox.apply(&folder, Sandbox::removal(&tree, &agreed));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1970,7 +1960,7 @@ mod tests {
 			let left = sandbox.trees_and_branches(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Remove worktree tree"))),
+				Err(Failure::UndoStale(String::from("Remove worktree tree"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.trees_and_branches(&folder), left, "{since}");
@@ -2006,7 +1996,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "other"]);
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder));
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder)), left);
 		// and once the branch is free again, the working tree comes back on it
@@ -2039,7 +2029,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&tree, branch)), Ok(Done::Quietly));
 		sandbox.git(&folder, &["symbolic-ref", "refs/heads/alias", "refs/heads/topic"]);
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::PointerReference));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::PointerReference));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 	}
 
@@ -2081,7 +2071,7 @@ mod tests {
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Remove worktree tree")))
+			Err(Failure::UndoStale(String::from("Remove worktree tree")))
 		);
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage file"))));
@@ -2114,7 +2104,7 @@ mod tests {
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
 		assert_eq!(sandbox.runner().log().clear(Date::MAX), Ok(()));
-		let refusal = GitError::RemovalNotLogged(String::from("Remove worktree tree"));
+		let refusal = Failure::RemovalNotLogged(String::from("Remove worktree tree"));
 		let said = refusal.to_string();
 		assert!(!said.contains("changed"), "nothing has changed: {said}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(refusal));
@@ -2180,7 +2170,7 @@ mod tests {
 			cut_off["after"] = serde_json::Value::Null;
 			fs::write(&entry, cut_off.to_string()).expect("written");
 			let title = String::from("Remove worktree tree");
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(title)), "{is_seen}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(title)), "{is_seen}");
 		}
 	}
 
@@ -2200,7 +2190,7 @@ mod tests {
 		let unreadable = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o600);
 		let failure = LogError::Read(ErrorKind::PermissionDenied);
-		assert_eq!(unreadable, Err(GitError::Unlogged(failure)));
+		assert_eq!(unreadable, Err(Failure::Unlogged(failure)));
 		assert!(Sandbox::is_gone(&tree));
 		// nothing was given up, so the same undo brings the working tree back
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Remove worktree tree"))));
@@ -2223,7 +2213,7 @@ mod tests {
 		// a branch without a commit is nothing that git could check out again
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Remove worktree tree")))
+			Err(Failure::UndoStale(String::from("Remove worktree tree")))
 		);
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		assert!(Sandbox::is_gone(&tree));
@@ -2252,7 +2242,7 @@ mod tests {
 			let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&folder.join(".git/worktrees/tree")).files);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add worktree tree"))),
+				Err(Failure::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!(
@@ -2285,7 +2275,7 @@ mod tests {
 			let create = Sandbox::new_tree(&tree, branch);
 			let refused = smol::block_on(opened.apply(create.clone()));
 			assert!(!ran.exists(), "{condition}: ran before anybody was asked");
-			let Err(GitError::NamesPrograms(asked)) = refused else {
+			let Err(Failure::NamesPrograms(asked)) = refused else {
 				panic!("{condition}: the program needs permission: {refused:?}")
 			};
 			assert_eq!(asked.folder, tree, "{condition}");
@@ -2322,7 +2312,7 @@ mod tests {
 			let left = sandbox.trees_and_branches(&folder);
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			assert!(!ran.exists(), "{lock:?}: ran before anybody was asked");
-			let Err(GitError::NamesPrograms(asked)) = refused else {
+			let Err(Failure::NamesPrograms(asked)) = refused else {
 				panic!("{lock:?}: the program needs permission: {refused:?}")
 			};
 			assert_eq!(asked.folder, tree, "{lock:?}");
@@ -2371,13 +2361,13 @@ mod tests {
 		sandbox.git(&folder, &["config", "filter.broken.smudge", "false"]);
 		sandbox.git(&folder, &["config", "filter.broken.required", "true"]);
 		let asked = smol::block_on(Repository::open(&folder, Arc::clone(sandbox.runner()), &[]));
-		let Err(GitError::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
+		let Err(Failure::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
 		let allowed = sandbox.open_allowed(&folder, asked);
 		let start = sandbox.trees_and_branches(&folder);
 		let tree = sandbox.root().join("tree");
 		let branch = TreeBranch::new("topic", "refs/heads/other", false);
 		let refused = smol::block_on(allowed.apply(Sandbox::new_tree(&tree, branch)));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2397,12 +2387,12 @@ mod tests {
 		fs::write(tree.join(".gitattributes"), "file filter=planted\n").expect("written");
 		fs::write(tree.join("file"), b"changed, so that git has to run the filter\n").expect("written");
 		let asked = sandbox.at_stake(&folder, &tree);
-		let Err(GitError::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
+		let Err(Failure::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
 		assert_eq!(asked.folder, tree);
 		let settings = asked.programs.iter().map(|program| program.setting.as_str());
 		assert_eq!(settings.collect::<Vec<_>>(), ["filter.planted.clean"]);
 		let refused = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		assert!(tree.join("file").exists());
 		// my yes for the other working tree counts here, where the question came up, and for no other folder
@@ -2412,7 +2402,7 @@ mod tests {
 			smol::block_on(opened).expect("the first working tree names no program")
 		};
 		let elsewhere = open(Allowed { folder: sandbox.root().join("elsewhere"), ..asked.clone() });
-		assert_eq!(smol::block_on(elsewhere.at_stake(&tree)), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(smol::block_on(elsewhere.at_stake(&tree)), Err(Failure::NamesPrograms(asked.clone())));
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		let allowed = open(asked);
 		let changed = FileState::Changed { staged: None, unstaged: Some(Change::Modified) };
@@ -2435,7 +2425,7 @@ mod tests {
 		let tree = sandbox.added_tree(&folder, "tree", &["worktree", "add", "--quiet"], "other");
 		let open = |allowed: &[Allowed]| smol::block_on(Repository::open(&folder, Arc::clone(sandbox.runner()), allowed));
 		let asked = open(&[]);
-		let Err(GitError::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
+		let Err(Failure::NamesPrograms(asked)) = asked else { panic!("the program needs permission: {asked:?}") };
 		assert_eq!(asked.folder, folder);
 		let allowed = open(&[asked]).expect("what was allowed opens");
 		// the other working tree reads the same settings, and nothing in it names a program of its own
@@ -2454,8 +2444,8 @@ mod tests {
 		let shown = AtStake { undo_entries: vec![entry], ..AtStake::default() };
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown.clone()));
 		let left = (sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NotAsAgreed));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), left);
 		// so the working tree can still take its discard back
 		assert_eq!(
@@ -2480,7 +2470,7 @@ mod tests {
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown.clone()));
 		let left = sandbox.trees_and_branches(&folder);
 		for agreed in [AtStake::default(), AtStake::gone()] {
-			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::NotAsAgreed));
+			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(Failure::NotAsAgreed));
 			assert_eq!(sandbox.trees_and_branches(&folder), left);
 		}
 		let copy = format!(".git/worktrees/tree/gooey/undo/{entry:020}.copies/0");
@@ -2512,7 +2502,7 @@ mod tests {
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(named));
 		// and what the warning would not have named does not go with a yes to the rest
 		let unnamed = AtStake { undo_entries: vec![young], ..AtStake::gone() };
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &unnamed)), Err(GitError::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &unnamed)), Err(Failure::NotAsAgreed));
 		assert_eq!(sandbox.pins(&folder), pins);
 		// with the two weeks it is too old to be anything to lose, as it always was
 		sandbox.runner().keep_undo_for(day * 14);
@@ -2583,11 +2573,11 @@ mod tests {
 		// as the finder does it, or a disk that is taken away
 		fs::rename(&tree, sandbox.root().join("moved")).expect("moved");
 		let left = sandbox.trees_and_branches(&folder);
-		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
+		assert_eq!(sandbox.at_stake(&folder, &tree), Err(Failure::HoldsSubmodules));
 		for agreed in [AtStake::default(), AtStake::gone()] {
-			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::HoldsSubmodules));
+			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(Failure::HoldsSubmodules));
 		}
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		// the commit is checked out there without a branch, under no other name than this
 		let kept = folder.join(".git/worktrees/tree/modules/inner/HEAD");
@@ -2607,7 +2597,7 @@ mod tests {
 		fs::write(&names, named).expect("written");
 		assert_eq!(sandbox.worktrees(&folder)[1].path, tree);
 		let left = sandbox.trees_and_branches(&folder);
-		let unreadable = GitError::Unreadable(Unreadable::Worktrees);
+		let unreadable = Failure::Unreadable(Unreadable::Worktrees);
 		assert_eq!(sandbox.at_stake(&folder, &tree), Err(unreadable.clone()));
 		for agreed in [AtStake::default(), AtStake::gone()] {
 			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(unreadable.clone()));
@@ -2671,7 +2661,7 @@ mod tests {
 		let tree = sandbox.added_tree(&folder, "tree", &["worktree", "add", "--quiet"], "other");
 		let left = sandbox.trees_and_branches(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(fs::read(tree.join("written late")).expect("still there"), b"nowhere else\n");
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2690,11 +2680,11 @@ mod tests {
 		let files = sandbox.snapshot(&tree);
 		let agreed = AtStake { locked: Some(OsString::from("on a stick")), ..AtStake::default() };
 		let refused = sandbox.apply(&folder, Sandbox::removal(&tree, &agreed));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		let left = sandbox.trees_and_branches(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Remove worktree tree")))
+			Err(Failure::UndoStale(String::from("Remove worktree tree")))
 		);
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), (left, files));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage file"))));
@@ -2730,7 +2720,7 @@ mod tests {
 		let left = sandbox.trees_and_branches(&folder);
 		let only_the_newer = AtStake { commits: shown.commits[..1].to_vec(), ..AtStake::gone() };
 		for agreed in [AtStake::default(), AtStake::gone(), only_the_newer] {
-			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(GitError::NotAsAgreed));
+			assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &agreed)), Err(Failure::NotAsAgreed));
 			assert_eq!(sandbox.trees_and_branches(&folder), left);
 		}
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &shown));
@@ -2782,7 +2772,7 @@ mod tests {
 		symlink(&elsewhere, tree.join("vendor/link")).expect("a link");
 		let shown = sandbox.at_stake(&folder, &tree).expect("readable");
 		assert_eq!(shown.repositories, ["alone/", "vendor/deep/lib/"].map(PathBuf::from));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &before)), Err(GitError::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &before)), Err(Failure::NotAsAgreed));
 		assert!(tree.join("vendor/deep/lib/.git").exists());
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &shown));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
@@ -2829,7 +2819,7 @@ mod tests {
 			let left = sandbox.trees_and_branches(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add worktree tree"))),
+				Err(Failure::UndoStale(String::from("Add worktree tree"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.trees_and_branches(&folder), left, "{since}");
@@ -2850,7 +2840,7 @@ mod tests {
 		let lock = folder.join(".git/refs/heads/topic.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(Sandbox::is_gone(&tree));
 		assert_eq!(
 			sandbox.text(&folder, &["rev-parse", "refs/heads/topic"]),
@@ -2895,11 +2885,11 @@ mod tests {
 		let branch = TreeBranch::new("topic", "refs/heads/other", false);
 		let failed = sandbox.apply(&folder, Sandbox::new_tree(&closed.join("tree"), branch));
 		fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert!(matches!(failed, Err(GitError::Refused(_))), "{failed:?}");
+		assert!(matches!(failed, Err(Failure::Refused(_))), "{failed:?}");
 		let left = sandbox.trees_and_branches(&folder);
 		assert_ne!(left, start, "the hook keeps the branch");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.trees_and_branches(&folder), left);
 		fs::remove_file(folder.join(".git/hooks/reference-transaction")).expect("the test's own hook");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
@@ -2921,7 +2911,7 @@ mod tests {
 			"while read old new name; do case \"$name\" in refs/gooey/*) exit 1;; esac; done",
 		);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&tree)), made);
 		fs::remove_file(folder.join(".git/hooks/reference-transaction")).expect("the test's own hook");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
@@ -3033,9 +3023,9 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		assert_eq!(sandbox.apply(&folder, Sandbox::new_tree(&tree, TreeBranch::existing("with-inner"))), Ok(Done::Quietly));
 		fs::write(tree.join("inner/notes"), b"nowhere else\n").expect("written");
-		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::HoldsSubmodules));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.at_stake(&folder, &tree), Err(Failure::HoldsSubmodules));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::HoldsSubmodules));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(fs::read(tree.join("inner/notes")).expect("still there"), b"nowhere else\n");
 	}
 
@@ -3049,7 +3039,7 @@ mod tests {
 		fs::set_permissions(&inner, Permissions::from_mode(0o000)).expect("closed");
 		let shown = sandbox.at_stake(&folder, &tree);
 		fs::set_permissions(&inner, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert_eq!(shown, Err(GitError::FileUnreadable(ErrorKind::PermissionDenied)));
+		assert_eq!(shown, Err(Failure::FileUnreadable(ErrorKind::PermissionDenied)));
 	}
 
 	#[test]
@@ -3086,8 +3076,8 @@ mod tests {
 		sandbox.git(&nested, &["checkout", "--quiet", "-b", "empty"]);
 		sandbox.git(&nested, &["rm", "--quiet", "work"]);
 		sandbox.git(&nested, &["commit", "--quiet", "--message=without"]);
-		assert_eq!(sandbox.at_stake(&folder, &tree), Err(GitError::HoldsSubmodules));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::HoldsSubmodules));
+		assert_eq!(sandbox.at_stake(&folder, &tree), Err(Failure::HoldsSubmodules));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::HoldsSubmodules));
 		assert_eq!(sandbox.text(&nested, &["show", "main:work"]), "nowhere else");
 	}
 
@@ -3144,7 +3134,7 @@ mod tests {
 			if deleted {
 				fs::remove_dir_all(&tree).expect("removed");
 				assert_eq!(sandbox.at_stake(&folder, &tree), Ok(AtStake::gone()));
-				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)));
+				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)));
 			} else {
 				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(title)));
 			}
@@ -3170,7 +3160,7 @@ mod tests {
 		sandbox.git(&tree, &["config", "--worktree", "user.email", "work@example.com"]);
 		let shown = AtStake { has_own_settings: true, ..AtStake::default() };
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown.clone()));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::NotAsAgreed));
 		assert_eq!(sandbox.text(&tree, &["config", "--worktree", "user.email"]), "work@example.com");
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &shown));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
@@ -3206,7 +3196,7 @@ mod tests {
 			assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown.clone()), "sparse here: {sparse_here}");
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())),
-				Err(GitError::NotAsAgreed),
+				Err(Failure::NotAsAgreed),
 				"sparse here: {sparse_here}"
 			);
 			assert_eq!(sandbox.snapshot(&tree), left, "sparse here: {sparse_here}");
@@ -3264,18 +3254,18 @@ mod tests {
 				});
 			}
 			for repository in [&sandbox.open(&folder), &opened] {
-				assert_eq!(smol::block_on(repository.at_stake(&outer)), Err(GitError::HoldsWorkingTrees), "ignored: {ignored}");
+				assert_eq!(smol::block_on(repository.at_stake(&outer)), Err(Failure::HoldsWorkingTrees), "ignored: {ignored}");
 				for agreed in [&AtStake::default(), &named] {
 					assert_eq!(
 						smol::block_on(repository.apply(Sandbox::removal(&outer, agreed))),
-						Err(GitError::HoldsWorkingTrees),
+						Err(Failure::HoldsWorkingTrees),
 						"ignored: {ignored}"
 					);
 				}
 			}
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add worktree outer"))),
+				Err(Failure::UndoStale(String::from("Add worktree outer"))),
 				"ignored: {ignored}"
 			);
 			assert_eq!((sandbox.trees_and_branches(&folder), sandbox.snapshot(&inner)), left, "ignored: {ignored}");
@@ -3299,8 +3289,8 @@ mod tests {
 		assert_eq!(sandbox.worktrees(&folder)[2].path, inner);
 		fs::write(inner.join("file"), b"nowhere else\n").expect("written");
 		let named = AtStake { files: vec![FileStatus::of("inner/", FileState::Untracked)], ..AtStake::default() };
-		assert_eq!(sandbox.at_stake(&folder, &outer), Err(GitError::HoldsWorkingTrees));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&outer, &named)), Err(GitError::HoldsWorkingTrees));
+		assert_eq!(sandbox.at_stake(&folder, &outer), Err(Failure::HoldsWorkingTrees));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&outer, &named)), Err(Failure::HoldsWorkingTrees));
 		assert_eq!(fs::read(inner.join("file")).expect("still there"), b"nowhere else\n");
 	}
 
@@ -3318,7 +3308,7 @@ mod tests {
 		assert_eq!(sandbox.worktrees(&folder)[1].path, tree);
 		let opened = Repository::open(&tree, Arc::clone(sandbox.runner()), &[]);
 		let opened = smol::block_on(opened).expect("opens");
-		assert_eq!(smol::block_on(opened.at_stake(&tree)), Err(GitError::OpenWorkingTree));
+		assert_eq!(smol::block_on(opened.at_stake(&tree)), Err(Failure::OpenWorkingTree));
 		let start = sandbox.trees_and_branches(&folder);
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(AtStake::default()));
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
@@ -3378,7 +3368,7 @@ mod tests {
 				if by_hand {
 					fs::remove_dir_all(&real).expect("removed");
 					assert_eq!(sandbox.at_stake(&folder, &real), Ok(AtStake::gone()), "{asked:?}");
-					assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)), "{asked:?}");
+					assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)), "{asked:?}");
 					// the explicit removal is the way to forget it
 					let removed = sandbox.apply(&folder, Sandbox::removal(&real, &AtStake::gone()));
 					assert!(matches!(removed, Ok(Done::Deleted(_))), "{asked:?}: {removed:?}");
@@ -3465,7 +3455,7 @@ mod tests {
 		fs::write(&lock, b"").expect("written");
 		let shown = AtStake { is_in_progress: true, ..AtStake::default() };
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown));
-		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(GitError::NotAsAgreed));
+		assert_eq!(sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default())), Err(Failure::NotAsAgreed));
 		assert!(lock.exists());
 	}
 
@@ -3480,7 +3470,7 @@ mod tests {
 		let shown = AtStake { files: vec![FileStatus::of("new", FileState::Untracked)], ..AtStake::default() };
 		assert_eq!(sandbox.at_stake(&folder, &tree), Ok(shown));
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
-		assert_eq!(removed, Err(GitError::NotAsAgreed));
+		assert_eq!(removed, Err(Failure::NotAsAgreed));
 	}
 
 	#[test]
@@ -3522,7 +3512,7 @@ mod tests {
 			Some("output of a long night\n"),
 			"{undone:?}"
 		);
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Add worktree tree"))));
 	}
 
 	#[test]
@@ -3652,7 +3642,7 @@ mod tests {
 		mode(0o555);
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
 		mode(0o755);
-		assert!(matches!(removed, Err(GitError::Refused(_))), "{removed:?}");
+		assert!(matches!(removed, Err(Failure::Refused(_))), "{removed:?}");
 		let mut undone = vec![sandbox.apply(&folder, Action::Undo(None))];
 		if sandbox.worktrees(&folder).len() == 1 {
 			// the undo is refused because of what the removal itself left, so i delete that and ask again
@@ -3722,9 +3712,9 @@ mod tests {
 		fs::set_permissions(&closed, Permissions::from_mode(0o555)).expect("closed");
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &AtStake::default()));
 		fs::set_permissions(&closed, Permissions::from_mode(0o755)).expect("open again");
-		assert!(matches!(removed, Err(GitError::Refused(_))), "{removed:?}");
+		assert!(matches!(removed, Err(Failure::Refused(_))), "{removed:?}");
 		for _ in 0..2 {
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::LeftInTheWay(tree.clone())));
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::LeftInTheWay(tree.clone())));
 			assert!(closed.join("file").exists());
 		}
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Remove worktree tree"))));
@@ -3772,7 +3762,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		let create = Sandbox::new_tree(&tree, TreeBranch::new("topic", "refs/heads/other", false));
 		let created = sandbox.apply(&folder, create);
-		assert!(matches!(created, Err(GitError::Refused(_))), "{created:?}");
+		assert!(matches!(created, Err(Failure::Refused(_))), "{created:?}");
 		fs::remove_file(folder.join(".git/worktrees")).expect("the test's own file");
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
@@ -3810,7 +3800,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&folder, create), Ok(Done::Quietly));
 		fs::write(sandbox.root().join("armed"), b"").expect("written");
 		let first = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(first, Err(GitError::Refused(_))), "{first:?}");
+		assert!(matches!(first, Err(Failure::Refused(_))), "{first:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.trees_and_branches(&folder), start);
 	}
@@ -3824,7 +3814,7 @@ mod tests {
 		let tree = sandbox.root().join("tree");
 		let create = Sandbox::new_tree(&tree, TreeBranch::new("topic", "refs/heads/other", false));
 		assert_eq!(sandbox.apply(&folder, create), Ok(Done::Quietly));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Add worktree tree"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Add worktree tree"))));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
 
@@ -3878,7 +3868,7 @@ mod tests {
 		let nothing = Sandbox::draft("", "");
 		there().keep_draft(&nothing, &mine).expect("written");
 		let title = String::from("Add worktree tree");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)));
 		assert_eq!(there().draft(), mine);
 	}
 }

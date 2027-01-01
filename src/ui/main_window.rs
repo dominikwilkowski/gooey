@@ -45,10 +45,10 @@ use {
 	},
 	crate::{
 		command::{LogError, Runner},
-		git::{Action, Allowed, FetchFrom, GitError, PullFrom, Repository},
+		git::{Action, Allowed, FetchFrom, PullFrom, Repository},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
-		vcs::Status,
+		vcs::{Failure, Status},
 	},
 	branches::{BranchList, Line},
 	gpui::{
@@ -1776,7 +1776,7 @@ impl Render for MainWindow {
 				self.with_report(repositories.unwrap_or_else(|| div().into_any_element()), cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Loading)) => Self::message(String::from("Opening…"), cx).into_any_element(),
-			(Ok(_), Some(Loaded::Failed(GitError::NamesPrograms(asked)))) => {
+			(Ok(_), Some(Loaded::Failed(Failure::NamesPrograms(asked)))) => {
 				self.with_report(self.permission(asked, cx).into_any_element(), cx).into_any_element()
 			}
 			(Ok(_), Some(Loaded::Failed(error))) => {
@@ -1889,8 +1889,7 @@ mod tests {
 		crate::{
 			command::Standing,
 			git::{
-				Action, Allowed, Done, GitError, Hooks, MergeCommit, NamedProgram, NewBranch, PullFrom, PushTo, Repository,
-				SignOff,
+				Action, Allowed, Done, Hooks, MergeCommit, NamedProgram, NewBranch, PullFrom, PushTo, Repository, SignOff,
 			},
 			repository::{Folder, Move, Repositories},
 			sandbox::Sandbox,
@@ -1907,7 +1906,7 @@ mod tests {
 				repositories::Wanted,
 				session::{Finished, Refreshed},
 			},
-			vcs::{Head, Signature, Status},
+			vcs::{Failure, Head, Signature, Status},
 		},
 		gpui::{
 			AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
@@ -2049,7 +2048,7 @@ mod tests {
 		fn left_with_a_question(
 			main: &Entity<Self>,
 			shown: &Path,
-			refusal: Option<GitError>,
+			refusal: Option<Failure>,
 			cx: &mut VisualTestContext,
 		) -> (WeakEntity<Session>, channel::Sender<()>) {
 			let session = main.read_with(cx, |main, _| main.session().map(Entity::downgrade));
@@ -2107,14 +2106,14 @@ mod tests {
 		}
 
 		/// what git says to a commit that a hook turns down
-		fn refused(sandbox: &Sandbox, folder: &Path) -> GitError {
+		fn refused(sandbox: &Sandbox, folder: &Path) -> Failure {
 			Sandbox::with_hook(folder, "pre-commit", "exit 1");
 			fs::write(folder.join("file"), "2\n").expect("written");
 			sandbox.git(folder, &["add", "file"]);
 			let commit = Action::Commit(String::from("no"), SignOff::No, Hooks::Run);
 			let refused = sandbox.apply(folder, commit);
 			let refused = refused.expect_err("the hook says no");
-			assert!(refused.is_from_git(), "{refused:?}");
+			assert!(refused.is_from_tool(), "{refused:?}");
 			refused
 		}
 
@@ -2409,7 +2408,7 @@ mod tests {
 				}
 			});
 			MainWindow::until(&main, cx, |_, cx| session.read(cx).report.is_some());
-			let said = GitError::NotAsked(asked).to_string();
+			let said = Failure::NotAsked(asked).to_string();
 			let is_asked = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
 			let told = match goes_to {
 				"sheet" => {
@@ -2433,7 +2432,7 @@ mod tests {
 
 	#[test]
 	fn open_test_question_of_a_window_that_closed_while_a_commit_hangs_does_nothing_and_is_said_once() {
-		let had = |asked| format!("left: {}", GitError::NotAsked(asked));
+		let had = |asked| format!("left: {}", Failure::NotAsked(asked));
 		for (asked, is_stopped, told) in [
 			("Reset", false, vec![had("Reset")]),
 			("Rebase", false, vec![had("Rebase")]),
@@ -2618,7 +2617,7 @@ mod tests {
 			let mut app = TestAppContext::single();
 			let (main, mut cx) = MainWindow::opened(&sandbox, &left, &mut app);
 			let cx = &mut cx;
-			let told = refused.clone().unwrap_or(GitError::NotAsked("Fetch"));
+			let told = refused.clone().unwrap_or(Failure::NotAsked("Fetch"));
 			let (session, goes_on) = MainWindow::left_with_a_question(&main, &shown, refused, cx);
 			let to = sandbox.root().join("moved");
 			fs::rename(&left, &to).expect("moved");
@@ -4697,7 +4696,7 @@ mod tests {
 		fn asks_for(&self, cx: &App) -> Option<Allowed> {
 			match self.open.as_ref()? {
 				Loaded::Ready(open) => open.session.read(cx).asks_for().cloned(),
-				Loaded::Failed(GitError::NamesPrograms(asked)) => Some(asked.clone()),
+				Loaded::Failed(Failure::NamesPrograms(asked)) => Some(asked.clone()),
 				_ => None,
 			}
 		}
@@ -5046,7 +5045,7 @@ mod tests {
 		// the question is answered once, before there is any window
 		let runner = Arc::clone(sandbox.runner());
 		let asked = smol::block_on(Repository::open(&old, runner, &[]));
-		let Err(GitError::NamesPrograms(asked)) = asked else {
+		let Err(Failure::NamesPrograms(asked)) = asked else {
 			panic!("no question");
 		};
 		file.edit(|settings| settings.allowed.push(asked));

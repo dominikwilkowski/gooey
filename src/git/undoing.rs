@@ -1,6 +1,6 @@
 use {
 	super::{
-		AtStake, FetchFrom, Field, FileDiff, GitError, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit, LineId,
+		AtStake, Failure, FetchFrom, Field, FileDiff, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit, LineId,
 		MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, News, Overwrite, OwnCommits, PartialError, Past,
 		PatternFile, Place, PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch,
 		SignOff, Solution, StagedPath, Stash, StashedFile, Unreadable, Upto, Warnings, branches::OnDisk,
@@ -330,14 +330,14 @@ impl Display for Done {
 					"Applied, but some changes conflict. The files in conflict have both versions, and the stash stays in the list",
 				)?;
 				if !left.is_empty() {
-					write!(formatter, ". Git didn't restore {} because something's already there", GitError::named(left))?;
+					write!(formatter, ". Git didn't restore {} because something's already there", Failure::named(left))?;
 				}
 				if !skipped.is_empty() {
-					write!(formatter, ". Git also skipped {}", GitError::named(skipped))?;
+					write!(formatter, ". Git also skipped {}", Failure::named(skipped))?;
 				}
 				match &files[..] {
 					[] => Ok(()),
-					files => write!(formatter, ". Git overwrote {}. Undo brings the old content back", GitError::listed(files)),
+					files => write!(formatter, ". Git overwrote {}. Undo brings the old content back", Failure::listed(files)),
 				}
 			}
 			Self::StillTracked { files, .. } => match &files[..] {
@@ -355,7 +355,7 @@ impl Display for Done {
 			Self::WroteOver { entry, files } => write!(
 				formatter,
 				"Git overwrote {}. {}",
-				GitError::listed(files),
+				Failure::listed(files),
 				match entry {
 					Some(_) => "Undo brings the old content back",
 					None => "It takes more than one Undo in the Edit menu to bring the old content back",
@@ -400,13 +400,13 @@ impl Repository {
 
 	/// the one way in for everything that changes a repository: one change at a time, and none before the programs
 	/// that the repository names were allowed
-	pub async fn apply(&self, action: Action) -> Result<Done, GitError> {
+	pub async fn apply(&self, action: Action) -> Result<Done, Failure> {
 		// an undo in the middle of a commit would take back what that commit is about to hold
 		let _alone = match action {
 			// nobody waits for this one, so it is left out while something else goes on
 			Action::FetchInBackground => {
 				let journal = Journal::new(&self.shared_directory().await?);
-				journal.try_lock()?.ok_or(GitError::NotStarted)?
+				journal.try_lock()?.ok_or(Failure::NotStarted)?
 			}
 			_ => self.alone().await?,
 		};
@@ -421,7 +421,7 @@ impl Repository {
 				Ok(Done::AppliedWithConflicts { entry, files, left, skipped })
 			}
 			(Ok(_), Some((entry, files))) => Ok(Done::WroteOver { entry, files }),
-			(Err(refusal), Some((_, files))) => Err(GitError::WroteOver { refusal: Box::new(refusal), files }),
+			(Err(refusal), Some((_, files))) => Err(Failure::WroteOver { refusal: Box::new(refusal), files }),
 			(result, None) => result,
 		}
 	}
@@ -429,7 +429,7 @@ impl Repository {
 	/// the lock that keeps two changes of the repository apart, held for as long as the returned file is open
 	/// it is a file in the git directory, so it also holds for another window and a second app, and it is the git
 	/// directory that every working tree of the repository shares, as they share its branches and stashes
-	pub(super) async fn alone(&self) -> Result<File, GitError> {
+	pub(super) async fn alone(&self) -> Result<File, Failure> {
 		let journal = Journal::new(&self.shared_directory().await?);
 		Ok(smol::unblock(move || journal.lock()).await?)
 	}
@@ -460,7 +460,7 @@ impl Repository {
 	/// the change that an action asks for, as a chain of steps of its own
 	/// each kind of change is a long chain, and side by side they would not fit on the small stack of a thread
 	/// that runs changes in the background
-	fn carried_out(&self, action: Action) -> Pin<Box<dyn Future<Output = Result<Done, GitError>> + Send + '_>> {
+	fn carried_out(&self, action: Action) -> Pin<Box<dyn Future<Output = Result<Done, Failure>> + Send + '_>> {
 		match action {
 			Action::Stage(files) => Box::pin(async move { self.stage(&files).await.map(|()| Done::Quietly) }),
 			Action::StageUntracked(file, shown) => {
@@ -557,7 +557,7 @@ impl Repository {
 
 	/// an action with the words in it turned into what they stand for now
 	/// a word is a branch where one has that name, as for git, and otherwise the commit it stands for
-	async fn meant(&self, action: Action) -> Result<Action, GitError> {
+	async fn meant(&self, action: Action) -> Result<Action, Failure> {
 		Ok(match action {
 			Action::CheckOutRevision(typed) => match self.exact(&Self::reference_of(&typed)).await? {
 				Some(_) => Action::Switch(typed),
@@ -577,7 +577,7 @@ impl Repository {
 	/// each step is an action with an undo entry of its own, and a step that fails is the last one, so that the
 	/// stash stays where it is until its changes are back in the files
 	/// where they are to come back all of it is one change to me, so one undo takes back every step
-	async fn with_stash(&self, message: String, reapplies: bool, then: Action) -> Result<Done, GitError> {
+	async fn with_stash(&self, message: String, reapplies: bool, then: Action) -> Result<Done, Failure> {
 		// a word such as `stash@{0}` or `HEAD@{1}` means something else once there is one more stash
 		let then = self.meant(then).await?;
 		// where it has nothing to do, no step of the change has its name
@@ -599,13 +599,13 @@ impl Repository {
 			Ok(Done::Stashed(first)) => first,
 			Ok(_) => return self.carried_out(then).await,
 			// the changes are in the stash by then, and the change that they were put aside for never began
-			Err(GitError::NotRecorded(cause)) => {
-				return Err(GitError::StashKept { message, cause });
+			Err(Failure::NotRecorded(cause)) => {
+				return Err(Failure::StashKept { message, cause });
 			}
 			// git can fail once the stash is there, and so can the look at the programs that comes after it
 			Err(refusal) => {
 				return Err(match self.has_stashed_since(known).await {
-					true => GitError::StashKept { message, cause: Box::new(refusal) },
+					true => Failure::StashKept { message, cause: Box::new(refusal) },
 					false => refusal,
 				});
 			}
@@ -631,7 +631,7 @@ impl Repository {
 			}
 			// the files that just arrived can hold settings that name a program, and git compares content next
 			self.check_programs().await?;
-			let stash = stash.clone().ok_or(GitError::NoSuchStash)?;
+			let stash = stash.clone().ok_or(Failure::NoSuchStash)?;
 			self.re_apply(stash).await?;
 			done
 		};
@@ -646,13 +646,13 @@ impl Repository {
 		// the changes can be back in the files and the stash gone with that, and then nothing is kept in it
 		Err(match &stash {
 			Some(stash) if self.is_no_stash(stash).await => cause,
-			_ => GitError::StashKept { message, cause: Box::new(cause) },
+			_ => Failure::StashKept { message, cause: Box::new(cause) },
 		})
 	}
 
 	/// brings the changes of a stash back into the files, and deletes it once all of them are there as they were
 	/// what puts changes aside and brings them back is a long chain already, so this is kept off its stack
-	fn re_apply(&self, stash: String) -> Pin<Box<dyn Future<Output = Result<(), GitError>> + Send + '_>> {
+	fn re_apply(&self, stash: String) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + '_>> {
 		Box::pin(async move {
 			let [_, untracked] = self.written_by_stash(&stash).await?;
 			// git writes none of these, because something stands in their place
@@ -661,13 +661,13 @@ impl Repository {
 			match self.carried_out(apply).await {
 				// it is said before any conflict, because only the stash holds such a file and must not be deleted
 				Ok(Done::AppliedWithConflicts { left, skipped, .. }) if !(left.is_empty() && skipped.is_empty()) => {
-					Err(GitError::NotAllBack([left, skipped].concat()))
+					Err(Failure::NotAllBack([left, skipped].concat()))
 				}
-				Ok(Done::AppliedWithConflicts { .. }) => Err(GitError::BackInConflict),
-				Err(GitError::Refused(_)) if !left.is_empty() => {
+				Ok(Done::AppliedWithConflicts { .. }) => Err(Failure::BackInConflict),
+				Err(Failure::Refused(_)) if !left.is_empty() => {
 					// git can give up at the first one, and then those after it are not there either
 					left.extend(free.into_iter().filter(|path| !self.is_taken(path)));
-					Err(GitError::NotAllBack(left))
+					Err(Failure::NotAllBack(left))
 				}
 				back => back.map(drop),
 			}
@@ -700,7 +700,7 @@ impl Repository {
 		seen: Option<References>,
 		undoable: &Undoable,
 		stopped: &Receiver<()>,
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		let in_background = action.consequences().in_background;
 		// the actions that an undo is about, by which the journal can say how far it got
 		let undoes = match &action {
@@ -736,21 +736,21 @@ impl Repository {
 	/// what there is to say after i stopped a change, which can have put my changes aside by then
 	/// `aside` has the words for that and the stashes from before the change, because an older stash can have the
 	/// very same words, and only one that was not there yet holds these changes
-	pub async fn stopped(&self, aside: Option<(String, Vec<Stash>)>) -> GitError {
+	pub async fn stopped(&self, aside: Option<(String, Vec<Stash>)>) -> Failure {
 		let Some((message, before)) = aside else {
-			return GitError::Stopped;
+			return Failure::Stopped;
 		};
 		let stashes = self.stashes().await.unwrap_or_default();
 		let newest = stashes.first();
 		match newest.is_some_and(|newest| !before.contains(newest)) {
-			true => GitError::StashKept { message, cause: Box::new(GitError::Stopped) },
-			false => GitError::Stopped,
+			true => Failure::StashKept { message, cause: Box::new(Failure::Stopped) },
+			false => Failure::Stopped,
 		}
 	}
 
 	/// whether an action moves the files to another commit while something is not committed, also if that is only
 	/// a file that git doesn't track, which is when i am asked first whether to put the changes aside
-	pub async fn moves_changes(&self, action: &Action) -> Result<bool, GitError> {
+	pub async fn moves_changes(&self, action: &Action) -> Result<bool, Failure> {
 		let moves = match action {
 			Action::Switch(_) | Action::CheckOut(_) | Action::Pull(_) => true,
 			// what is no commit is refused at once, and putting changes aside for it would help nobody
@@ -776,7 +776,7 @@ impl Repository {
 
 	/// every action that can be taken back, the newest first, which is read without git and changes nothing
 	/// it reads every entry, so it is only for the window that lists them
-	pub fn past(&self) -> Result<Vec<Past>, GitError> {
+	pub fn past(&self) -> Result<Vec<Past>, Failure> {
 		Ok(Past::of(&self.journal())?)
 	}
 
@@ -786,7 +786,7 @@ impl Repository {
 	}
 
 	/// takes back the newest action, but only if the repository is still as that action left it
-	pub(super) async fn undo(&self, mut only: Option<u64>) -> Result<Done, GitError> {
+	pub(super) async fn undo(&self, mut only: Option<u64>) -> Result<Done, Failure> {
 		// an entry that is older than entries are kept is no longer one to undo
 		Box::pin(self.forget_expired()).await?;
 		// entries are read one by one, so a damaged old entry stands in the way only when its turn comes
@@ -796,16 +796,16 @@ impl Repository {
 			let now = match self.current(&entry.before).await {
 				// a link, a second name or a folder where a file of patterns was is a change like any other, and
 				// the entry must not stand in the way of the ones before it for as long as that stays there
-				Err(GitError::NoPlainPatternFile) => {
+				Err(Failure::NoPlainPatternFile) => {
 					if only.is_some_and(|only| only != id) {
-						return Err(GitError::NotTheLastAction);
+						return Err(Failure::NotTheLastAction);
 					}
 					self.journal().retire(id)?;
-					return Err(GitError::UndoStale(entry.title));
+					return Err(Failure::UndoStale(entry.title));
 				}
 				// what the files hold can't be named during a conflict, which is not about anything to discard
-				Err(GitError::NothingToSaveIn) if self.concludes_something().await? => {
-					return Err(GitError::OperationInProgress);
+				Err(Failure::NothingToSaveIn) if self.concludes_something().await? => {
+					return Err(Failure::OperationInProgress);
 				}
 				now => now?,
 			};
@@ -833,7 +833,7 @@ impl Repository {
 			}
 			// the undo button of a report means the action it reports and no other one
 			if only.is_some_and(|only| only != id) {
-				return Err(GitError::NotTheLastAction);
+				return Err(Failure::NotTheLastAction);
 			}
 			let undone = match &entry.part_of {
 				Some(whole) => Box::pin(self.undo_whole(whole, &entry, &now)).await?,
@@ -842,7 +842,7 @@ impl Repository {
 			// what the steps before in the same rebase wrote over comes back with it
 			let given_back = self.give_back_from(entry.goes_on_from).await;
 			// by then the branch is back, which the refusal alone would not say
-			given_back.map_err(|refusal| GitError::UndoneUpTo {
+			given_back.map_err(|refusal| Failure::UndoneUpTo {
 				actions: 1,
 				last: String::from(entry.name()),
 				here_only: false,
@@ -851,7 +851,7 @@ impl Repository {
 			return Ok(undone);
 		}
 		match only {
-			Some(_) => Err(GitError::NotTheLastAction),
+			Some(_) => Err(Failure::NotTheLastAction),
 			None => Ok(Done::NothingToUndo),
 		}
 	}
@@ -904,9 +904,9 @@ impl Repository {
 	}
 
 	/// takes back the action of an entry, given the same part of the repository as it is now
-	pub(super) async fn undo_entry(&self, entry: &Entry, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn undo_entry(&self, entry: &Entry, now: &State) -> Result<Done, Failure> {
 		let Some(after) = &entry.after else {
-			let refusal = GitError::UndoInterrupted(entry.title.clone());
+			let refusal = Failure::UndoInterrupted(entry.title.clone());
 			return Err(self.given_up(entry, now, refusal).await?);
 		};
 		// before anything is compared or written, because a mark would be taken for a value
@@ -917,22 +917,22 @@ impl Repository {
 			return self.let_go(entry).await;
 		}
 		if self.is_solution_of_the_past(entry, after, now).await? {
-			let refusal = GitError::UndoStale(entry.title.clone());
+			let refusal = Failure::UndoStale(entry.title.clone());
 			return Err(self.given_up(entry, now, refusal).await?);
 		}
 		let refusal = match self.put_back(entry, after, now).await {
 			// no rebase has a say in what the settings are
-			Err(refusal @ GitError::DecidedElsewhere(_)) => refusal,
+			Err(refusal @ Failure::DecidedElsewhere(_)) => refusal,
 			// while a rebase, a merge or a pick waits, what is checked out is on its way, and only its end says what can
 			// never be undone again, but for what solved a conflict of a step that is over, which was refused above
 			// what solved a conflict, or left one, is a part of what waits, and its copies are named right away
 			// what the files hold can't be named during a conflict either
-			Err(GitError::UndoStale(_) | GitError::NothingToSaveIn)
+			Err(Failure::UndoStale(_) | Failure::NothingToSaveIn)
 				if self.waiting_rebase()?.is_some() || !Self::is_of_a_conflict(entry) && self.concludes_something().await? =>
 			{
-				return Err(GitError::OperationInProgress);
+				return Err(Failure::OperationInProgress);
 			}
-			Err(refusal @ (GitError::UndoStale(_) | GitError::RemovalNotLogged(_))) => refusal,
+			Err(refusal @ (Failure::UndoStale(_) | Failure::RemovalNotLogged(_))) => refusal,
 			done => return done,
 		};
 		// an entry that can never be undone again must not stand in the way of the ones before it, while what it
@@ -955,7 +955,7 @@ impl Repository {
 		entry: &'undo Entry,
 		after: &'undo State,
 		now: &'undo State,
-	) -> Pin<Box<dyn Future<Output = Result<bool, GitError>> + Send + 'undo>> {
+	) -> Pin<Box<dyn Future<Output = Result<bool, Failure>> + Send + 'undo>> {
 		let is_back = *now == entry.before && now != after;
 		match (entry.kind, &entry.before, after) {
 			(Kind::Created, State::Head { branch, .. }, State::Head { branch: Some(made), commit: Some(commit), .. })
@@ -1002,7 +1002,7 @@ impl Repository {
 			// git lists a working tree before it writes the first file of it
 			(Kind::Deleted, State::Worktree { path, .. }, _) if is_back => Box::pin(async move {
 				match self.linked(&Self::path(path)).await {
-					Err(GitError::NoSuchWorkingTree) => Ok(false),
+					Err(Failure::NoSuchWorkingTree) => Ok(false),
 					tree => Ok(tree?.status().await?.files.is_empty()),
 				}
 			}),
@@ -1023,7 +1023,7 @@ impl Repository {
 
 	/// whether the files that an action wrote went back with the branch and the index, which a reset in a terminal
 	/// can leave as they are
-	async fn has_written_back(&self, before: &State, after: &State) -> Result<bool, GitError> {
+	async fn has_written_back(&self, before: &State, after: &State) -> Result<bool, Failure> {
 		let (State::Head { commit, index: Some(index), .. }, State::Head { commit: made, index: left, .. }) =
 			(before, after)
 		else {
@@ -1059,36 +1059,36 @@ impl Repository {
 		&'undo self,
 		entry: &'undo Entry,
 		now: &'undo State,
-	) -> Pin<Box<dyn Future<Output = Result<Done, GitError>> + Send + 'undo>> {
+	) -> Pin<Box<dyn Future<Output = Result<Done, Failure>> + Send + 'undo>> {
 		Box::pin(async move {
 			let (entry, left_out) = entry.filled_from(now);
 			if entry.lacks_a_secret() {
-				let refusal = GitError::SecretNotKept(entry.title.clone());
+				let refusal = Failure::SecretNotKept(entry.title.clone());
 				return Err(self.given_up(&entry, now, refusal).await?);
 			}
 			let undone = Box::pin(self.undo_entry(&entry, now)).await?;
 			let title = entry.title;
 			match left_out.is_empty() {
 				true => Ok(undone),
-				false => Err(GitError::UndoneInPart { title, left_out }),
+				false => Err(Failure::UndoneInPart { title, left_out }),
 			}
 		})
 	}
 
 	/// retires the entry of an action that was taken back, and says which names stay away, each with what is known of
 	/// what it held
-	pub(super) fn undone_but_for(&self, entry: &Entry, left_out: Vec<(Vec<u8>, String)>) -> Result<Done, GitError> {
+	pub(super) fn undone_but_for(&self, entry: &Entry, left_out: Vec<(Vec<u8>, String)>) -> Result<Done, Failure> {
 		self.journal().retire(entry.id)?;
 		let title = entry.title.clone();
 		match left_out.is_empty() {
 			true => Ok(Done::Undone(title)),
-			false => Err(GitError::UndoneInPart { title, left_out }),
+			false => Err(Failure::UndoneInPart { title, left_out }),
 		}
 	}
 
 	/// retires an entry that can never be undone, and has the refusal say where the copies are of the files that git
 	/// wrote over, as far as those don't have their old content
-	pub(super) async fn given_up(&self, entry: &Entry, now: &State, refusal: GitError) -> Result<GitError, GitError> {
+	pub(super) async fn given_up(&self, entry: &Entry, now: &State, refusal: Failure) -> Result<Failure, Failure> {
 		let mut files = entry.before.written_over_in(now);
 		// nobody knows how far a save or a discard got that was stopped, or what became of the stash since, and a file
 		// that was resolved is the only one that held what i had typed around its conflicts
@@ -1110,7 +1110,7 @@ impl Repository {
 
 	/// the files of a save that hold other bytes than before, where the stash has other bytes too, as with line ends
 	/// that git changes, so that only the copies have them
-	async fn only_copied(&self, entry: &Entry) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn only_copied(&self, entry: &Entry) -> Result<BTreeSet<PathBuf>, Failure> {
 		let (State::Stashes { copies, list: found, .. }, Some(State::Stashes { list: left, .. })) =
 			(&entry.before, &entry.after)
 		else {
@@ -1133,14 +1133,14 @@ impl Repository {
 	}
 
 	/// a refusal that also says where the copies of some files are
-	pub(super) fn copies_kept(&self, entry: &Entry, files: &BTreeSet<PathBuf>, refusal: GitError) -> GitError {
+	pub(super) fn copies_kept(&self, entry: &Entry, files: &BTreeSet<PathBuf>, refusal: Failure) -> Failure {
 		let copies = entry.before.copies().iter().enumerate();
 		let copies = copies.map(|(number, copy)| {
 			let copied_as = PathBuf::from(number.to_string());
 			(copied_as, Self::path(&copy.path))
 		});
 		let (copies, files) = copies.filter(|(_, file)| files.contains(file)).unzip();
-		GitError::CopiesKept { refusal: Box::new(refusal), files, copies, folder: self.journal().copies_folder(entry.id) }
+		Failure::CopiesKept { refusal: Box::new(refusal), files, copies, folder: self.journal().copies_folder(entry.id) }
 	}
 
 	/// what a change that can be undone goes through: the undo entry, the pin, the action, and at the end what the
@@ -1151,8 +1151,8 @@ impl Repository {
 		kind: Kind,
 		title: String,
 		before: State,
-		action: impl Future<Output = Result<impl Sized, GitError>>,
-	) -> impl Future<Output = Result<Option<u64>, GitError>> {
+		action: impl Future<Output = Result<impl Sized, Failure>>,
+	) -> impl Future<Output = Result<Option<u64>, Failure>> {
 		// every change goes through here, and most of them on a stack that is small
 		Box::pin(self.change_with(kind, title, before, None, action))
 	}
@@ -1165,7 +1165,7 @@ impl Repository {
 		kind: Kind,
 		before: &'step State,
 		staged: &'step Option<String>,
-	) -> Pin<Box<dyn Future<Output = Result<(), GitError>> + Send + 'step>> {
+	) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'step>> {
 		Box::pin(async move {
 			let object = match before {
 				// what the index and the files held is in no commit, and each of the trees needs holding
@@ -1232,8 +1232,8 @@ impl Repository {
 		title: String,
 		before: State,
 		own: Option<Own>,
-		action: impl Future<Output = Result<impl Sized, GitError>>,
-	) -> Result<Option<u64>, GitError> {
+		action: impl Future<Output = Result<impl Sized, Failure>>,
+	) -> Result<Option<u64>, Failure> {
 		let ended = OnceLock::new();
 		Box::pin(self.change_until(kind, title, before, own, &ended, action)).await
 	}
@@ -1246,8 +1246,8 @@ impl Repository {
 		before: State,
 		own: Option<Own>,
 		ended: &OnceLock<SystemTime>,
-		action: impl Future<Output = Result<impl Sized, GitError>>,
-	) -> Result<Option<u64>, GitError> {
+		action: impl Future<Output = Result<impl Sized, Failure>>,
+	) -> Result<Option<u64>, Failure> {
 		Box::pin(self.forget_expired()).await?;
 		let beside = self.beside(&before).await?;
 		// what git is about to stage is in no index once a hook has staged more, and an undo starts from it
@@ -1298,13 +1298,13 @@ impl Repository {
 		// program in it that nobody allowed, and git would run it to say what the action left in the files
 		// so it is looked for here, whatever became of the action, and without an answer nothing is compared
 		let unchecked = match (&outcome, &before) {
-			(Err(named @ GitError::NamesPrograms(_)), _) => Some(named.clone()),
+			(Err(named @ Failure::NamesPrograms(_)), _) => Some(named.clone()),
 			(_, State::WorkingCopy(_) | State::Applied { .. }) => Box::pin(self.check_programs()).await.err(),
 			_ => None,
 		};
 		let after = match (unchecked, &outcome) {
 			// the entry goes on keeping what it saved, and can't be undone
-			(Some(named @ GitError::NamesPrograms(_)), _) => {
+			(Some(named @ Failure::NamesPrograms(_)), _) => {
 				self.journal().retire(id)?;
 				return Err(match &before {
 					// the copy of a file that was resolved is all that still has what i had typed in it
@@ -1322,7 +1322,7 @@ impl Repository {
 		// a file that was written between two rounds of the action holds somebody's work, which the look at what
 		// the action left would take for the action's own, and an undo would write the older content over it
 		let after = match (&outcome, after) {
-			(Err(GitError::WrittenMeanwhile(_)), Ok(after)) => Box::pin(self.left_beside(&before, after)).await,
+			(Err(Failure::WrittenMeanwhile(_)), Ok(after)) => Box::pin(self.left_beside(&before, after)).await,
 			(_, Ok(after)) => Box::pin(self.without_newer(&before, after, ended)).await,
 			(_, unreadable) => unreadable,
 		};
@@ -1342,11 +1342,11 @@ impl Repository {
 			Ok(after)
 				if after == before
 					|| stopped
-					|| matches!(outcome, Err(GitError::ChangedSince | GitError::PatternFileChanged)) =>
+					|| matches!(outcome, Err(Failure::ChangedSince | Failure::PatternFileChanged)) =>
 			{
 				self.forget(id).await.map(|()| None)
 			}
-			Ok(after) => self.journal().finish(entry, after).map(|()| Some(id)).map_err(GitError::from),
+			Ok(after) => self.journal().finish(entry, after).map(|()| Some(id)).map_err(Failure::from),
 			Err(unreadable) => Err(unreadable),
 		};
 		match (outcome, recorded) {
@@ -1354,7 +1354,7 @@ impl Repository {
 			// git's own refusal explains more than a failure to write down what it left behind
 			(Err(refusal), _) => Err(refusal),
 			// the change is made, and to say that it failed would be as wrong as to say nothing
-			(Ok(_), Err(unrecorded)) => Err(GitError::NotRecorded(Box::new(unrecorded))),
+			(Ok(_), Err(unrecorded)) => Err(Failure::NotRecorded(Box::new(unrecorded))),
 			(Ok(_), recorded) => recorded,
 		}
 	}
@@ -1362,7 +1362,7 @@ impl Repository {
 	/// everything that is staged, in the form the undo journal compares
 	/// it comes from git's own comparison of the index with the commit, so every path has the name the index
 	/// gives it, whatever name it was asked for under
-	pub(super) async fn staged(&self) -> Result<State, GitError> {
+	pub(super) async fn staged(&self) -> Result<State, Failure> {
 		let commit = self.commit_id().await?;
 		let against = match &commit {
 			Some(commit) => commit.clone(),
@@ -1377,12 +1377,12 @@ impl Repository {
 			Self::read(&self.runner, conflicts, Warnings::SpoilTheAnswer),
 		)
 		.await;
-		let staged = StagedPath::parse(&changed?, &conflicts?).ok_or(GitError::Unreadable(Unreadable::Index))?;
+		let staged = StagedPath::parse(&changed?, &conflicts?).ok_or(Failure::Unreadable(Unreadable::Index))?;
 		Ok(State::Index { staged, commit, file: None })
 	}
 
 	/// the tree that holds no files, which stands for what was there before the first commit
-	pub(super) async fn empty_tree(&self) -> Result<String, GitError> {
+	pub(super) async fn empty_tree(&self) -> Result<String, Failure> {
 		let empty = Invocation::git(Effect::Reads, &self.folder, &["hash-object", "-t", "tree", "--stdin"]);
 		let hash = Self::read(&self.runner, empty.input(Vec::new()), Warnings::SpoilTheAnswer).await?;
 		Ok(String::from_utf8_lossy(hash.trim_ascii_end()).into_owned())
@@ -1393,7 +1393,7 @@ impl Repository {
 	pub(super) fn current<'asked>(
 		&'asked self,
 		recorded: &'asked State,
-	) -> Pin<Box<dyn Future<Output = Result<State, GitError>> + Send + 'asked>> {
+	) -> Pin<Box<dyn Future<Output = Result<State, Failure>> + Send + 'asked>> {
 		match recorded {
 			State::Index { file: None, .. } => Box::pin(self.staged()),
 			State::Index { file: Some((path, _)), .. } => self.staged_beside(Self::path(path)),
@@ -1422,7 +1422,7 @@ impl Repository {
 			State::Settings(recorded) => Box::pin(async { self.settings(&Setting::named(recorded)).await }),
 			// whose keys count and which key a host gets is mine to say and no part of a repository, so no entry of
 			// one speaks of it
-			State::Signer { .. } | State::HostKey { .. } => Box::pin(async { Err(GitError::Journal(JournalError::Damaged)) }),
+			State::Signer { .. } | State::HostKey { .. } => Box::pin(async { Err(Failure::Journal(JournalError::Damaged)) }),
 			State::Fetched(found) => Box::pin(self.still_fetched(found)),
 			State::Remotes { names, references, .. } => Box::pin(self.remote_state(names, references.is_some())),
 			State::Worktree { path, branch, .. } => Box::pin(self.tree_at(path, branch)),
@@ -1439,7 +1439,7 @@ impl Repository {
 		entry: &'undo Entry,
 		after: &'undo State,
 		now: &'undo State,
-	) -> Pin<Box<dyn Future<Output = Result<Done, GitError>> + Send + 'undo>> {
+	) -> Pin<Box<dyn Future<Output = Result<Done, Failure>> + Send + 'undo>> {
 		match (&entry.before, after, now) {
 			_ if entry.kind == Kind::Reset => Box::pin(self.put_reset_back(entry, after, now)),
 			(State::Index { .. }, State::Index { .. }, State::Index { .. }) => {
@@ -1470,7 +1470,7 @@ impl Repository {
 			}
 			// a name that is there again, or another one that went, is no doing of the fetch
 			(State::Fetched(_), State::Fetched(left), State::Fetched(now)) if now != left => {
-				Box::pin(async { Err(GitError::UndoStale(entry.title.clone())) })
+				Box::pin(async { Err(Failure::UndoStale(entry.title.clone())) })
 			}
 			(State::Fetched(found), State::Fetched(left), State::Fetched(_)) => {
 				Box::pin(self.put_pruned_back(entry, found, left))
@@ -1487,20 +1487,20 @@ impl Repository {
 			(State::Submodule { .. }, State::Submodule { .. }, State::Submodule { .. }) => {
 				Box::pin(self.put_submodule_back(entry, after))
 			}
-			_ => Box::pin(async { Err(GitError::Journal(JournalError::Damaged)) }),
+			_ => Box::pin(async { Err(Failure::Journal(JournalError::Damaged)) }),
 		}
 	}
 
 	/// takes back a change of what is staged, path by path
-	async fn put_index_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	async fn put_index_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (
 			State::Index { staged: before, .. },
 			State::Index { staged: after, commit, file: left },
 			State::Index { staged: now, commit: now_commit, .. },
 		) = (&entry.before, after, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let (before, after, now) = (Self::by_path(before), Self::by_path(after), Self::by_path(now));
 		let changed = Self::differing(&before, &after);
@@ -1547,19 +1547,19 @@ impl Repository {
 	}
 
 	/// takes back an action that threw changes of files away
-	async fn put_discard_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	async fn put_discard_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let (
 			State::WorkingCopy(WorkingCopy { index: before, .. }),
 			State::WorkingCopy(WorkingCopy { index: left, .. }),
 			State::WorkingCopy(WorkingCopy { index: found, .. }),
 		) = (&entry.before, after, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// the undo puts the index back as a whole and at its very end, so the index is as the action left it, or
 		// back already where only the entry was still to be put away
 		if found != left && found != before {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		self.put_working_copy_back(entry, after, now).await?;
 		self.journal().retire(entry.id)?;
@@ -1568,21 +1568,21 @@ impl Repository {
 
 	/// takes back an action that changed what is checked out: a commit, a pull, a merge, or a switch to another
 	/// branch, also to one that the action made
-	pub(super) async fn put_head_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_head_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (
 			State::Head { commit: before, branch, index, copies, along },
 			State::Head { commit: made, branch: branch_after, along: along_after, .. },
 		) = (&entry.before, after)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		if now != after && copies.is_empty() {
 			return Err(stale());
 		}
 		// moving or leaving a branch in the middle of a merge or a rebase would pull the ground from under it
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// a branch that the action made goes with it, through the same gate as a branch that i delete
 		let created = branch_after.as_ref().filter(|made| entry.kind == Kind::Created && Some(*made) != branch.as_ref());
@@ -1610,7 +1610,7 @@ impl Repository {
 			let mut changed = after.changed_in(now).chain(now.changed_in(after));
 			return Err(match changed.next() {
 				// with the file as git wrote it, the way back is open again
-				Some(path) if now.has_the_index_of(after) => GitError::ChangedInTheWay(path),
+				Some(path) if now.has_the_index_of(after) => Failure::ChangedInTheWay(path),
 				_ => stale(),
 			});
 		}
@@ -1717,13 +1717,13 @@ impl Repository {
 	/// the end of an undo, once everything is back
 	/// git kept the words of a pick or a revert that was only staged, and would offer them for the next commit, which is
 	/// about something else now, but a merge that began since has words of its own there
-	pub(super) async fn let_go(&self, entry: &Entry) -> Result<Done, GitError> {
+	pub(super) async fn let_go(&self, entry: &Entry) -> Result<Done, Failure> {
 		// kept off the stack, because this comes at the end of a long chain of steps
 		if matches!(entry.own, Some(Own::Tree(_))) && !Box::pin(self.concludes_something()).await? {
 			let words = smol::fs::remove_file(self.git_directory.join("MERGE_MSG"));
 			match Box::pin(words).await {
 				Err(error) if error.kind() != ErrorKind::NotFound => {
-					return Err(GitError::FileUnwritable(error.kind()));
+					return Err(Failure::FileUnwritable(error.kind()));
 				}
 				_ => {}
 			}
@@ -1738,10 +1738,10 @@ impl Repository {
 		&self,
 		branch: &Option<Vec<u8>>,
 		commit: &Option<String>,
-	) -> Result<Option<Invocation>, GitError> {
+	) -> Result<Option<Invocation>, Failure> {
 		let git = |options: &[&'static str]| Invocation::git(Effect::Writes, &self.folder, options);
 		let Some(branch) = branch else {
-			let commit = commit.as_ref().ok_or(GitError::Journal(JournalError::Damaged))?;
+			let commit = commit.as_ref().ok_or(Failure::Journal(JournalError::Damaged))?;
 			let back = git(&["switch", "--quiet", "--detach", "--no-overwrite-ignore"]);
 			return Ok(Some(back.operand(Self::as_commit(commit))?));
 		};
@@ -1770,10 +1770,10 @@ impl Repository {
 		before: &State,
 		after: &State,
 		way: Option<(Invocation, String)>,
-		last: impl Future<Output = Result<(), GitError>>,
-	) -> Result<(), GitError> {
+		last: impl Future<Output = Result<(), Failure>>,
+	) -> Result<(), Failure> {
 		let State::Head { index, .. } = before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let (moved, went_to) = match way {
 			Some((back, goes_to)) => (self.move_files(back).await.map(drop), Some(goes_to)),
@@ -1783,7 +1783,7 @@ impl Repository {
 			// git's own words say why it stopped, and where it said nothing a hook has checked out something else
 			// on the way, which is then no longer what the entry knows the way back from
 			moved?;
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		// a hook that runs after the switch can fail, and then the switch has happened all the same
 		// what was staged and is the same in the commit that was left went out of the index on the way there,
@@ -1810,7 +1810,7 @@ impl Repository {
 	}
 
 	/// the tree of a commit, which is empty for a branch without one
-	pub(super) async fn tree_or_none(&self, commit: &Option<String>) -> Result<String, GitError> {
+	pub(super) async fn tree_or_none(&self, commit: &Option<String>) -> Result<String, Failure> {
 		match commit {
 			Some(commit) => self.tree_of(commit).await,
 			None => self.empty_tree().await,
@@ -1867,7 +1867,7 @@ impl Repository {
 	/// runs a command that moves the files to another commit and that no entry could undo, as the ones of an undo
 	/// and those before the first commit, and moves the files back when git stops after it moved them and before it
 	/// moved the branch, so that it can be tried again
-	pub(super) async fn move_files(&self, command: Invocation) -> Result<Outcome, GitError> {
+	pub(super) async fn move_files(&self, command: Invocation) -> Result<Outcome, Failure> {
 		let start = self.checked_out().await?;
 		let refusal = match self.succeed(command).await {
 			Ok(outcome) => return Ok(outcome),
@@ -1891,7 +1891,7 @@ impl Repository {
 	/// to overwrite a file that was changed since
 	/// started from the tree of a commit, every path with something staged is left alone, and without a tree to
 	/// start from the index goes back as a whole
-	pub(super) async fn carry_index(&self, from: Option<String>, wanted: &Option<String>) -> Result<(), GitError> {
+	pub(super) async fn carry_index(&self, from: Option<String>, wanted: &Option<String>) -> Result<(), Failure> {
 		let (Some(wanted), Some(left)) = (wanted, self.index_tree().await?) else {
 			return Ok(());
 		};
@@ -1914,7 +1914,7 @@ impl Repository {
 	/// the files that differ between a tree and some others, which git writes on its way through those, without the
 	/// ones where something of mine stands that no commit has
 	/// git stops before it writes over that, so whatever is staged there later on is still mine
-	pub(super) async fn written_on_the_way(&self, from: &str, to: &[&str]) -> Result<Vec<Vec<u8>>, GitError> {
+	pub(super) async fn written_on_the_way(&self, from: &str, to: &[&str]) -> Result<Vec<Vec<u8>>, Failure> {
 		let mut written = BTreeSet::new();
 		for tree in to {
 			let differing = self.differing_from(&[from, tree], &[]).await?;
@@ -1935,7 +1935,7 @@ impl Repository {
 	}
 
 	/// a tree with what is staged now for some files, and for every other one with what another tree has
-	async fn staged_among(&self, files: &[Vec<u8>], other: &str) -> Result<Option<String>, GitError> {
+	async fn staged_among(&self, files: &[Vec<u8>], other: &str) -> Result<Option<String>, Failure> {
 		let staged = self.index_paths(&IndexPath::LIST).await?;
 		let staged = staged.into_iter().map(|staged| (staged.path, staged.entries));
 		let mut staged = staged.collect::<BTreeMap<_, _>>();
@@ -1950,18 +1950,18 @@ impl Repository {
 
 	/// has git look at every file again, because the commands that come after compare files by their times, and
 	/// take a file that was only written anew for a changed one
-	pub(super) async fn refresh_index(&self) -> Result<(), GitError> {
+	pub(super) async fn refresh_index(&self) -> Result<(), Failure> {
 		let options = ["update-index", "-q", "--refresh"];
 		let refresh = Invocation::git(Effect::Writes, &self.folder, &options);
 		// git ends this with an error where a file did change, which is no failure here
-		self.runner.run(refresh).await.map_err(GitError::Run)?;
+		self.runner.run(refresh).await.map_err(Failure::Run)?;
 		Ok(())
 	}
 
 	/// the tree that the index makes, and none while it holds a conflict, which fits in no tree
-	pub(super) async fn index_tree(&self) -> Result<Option<String>, GitError> {
+	pub(super) async fn index_tree(&self) -> Result<Option<String>, Failure> {
 		let write = Invocation::git(Effect::Writes, &self.folder, &["write-tree"]);
-		let written = self.runner.run(write).await.map_err(GitError::Run)?;
+		let written = self.runner.run(write).await.map_err(Failure::Run)?;
 		if written.succeeded() {
 			let tree = String::from_utf8_lossy(written.output.trim_ascii_end());
 			return Ok(Some(tree.into_owned()));
@@ -1969,17 +1969,17 @@ impl Repository {
 		// any other failure, such as a lock that somebody holds, says nothing about what the index holds
 		let conflicts = Invocation::git(Effect::Reads, &self.folder, &StagedPath::CONFLICTS);
 		let conflicts = Self::read(&self.runner, conflicts, Warnings::SpoilTheAnswer).await?;
-		if conflicts.is_empty() { Err(GitError::Refused(written)) } else { Ok(None) }
+		if conflicts.is_empty() { Err(Failure::Refused(written)) } else { Ok(None) }
 	}
 
 	/// the hash of the one commit that a name stands for, so that a word which is no commit, or which stands for
 	/// several, never reaches a command that would make something else of it
-	pub(super) async fn resolved(&self, name: &OsStr) -> Result<String, GitError> {
-		self.commit_of(name.as_bytes()).await?.ok_or(GitError::NoSuchCommit)
+	pub(super) async fn resolved(&self, name: &OsStr) -> Result<String, Failure> {
+		self.commit_of(name.as_bytes()).await?.ok_or(Failure::NoSuchCommit)
 	}
 
 	/// the commit that git takes a name for, and none when it takes it for nothing
-	pub(super) async fn commit_of(&self, branch: &[u8]) -> Result<Option<String>, GitError> {
+	pub(super) async fn commit_of(&self, branch: &[u8]) -> Result<Option<String>, Failure> {
 		let asked = Invocation::git(Effect::Reads, &self.folder, &["rev-parse", "--verify", "--quiet"]);
 		let commit = [branch, b"^{commit}"].concat();
 		let commit = self.optional(asked.operand(OsStr::from_bytes(&commit))?).await?;
@@ -1994,18 +1994,18 @@ impl Repository {
 		branch: &Option<Vec<u8>>,
 		before: &Option<String>,
 		made: &str,
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		// the commit must be the one the action made: the child of the one before, or the one that took its place
 		let parents = match (entry.kind, before) {
 			// a commit that was replaced and is gone since can never come back
 			(Kind::Amended, Some(before)) if !self.holds(std::iter::once(before)).await? => {
-				return Err(GitError::UndoStale(entry.title.clone()));
+				return Err(Failure::UndoStale(entry.title.clone()));
 			}
 			(Kind::Amended, Some(before)) => self.parents_of(before).await?,
 			_ => Vec::from_iter(before.clone()),
 		};
 		if self.parents_of(made).await? != parents {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let pushed = self.is_on_a_remote(made).await?;
 		// no branch will hold the commit anymore, so the app holds it for as long as an entry lives
@@ -2029,7 +2029,7 @@ impl Repository {
 		before: &Option<String>,
 		made: &str,
 		words: &'static str,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		// git moves the branch only if it still points at the commit named last, so nothing new is lost
 		let moved = match (before, branch) {
 			(Some(before), _) => {
@@ -2042,7 +2042,7 @@ impl Repository {
 				let update = Invocation::git(Effect::Writes, &self.folder, &["update-ref", "-d"]);
 				update.operand(OsStr::from_bytes(branch))?.operand(made)?
 			}
-			(None, None) => return Err(GitError::Journal(JournalError::Damaged)),
+			(None, None) => return Err(Failure::Journal(JournalError::Damaged)),
 		};
 		self.succeed(moved).await.map(drop)
 	}
@@ -2072,14 +2072,14 @@ impl Repository {
 	}
 
 	/// the commits that a commit was made on top of
-	async fn parents_of(&self, commit: &str) -> Result<Vec<String>, GitError> {
+	async fn parents_of(&self, commit: &str) -> Result<Vec<String>, Failure> {
 		let asked = Invocation::git(Effect::Reads, &self.folder, &["rev-parse"]).operand(format!("{commit}^@"))?;
 		let answer = Self::read(&self.runner, asked, Warnings::SpoilTheAnswer).await?;
 		// only hashes count, because the command also repeats words of its own command line
 		Ok(answer.split(|byte| *byte == b'\n').filter_map(Field::hash).collect())
 	}
 
-	pub(super) async fn is_on_a_remote(&self, commit: &str) -> Result<bool, GitError> {
+	pub(super) async fn is_on_a_remote(&self, commit: &str) -> Result<bool, Failure> {
 		let options = ["for-each-ref", "--count=1", "--format=%(refname)"];
 		let remotes = Invocation::git(Effect::Reads, &self.folder, &options).option("--contains", commit);
 		let remotes = remotes.operand("refs/remotes")?;
@@ -2088,7 +2088,7 @@ impl Repository {
 	}
 
 	/// gives some paths exactly these index entries, where a path without entries leaves the index
-	pub(super) async fn write_index(&self, wanted: &[IndexPath]) -> Result<(), GitError> {
+	pub(super) async fn write_index(&self, wanted: &[IndexPath]) -> Result<(), Failure> {
 		// git forgets that a file is left out of a sparse checkout when its entry is written anew
 		let mut left_out = Vec::new();
 		for some in wanted.chunks(Self::PATHS_AT_ONCE) {
@@ -2119,7 +2119,7 @@ impl Repository {
 
 	/// whether the repository still has these objects, because an index entry can be written for a blob that is
 	/// gone, and nothing could be read from it afterwards
-	pub(super) async fn holds<'hash>(&self, objects: impl Iterator<Item = &'hash String>) -> Result<bool, GitError> {
+	pub(super) async fn holds<'hash>(&self, objects: impl Iterator<Item = &'hash String>) -> Result<bool, Failure> {
 		let names = objects.flat_map(|name| [name.as_bytes(), b"\n"].concat()).collect::<Vec<_>>();
 		let check = Invocation::git(Effect::Reads, &self.folder, &["cat-file", "--batch-check"]);
 		let answer = Self::read(&self.runner, check.input(names), Warnings::SpoilTheAnswer).await?;
@@ -2138,7 +2138,7 @@ impl Repository {
 
 	/// keeps some trees alive for as long as an undo entry lives, through one tree that holds them all, and the
 	/// commit of a stash where there is one
-	async fn pin_trees(&self, id: u64, trees: &[&String], stash: Option<&str>) -> Result<(), GitError> {
+	async fn pin_trees(&self, id: u64, trees: &[&String], stash: Option<&str>) -> Result<(), Failure> {
 		let listing =
 			trees.iter().enumerate().flat_map(|(number, tree)| format!("040000 tree {tree}\t{number}\0").into_bytes());
 		let all = Invocation::git(Effect::Writes, &self.folder, &["mktree", "-z"]).input(listing.collect());
@@ -2152,7 +2152,7 @@ impl Repository {
 
 	/// keeps staged blobs alive for as long as an undo entry lives, through one tree that names them all
 	/// they are in no commit, and git's cleanup removes such objects by their age, which can be old
-	async fn pin<'hash>(&self, id: u64, blobs: impl Iterator<Item = &'hash String>) -> Result<(), GitError> {
+	async fn pin<'hash>(&self, id: u64, blobs: impl Iterator<Item = &'hash String>) -> Result<(), Failure> {
 		let listing = blobs.enumerate().flat_map(|(number, blob)| format!("100644 blob {blob}\t{number}\0").into_bytes());
 		let listing = listing.collect::<Vec<_>>();
 		if listing.is_empty() {
@@ -2167,7 +2167,7 @@ impl Repository {
 	/// keeps some commits alive, together with the tree of an index where there is one
 	/// commits that only a checkout without a branch holds are out of sight once a branch is checked out, and so
 	/// is a commit that an undo moves away from
-	async fn hold(&self, id: u64, commits: &[&str], index: &Option<String>) -> Result<(), GitError> {
+	async fn hold(&self, id: u64, commits: &[&str], index: &Option<String>) -> Result<(), Failure> {
 		let kept = match (index, commits) {
 			(None, [commit]) => String::from(*commit),
 			(None, _) => self.keeper(&self.empty_tree().await?, commits).await?,
@@ -2179,9 +2179,9 @@ impl Repository {
 	/// keeps alive what is checked out here for an undo that the repository around this one offers
 	/// the entry is retired from the start, so nobody is offered it here, and what it keeps goes with it once it is
 	/// too old
-	pub(super) async fn keep_for_another(&self, title: String, checkout: &State) -> Result<(), GitError> {
+	pub(super) async fn keep_for_another(&self, title: String, checkout: &State) -> Result<(), Failure> {
 		let State::Head { commit, index, .. } = checkout else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		Box::pin(self.forget_expired()).await?;
 		let entry = self.journal().begin(Kind::Switched, title, checkout.clone())?;
@@ -2194,7 +2194,7 @@ impl Repository {
 	}
 
 	/// keeps the commits of some stashes alive for as long as an undo entry lives
-	pub(super) async fn pin_commits(&self, id: u64, stashes: &[ListedStash]) -> Result<(), GitError> {
+	pub(super) async fn pin_commits(&self, id: u64, stashes: &[ListedStash]) -> Result<(), Failure> {
 		if stashes.is_empty() {
 			return self.unpin(id).await;
 		}
@@ -2207,7 +2207,7 @@ impl Repository {
 	/// keeps objects of any kind alive for as long as an undo entry lives
 	/// a commit holds many others and saves each of them a file, and a tag with words of its own fits in none, so
 	/// it gets a pin of its own
-	async fn pin_objects(&self, id: u64, objects: BTreeSet<&str>) -> Result<(), GitError> {
+	async fn pin_objects(&self, id: u64, objects: BTreeSet<&str>) -> Result<(), Failure> {
 		let asked = objects.iter().flat_map(|object| format!("{object}\n").into_bytes());
 		let kinds = ["cat-file", "--batch-check=%(objecttype)"];
 		let kinds = Invocation::git(Effect::Reads, &self.folder, &kinds).input(asked.collect());
@@ -2232,7 +2232,7 @@ impl Repository {
 	}
 
 	/// a commit that the app makes of a tree, on top of the commits that it is to keep alive, and puts nowhere
-	pub(super) async fn keeper(&self, tree: &str, commits: &[&str]) -> Result<String, GitError> {
+	pub(super) async fn keeper(&self, tree: &str, commits: &[&str]) -> Result<String, Failure> {
 		let options = ["commit-tree", "--no-gpg-sign"];
 		let mut keeper = Invocation::git(Effect::Writes, &self.folder, &options)
 			.option("-m", "kept by gooey for an undo")
@@ -2247,7 +2247,7 @@ impl Repository {
 	}
 
 	/// the tree of a commit
-	pub(super) async fn tree_of(&self, commit: &str) -> Result<String, GitError> {
+	pub(super) async fn tree_of(&self, commit: &str) -> Result<String, Failure> {
 		let tree = Invocation::git(Effect::Reads, &self.folder, &["rev-parse", "--verify", "--quiet"]);
 		let tree = tree.operand(format!("{commit}^{{tree}}"))?;
 		let tree = Self::read(&self.runner, tree, Warnings::SpoilTheAnswer).await?;
@@ -2255,14 +2255,14 @@ impl Repository {
 	}
 
 	/// the reference that carries the number of an undo entry and keeps one object alive
-	pub(super) async fn point_pin_at(&self, id: u64, object: &str) -> Result<(), GitError> {
+	pub(super) async fn point_pin_at(&self, id: u64, object: &str) -> Result<(), Failure> {
 		// a reference that someone planted as a pointer to a branch must never lead to that branch
 		let pin = Invocation::git(Effect::Writes, &self.folder, &["update-ref", "--no-deref"]);
 		self.succeed(pin.operand(Self::pin_name(id))?.operand(object)?).await.map(drop)
 	}
 
 	/// removes the one pin of an undo entry, or each of several
-	pub(super) async fn unpin(&self, id: u64) -> Result<(), GitError> {
+	pub(super) async fn unpin(&self, id: u64) -> Result<(), Failure> {
 		let options = ["for-each-ref", "--format=%(refname)"];
 		let pins = Invocation::git(Effect::Reads, &self.folder, &options);
 		let pins = pins.operand(Self::pin_name(id))?;
@@ -2277,14 +2277,14 @@ impl Repository {
 	}
 
 	/// makes or removes many pins in one step
-	async fn write_pins(&self, changes: Vec<u8>) -> Result<(), GitError> {
+	async fn write_pins(&self, changes: Vec<u8>) -> Result<(), Failure> {
 		let options = ["update-ref", "--no-deref", "--stdin", "-z"];
 		let write = Invocation::git(Effect::Writes, &self.folder, &options).input(changes);
 		self.succeed(write).await.map(drop)
 	}
 
 	/// removes an undo entry and what it kept alive
-	pub(super) async fn forget(&self, id: u64) -> Result<(), GitError> {
+	pub(super) async fn forget(&self, id: u64) -> Result<(), Failure> {
 		self.unpin(id).await?;
 		Ok(self.journal().remove(id)?)
 	}
@@ -2293,7 +2293,7 @@ impl Repository {
 	/// this stands in front of every change, so the pins of all of them are read once and go in one step, and
 	/// where no entry is that old, no command runs
 	/// every caller keeps it off the stack, which is small where changes run in the background
-	pub(super) async fn forget_expired(&self) -> Result<(), GitError> {
+	pub(super) async fn forget_expired(&self) -> Result<(), Failure> {
 		let expired = BTreeSet::from_iter(self.journal().expired()?);
 		if expired.is_empty() {
 			return Ok(());
@@ -2336,19 +2336,19 @@ impl Repository {
 
 	/// the git directory that every working tree of the repository shares, which a working tree that was added
 	/// names in a file of its own git directory
-	pub(super) async fn shared_directory(&self) -> Result<PathBuf, GitError> {
+	pub(super) async fn shared_directory(&self) -> Result<PathBuf, Failure> {
 		match smol::fs::read(self.git_directory.join("commondir")).await {
 			Ok(shared) => {
 				let shared = OsStr::from_bytes(shared.trim_ascii_end());
 				Ok(self.git_directory.join(shared))
 			}
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(self.git_directory.clone()),
-			Err(error) => Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => Err(Failure::FileUnreadable(error.kind())),
 		}
 	}
 
 	/// what is checked out, in the form the undo journal compares
-	pub(super) async fn head(&self) -> Result<State, GitError> {
+	pub(super) async fn head(&self) -> Result<State, Failure> {
 		let asked = Invocation::git(Effect::Reads, &self.folder, &["symbolic-ref", "--quiet", "HEAD"]);
 		Ok(State::Head {
 			branch: self.optional(asked).await?,
@@ -2360,24 +2360,20 @@ impl Repository {
 	}
 
 	/// what is checked out together with the tree of the index, for the actions that move the files along
-	pub(super) async fn checked_out(&self) -> Result<State, GitError> {
+	pub(super) async fn checked_out(&self) -> Result<State, Failure> {
 		self.checked_out_beside(BTreeSet::new()).await
 	}
 
 	/// the same with a name for the bytes of some files that git writes over on the way
-	pub(super) async fn checked_out_beside(&self, copied: BTreeSet<PathBuf>) -> Result<State, GitError> {
+	pub(super) async fn checked_out_beside(&self, copied: BTreeSet<PathBuf>) -> Result<State, Failure> {
 		let (State::Head { branch, commit, .. }, index) = (self.head().await?, self.index_tree().await?) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		Ok(State::Head { branch, commit, index, copies: self.copies(copied).await?, along: Vec::new() })
 	}
 
 	/// what is checked out, with these files and branches as they are now
-	async fn checked_out_like(
-		&self,
-		copies: &[FileCopy],
-		along: &[(Vec<u8>, Option<String>)],
-	) -> Result<State, GitError> {
+	async fn checked_out_like(&self, copies: &[FileCopy], along: &[(Vec<u8>, Option<String>)]) -> Result<State, Failure> {
 		let copied = copies.iter().map(|copy| Self::path(&copy.path));
 		let mut now = self.checked_out_beside(copied.collect()).await?;
 		if let State::Head { along: now, .. } = &mut now {
@@ -2388,19 +2384,19 @@ impl Repository {
 	}
 
 	/// the commit that is checked out, which a repository has none of before its first commit
-	pub(super) async fn commit_id(&self) -> Result<Option<String>, GitError> {
+	pub(super) async fn commit_id(&self) -> Result<Option<String>, Failure> {
 		self.commit_of(b"HEAD").await
 	}
 
 	/// the answer of a command that says "there is none" with exit code 1, without the line feed at its end
-	pub(super) async fn optional(&self, asked: Invocation) -> Result<Option<Vec<u8>>, GitError> {
+	pub(super) async fn optional(&self, asked: Invocation) -> Result<Option<Vec<u8>>, Failure> {
 		let answer = Self::answer(&self.runner, asked).await?;
 		Ok(answer.map(|answer| answer.trim_ascii_end().to_vec()))
 	}
 
 	/// runs a command that changes something and turns git's "no" into an error with git's own words
-	pub(super) async fn succeed(&self, invocation: Invocation) -> Result<Outcome, GitError> {
-		let outcome = self.runner.run(invocation).await.map_err(GitError::Run)?;
+	pub(super) async fn succeed(&self, invocation: Invocation) -> Result<Outcome, Failure> {
+		let outcome = self.runner.run(invocation).await.map_err(Failure::Run)?;
 		if outcome.succeeded() {
 			Ok(outcome)
 		} else {
@@ -2417,7 +2413,7 @@ impl Repository {
 #[cfg(test)]
 impl Repository {
 	/// the title of what an undo took back, for tests that step back through the list of actions
-	pub(super) async fn undone(&self) -> Result<Option<String>, GitError> {
+	pub(super) async fn undone(&self) -> Result<Option<String>, Failure> {
 		match self.undo(None).await? {
 			Done::Undone(title) | Done::UndoneHereOnly(title) => Ok(Some(title)),
 			_ => Ok(None),
@@ -2425,13 +2421,13 @@ impl Repository {
 	}
 }
 
-impl From<JournalError> for GitError {
+impl From<JournalError> for Failure {
 	fn from(error: JournalError) -> Self {
 		Self::Journal(error)
 	}
 }
 
-impl From<PartialError> for GitError {
+impl From<PartialError> for Failure {
 	fn from(error: PartialError) -> Self {
 		match error {
 			PartialError::Mismatch => Self::ChangedSince,
@@ -2440,7 +2436,7 @@ impl From<PartialError> for GitError {
 	}
 }
 
-impl From<InvocationError> for GitError {
+impl From<InvocationError> for Failure {
 	fn from(error: InvocationError) -> Self {
 		Self::Invocation(error)
 	}
@@ -2453,7 +2449,7 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation, RunError},
 			git::{
-				FetchFrom, FileState, GitError, Head, Identity, Lands, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree,
+				Failure, FetchFrom, FileState, Head, Identity, Lands, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree,
 				OwnCommits, PatternFile, PullFrom, PushTo, Repository, Risk, Side, SignOff, Stash, TreeBranch, Upto,
 			},
 			sandbox::{Sandbox, Snapshot},
@@ -2527,7 +2523,7 @@ mod tests {
 		fs::write(folder.join("env"), b"nowhere else\n").expect("the file is written");
 		let restored = smol::block_on(sandbox.open(&folder).carry_index(None, &Some(wanted)));
 		assert_eq!(fs::read(folder.join("env")).expect("still there"), b"nowhere else\n", "{restored:?}");
-		assert_eq!(restored, Err(GitError::IgnoredInTheWay(PathBuf::from("env"))));
+		assert_eq!(restored, Err(Failure::IgnoredInTheWay(PathBuf::from("env"))));
 	}
 
 	#[test]
@@ -2544,7 +2540,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "--all"]);
 		fs::write(folder.join("b"), b"4\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::UndoStale(String::from("Stage b"))));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::UndoStale(String::from("Stage b"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(smol::block_on(repository.undone()), Ok(Some(String::from("Stage a"))));
 		assert_eq!(sandbox.staged(&folder, "a"), b"1\n");
@@ -2566,7 +2562,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		// what was staged is in a commit now, and the commit of the app is no longer the newest
 		for title in ["Stage b", "Commit \u{201c}In the app\u{201d}", "Stage a"] {
-			assert_eq!(smol::block_on(repository.undone()), Err(GitError::UndoStale(String::from(title))));
+			assert_eq!(smol::block_on(repository.undone()), Err(Failure::UndoStale(String::from(title))));
 			assert_eq!(sandbox.snapshot(&folder), start);
 		}
 		assert_eq!(smol::block_on(repository.undone()), Ok(None));
@@ -2586,7 +2582,7 @@ mod tests {
 		let merge = sandbox.run(Invocation::git(Effect::Writes, &folder, &["merge", "other"]));
 		assert!(!merge.succeeded(), "the two sides are in conflict");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::OperationInProgress));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// the commit that ends the merge has two parents, and moving the branch back would forget one of them
 		fs::write(folder.join("file"), b"both\n").expect("the file is written");
@@ -2662,7 +2658,7 @@ mod tests {
 		journal.begin(Kind::Staged, String::from("Stage b"), before).expect("written");
 		sandbox.git(&folder, &["add", "--all"]);
 		let start = sandbox.snapshot(&folder);
-		let interrupted = GitError::UndoInterrupted(String::from("Stage b"));
+		let interrupted = Failure::UndoInterrupted(String::from("Stage b"));
 		assert_eq!(smol::block_on(repository.undone()), Err(interrupted));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(smol::block_on(repository.undone()), Ok(Some(String::from("Stage a"))));
@@ -2706,7 +2702,7 @@ mod tests {
 		// another git has the index, so the undo can't write
 		fs::write(folder.join(".git/index.lock"), b"").expect("a lock");
 		let refused = smol::block_on(repository.undone());
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(folder.join(".git/index.lock")).expect("the test's own lock");
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		assert_eq!(smol::block_on(repository.undone()), Ok(Some(String::from("Stage file"))));
@@ -2752,7 +2748,7 @@ mod tests {
 		sandbox.apply(&folder, commit).expect("committed");
 		let committed = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Action::Pull(PullFrom::default()));
-		assert!(matches!(stopped, Err(GitError::WroteOver { .. })), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::WroteOver { .. })), "{stopped:?}");
 		sandbox.git(&folder, &["merge", "--abort"]);
 		fs::write(folder.join("env"), "secret\n").expect("written");
 		let repository = sandbox.open(&folder);
@@ -2781,7 +2777,7 @@ mod tests {
 		assert!(sandbox.run(unpin.operand(pins).expect("a name")).succeeded());
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::UndoStale(String::from("Stage file"))));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::UndoStale(String::from("Stage file"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.staged(&folder, "file"), b"newer\n", "the index must stay readable");
 	}
@@ -2899,13 +2895,13 @@ mod tests {
 		for said in [
 			Done::UndoneHereOnly(title.clone()).to_string(),
 			Done::UndoneTo { actions: 2, last: title.clone(), here_only: false }.to_string(),
-			GitError::UndoStale(title.clone()).to_string(),
-			GitError::RemovalNotLogged(title.clone()).to_string(),
-			GitError::UndoInterrupted(title.clone()).to_string(),
-			GitError::DecidedElsewhere(title.clone()).to_string(),
-			GitError::SecretNotKept(title.clone()).to_string(),
-			GitError::UndoneInPart { title: title.clone(), left_out: Vec::new() }.to_string(),
-			GitError::UndoneUpTo { actions: 1, last: title.clone(), here_only: false, refusal: Box::new(GitError::Stopped) }
+			Failure::UndoStale(title.clone()).to_string(),
+			Failure::RemovalNotLogged(title.clone()).to_string(),
+			Failure::UndoInterrupted(title.clone()).to_string(),
+			Failure::DecidedElsewhere(title.clone()).to_string(),
+			Failure::SecretNotKept(title.clone()).to_string(),
+			Failure::UndoneInPart { title: title.clone(), left_out: Vec::new() }.to_string(),
+			Failure::UndoneUpTo { actions: 1, last: title.clone(), here_only: false, refusal: Box::new(Failure::Stopped) }
 				.remark()
 				.map(|(said, _)| said)
 				.unwrap_or_default(),
@@ -2926,7 +2922,7 @@ mod tests {
 		let refused = sandbox.apply(&folder, Action::Switch(OsString::from("other")));
 		assert!(!sandbox.root().join("asked").exists(), "nothing was asked");
 		let words = match &refused {
-			Err(GitError::Refused(outcome)) => String::from_utf8_lossy(&outcome.errors),
+			Err(Failure::Refused(outcome)) => String::from_utf8_lossy(&outcome.errors),
 			_ => panic!("{refused:?}"),
 		};
 		assert!(words.contains("would be overwritten"), "{words}");
@@ -3040,7 +3036,7 @@ mod tests {
 		];
 		for action in actions {
 			let answer = smol::block_on(repository.apply(action.clone()));
-			assert!(matches!(answer, Err(GitError::NamesPrograms(_))), "{action:?}: {answer:?}");
+			assert!(matches!(answer, Err(Failure::NamesPrograms(_))), "{action:?}: {answer:?}");
 		}
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -3060,7 +3056,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "--all"]);
 		fs::write(folder.join("a"), b"newer\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::UndoStale(String::from("Stage a/b"))));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::UndoStale(String::from("Stage a/b"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.staged(&folder, "a"), b"staged and nowhere else\n");
 	}
@@ -3149,13 +3145,13 @@ mod tests {
 		// another window stages a file, and then the button next to "Committed" is pressed in the first one
 		smol::block_on(repository.apply(Action::Stage(vec![PathBuf::from("b")]))).expect("staged");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.apply(Action::Undo(Some(entry)))), Err(GitError::NotTheLastAction));
+		assert_eq!(smol::block_on(repository.apply(Action::Undo(Some(entry)))), Err(Failure::NotTheLastAction));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// step by step it still works, and then the button's commit is the last action again
 		assert_eq!(smol::block_on(repository.apply(Action::Undo(None))), Ok(Done::Undone(String::from("Stage b"))));
 		let undone = Done::Undone(String::from("Commit \u{201c}First\u{201d}"));
 		assert_eq!(smol::block_on(repository.apply(Action::Undo(Some(entry)))), Ok(undone));
-		assert_eq!(smol::block_on(repository.apply(Action::Undo(Some(entry)))), Err(GitError::NotTheLastAction));
+		assert_eq!(smol::block_on(repository.apply(Action::Undo(Some(entry)))), Err(Failure::NotTheLastAction));
 	}
 
 	#[test]
@@ -3172,7 +3168,7 @@ mod tests {
 		fs::write(&old, b"{\"id\":").expect("damaged");
 		assert_eq!(smol::block_on(repository.undone()), Ok(Some(String::from("Stage b"))));
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::Journal(JournalError::Damaged)));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::Journal(JournalError::Damaged)));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3318,7 +3314,7 @@ mod tests {
 		let locked = sandbox.root().join("held");
 		fs::write(&locked, b"").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&locked).expect("removed");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");
@@ -3360,10 +3356,10 @@ mod tests {
 			let left = sandbox.snapshot(&folder);
 			let shown = sandbox.open(&folder).undoable().entries;
 			// the button of a report means the action that it reports
-			assert_eq!(sandbox.apply(&folder, Action::Undo(Some(shown[1]))), Err(GitError::NotTheLastAction), "{wrote}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(Some(shown[1]))), Err(Failure::NotTheLastAction), "{wrote}");
 			assert_eq!(
 				sandbox.apply(&folder, Action::UndoTo(shown)),
-				Err(GitError::UndoInterrupted(String::from("Check out other"))),
+				Err(Failure::UndoInterrupted(String::from("Check out other"))),
 				"{wrote}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), left, "{wrote}");
@@ -3387,7 +3383,7 @@ mod tests {
 		assert_ne!(sandbox.snapshot(&folder), start);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Check out other")))
+			Err(Failure::UndoInterrupted(String::from("Check out other")))
 		);
 	}
 
@@ -3416,7 +3412,7 @@ mod tests {
 		fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("open");
 		assert_eq!(stash_names(&sandbox, &folder), "On main: put aside");
 		assert!(!folder.join("notes").exists());
-		assert!(matches!(&refused, Err(GitError::StashKept { message, .. }) if message == "put aside"), "{refused:?}");
+		assert!(matches!(&refused, Err(Failure::StashKept { message, .. }) if message == "put aside"), "{refused:?}");
 	}
 
 	#[test]
@@ -3435,7 +3431,7 @@ mod tests {
 		fs::write(folder.join("file"), "mine\n").expect("written");
 		sandbox.git(&folder, &["update-index", "--assume-unchanged", "file"]);
 		let switch = Action::Switch(OsString::from("other"));
-		assert_eq!(sandbox.apply(&folder, with_stash(switch, true)), Err(GitError::CanNotBeSaved(PathBuf::from("file"))));
+		assert_eq!(sandbox.apply(&folder, with_stash(switch, true)), Err(Failure::CanNotBeSaved(PathBuf::from("file"))));
 	}
 
 	#[test]
@@ -3451,11 +3447,11 @@ mod tests {
 		let refused = sandbox.apply(&folder, with_stash(switch, true));
 		assert_eq!(fs::read_to_string(folder.join("settings")).expect("readable"), names);
 		assert_eq!(sandbox.text(&folder, &["show", "stash@{0}:settings"]), "# mine");
-		let Err(GitError::StashKept { message, cause }) = &refused else {
+		let Err(Failure::StashKept { message, cause }) = &refused else {
 			panic!("{refused:?}");
 		};
 		assert_eq!(message, "put aside");
-		assert!(matches!(**cause, GitError::NamesPrograms(_)), "{cause:?}");
+		assert!(matches!(**cause, Failure::NamesPrograms(_)), "{cause:?}");
 	}
 
 	#[test]
@@ -3474,7 +3470,7 @@ mod tests {
 		let write = JournalError::Write(ErrorKind::PermissionDenied);
 		assert_eq!(
 			switched,
-			Err(GitError::StashKept { message: String::from("aside"), cause: Box::new(GitError::Journal(write)) })
+			Err(Failure::StashKept { message: String::from("aside"), cause: Box::new(Failure::Journal(write)) })
 		);
 		assert_eq!(sandbox.text(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/main");
 		assert_eq!(sandbox.text(&folder, &["show", "stash@{0}:file"]), "mine");
@@ -3489,7 +3485,7 @@ mod tests {
 		let folder = sandbox.with_other_branch("halfway");
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Action::Switch(OsString::from("other")));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_eq!(fs::read(folder.join("file")).expect("readable"), b"2\n");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");
@@ -3507,7 +3503,7 @@ mod tests {
 		let status = Invocation::git(Effect::Reads, &folder, &["status", "--porcelain"]);
 		assert_eq!(sandbox.run(status).output, b"");
 		let now = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::HiddenInTheWay(PathBuf::from("file"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::HiddenInTheWay(PathBuf::from("file"))));
 		assert_eq!(sandbox.snapshot(&folder), now);
 		// the way back stays open for when the file holds nothing but what git wrote
 		fs::write(folder.join("file"), b"2\n").expect("the file is written");
@@ -3534,12 +3530,12 @@ mod tests {
 		// git moves the files and then finds that it can't move the branch
 		fs::write(folder.join(".git/HEAD.lock"), b"").expect("the lock is written");
 		let stopped = sandbox.apply(&folder, Action::Switch(OsString::from("other")));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert!(!ran.exists(), "the program ran");
 		assert_eq!(fs::read(folder.join("dirty")).expect("readable"), b"2\n");
 		// and nothing else runs it either until i have allowed it
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		assert!(!ran.exists(), "the program ran");
 	}
 
@@ -3595,7 +3591,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "file"]);
 		let start = sandbox.snapshot(&folder);
 		let commit = || Action::Commit(String::from("words"), SignOff::No, Hooks::Run);
-		let gone = GitError::Run(RunError::Start(ErrorKind::NotFound));
+		let gone = Failure::Run(RunError::Start(ErrorKind::NotFound));
 		let bytes = fs::read(&program).expect("readable");
 		let bring_back = || {
 			fs::write(&program, &bytes).expect("written");
@@ -3607,14 +3603,14 @@ mod tests {
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// the commit itself is made, and nothing can be asked about it anymore
 		fs::write(sandbox.root().join("program.going"), b"").expect("written");
-		assert_eq!(sandbox.apply(&folder, commit()), Err(GitError::NotRecorded(Box::new(gone))));
+		assert_eq!(sandbox.apply(&folder, commit()), Err(Failure::NotRecorded(Box::new(gone))));
 		fs::remove_file(sandbox.root().join("program.going")).expect("removed");
 		bring_back();
 		assert_eq!(sandbox.text(&folder, &["log", "--format=%s"]), "words\nstart");
 		// an undo doesn't guess what such a commit changed, and the next commit is an ordinary one again
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Commit \u{201c}words\u{201d}")))
+			Err(Failure::UndoInterrupted(String::from("Commit \u{201c}words\u{201d}")))
 		);
 		fs::write(folder.join("file"), b"3\n").expect("written");
 		let stage = Action::Stage(vec![PathBuf::from("file")]);
@@ -3755,7 +3751,7 @@ mod tests {
 			assert!(!sandbox.root().join("program").exists(), "{last}: {outcome:?}");
 			assert_ne!(content(), start, "{last}: git did its work before it was gone");
 			// these words mean that nothing was started
-			if matches!(outcome, Err(GitError::Run(RunError::Start(_)))) {
+			if matches!(outcome, Err(Failure::Run(RunError::Start(_)))) {
 				denied.push(last);
 			}
 		}
@@ -3828,7 +3824,7 @@ mod tests {
 		let lock = folder.join(".git/refs/heads/topic.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(
 			fs::read_to_string(folder.join("notebook")).ok(),
 			Some(String::from("1\noutput of a long night\n")),
@@ -3983,9 +3979,9 @@ mod tests {
 			if reapplies {
 				assert_eq!(
 					done,
-					Err(GitError::StashKept {
+					Err(Failure::StashKept {
 						message: String::from("put aside"),
-						cause: Box::new(GitError::NotAllBack(vec![PathBuf::from(name)])),
+						cause: Box::new(Failure::NotAllBack(vec![PathBuf::from(name)])),
 					})
 				);
 				let said = done.map_err(|error| error.to_string()).expect_err("words");
@@ -4019,7 +4015,7 @@ mod tests {
 		let Err(refusal) = sandbox.apply(&folder, with_stash(switch, true)) else {
 			panic!("nothing was in the way");
 		};
-		let left = GitError::NotAllBack(vec![PathBuf::from("new")]);
+		let left = Failure::NotAllBack(vec![PathBuf::from("new")]);
 		assert_eq!(*refusal.cause(), left);
 		let conflicts = sandbox.text(&folder, &["diff", "--name-only", "--diff-filter=U"]);
 		assert_eq!(conflicts, "file");
@@ -4047,7 +4043,7 @@ mod tests {
 			panic!("the file could be written");
 		};
 		assert!(!folder.join("kept/free").exists());
-		let left = GitError::NotAllBack(vec![PathBuf::from("kept/free")]);
+		let left = Failure::NotAllBack(vec![PathBuf::from("kept/free")]);
 		assert_eq!(*refusal.cause(), left);
 		// nothing is in the way of this one
 		let said = refusal.to_string();
@@ -4174,11 +4170,11 @@ mod tests {
 		fs::write(folder.join("file"), b"mine\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, with_stash(Action::Switch(OsString::from("other")), true));
-		let Err(GitError::StashKept { message, cause }) = &stopped else {
+		let Err(Failure::StashKept { message, cause }) = &stopped else {
 			panic!("{stopped:?}");
 		};
 		assert_eq!(message, "put aside");
-		assert_eq!(**cause, GitError::BackInConflict);
+		assert_eq!(**cause, Failure::BackInConflict);
 		assert_eq!(sandbox.text(&folder, &["branch", "--show-current"]), "other");
 		let conflicts = sandbox.text(&folder, &["diff", "--name-only", "--diff-filter=U"]);
 		assert_eq!(conflicts, "file");
@@ -4198,7 +4194,7 @@ mod tests {
 		Sandbox::with_hook(&folder, "post-checkout", "echo no luck; exit 1");
 		let switch = Action::Switch(OsString::from("other"));
 		let done = sandbox.apply(&folder, with_stash(switch, true));
-		assert!(matches!(done, Err(GitError::HookFailedAfterwards(_))), "{done:?}");
+		assert!(matches!(done, Err(Failure::HookFailedAfterwards(_))), "{done:?}");
 		assert_eq!(sandbox.text(&folder, &["branch", "--show-current"]), "other");
 		assert_eq!(fs::read(folder.join("beside")).expect("readable"), b"mine\n");
 		assert_eq!(stash_names(&sandbox, &folder), "");
@@ -4217,7 +4213,7 @@ mod tests {
 		let Err(error) = refused else {
 			panic!("{refused:?}");
 		};
-		assert!(error.is_from_git(), "{error:?}");
+		assert!(error.is_from_tool(), "{error:?}");
 		let said = error.to_string();
 		assert!(said.starts_with("Your changes are saved as the stash \u{201c}put aside\u{201d}. fatal: "), "{said}");
 		assert!(said.contains("elsewhere"), "{said}");
@@ -4236,7 +4232,7 @@ mod tests {
 		sandbox.git(&folder, &["update-index", "--assume-unchanged", "file"]);
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, with_stash(Action::Switch(OsString::from("other")), false));
-		assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("file"))));
+		assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("file"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(stash_names(&sandbox, &folder), "");
 	}
@@ -4267,27 +4263,27 @@ mod tests {
 			let push = Invocation::git(Effect::Writes, &folder, &["stash", "push", "--quiet"]);
 			assert!(sandbox.run(push.option("--message", message)).succeeded());
 		};
-		assert_eq!(stopped(None), GitError::Stopped);
-		assert_eq!(stopped(Some(before())), GitError::Stopped);
+		assert_eq!(stopped(None), Failure::Stopped);
+		assert_eq!(stopped(Some(before())), Failure::Stopped);
 		// an older stash that only ends with the words, and one that has exactly these, hold other changes
 		for (older, change) in [("not put aside", "older\n"), ("put aside", "old\n")] {
 			fs::write(folder.join("beside"), change).expect("written");
 			push(older);
 			fs::write(folder.join("beside"), b"mine\n").expect("written");
-			assert_eq!(stopped(Some(before())), GitError::Stopped, "{older}");
+			assert_eq!(stopped(Some(before())), Failure::Stopped, "{older}");
 		}
 		let older = before();
 		push("put aside");
 		assert_eq!(
 			stopped(Some(older.clone())),
-			GitError::StashKept { message: String::from("put aside"), cause: Box::new(GitError::Stopped) }
+			Failure::StashKept { message: String::from("put aside"), cause: Box::new(Failure::Stopped) }
 		);
-		assert_eq!(stopped(None), GitError::Stopped);
+		assert_eq!(stopped(None), Failure::Stopped);
 		// the changes came back before the stop, and with them the stash went, or an older one went elsewhere
 		sandbox.git(&folder, &["stash", "pop", "--quiet"]);
-		assert_eq!(stopped(Some(older.clone())), GitError::Stopped);
+		assert_eq!(stopped(Some(older.clone())), Failure::Stopped);
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
-		assert_eq!(stopped(Some(older)), GitError::Stopped);
+		assert_eq!(stopped(Some(older)), Failure::Stopped);
 	}
 
 	#[test]
@@ -4346,7 +4342,7 @@ mod tests {
 		fs::write(folder.join(".gitattributes"), "* filter=new\n").expect("written");
 		sandbox.git(&folder, &["config", "filter.new.clean", "touch ../ran; cat"]);
 		let asked = smol::block_on(sandbox.open(&folder).moves_changes(&Action::Switch(OsString::from("other"))));
-		assert!(matches!(asked, Err(GitError::NamesPrograms(_))), "{asked:?}");
+		assert!(matches!(asked, Err(Failure::NamesPrograms(_))), "{asked:?}");
 		assert!(!sandbox.root().join("ran").exists());
 	}
 
@@ -4428,7 +4424,7 @@ mod tests {
 		fs::set_permissions(folder.join(".git/gooey/undo"), fs::Permissions::from_mode(0o700)).expect("writable again");
 		assert_eq!(stash_names(&sandbox, &folder), "");
 		assert_eq!(fs::read(folder.join("beside")).expect("readable"), b"mine\n");
-		assert!(matches!(done, Err(GitError::NotRecorded(_))), "{done:?}");
+		assert!(matches!(done, Err(Failure::NotRecorded(_))), "{done:?}");
 	}
 
 	#[test]
@@ -4498,7 +4494,7 @@ mod tests {
 		let entries = sandbox.open(&folder).undoable().entries;
 		fs::remove_file(folder.join(".gitignore")).expect("removed");
 		fs::create_dir(folder.join(".gitignore")).expect("a folder");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(Some(older))), Err(GitError::NotTheLastAction));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(Some(older))), Err(Failure::NotTheLastAction));
 		assert_eq!(sandbox.open(&folder).undoable().entries, entries);
 	}
 
@@ -4542,7 +4538,7 @@ mod tests {
 		let Err(refusal) = done else {
 			panic!("nothing was in the way: {done:?}");
 		};
-		let GitError::NotAllBack(named) = refusal.cause() else {
+		let Failure::NotAllBack(named) = refusal.cause() else {
 			panic!("{refusal:?}");
 		};
 		// git gives up at the first file of the two, and the other one is not in the folder either
@@ -4821,7 +4817,7 @@ mod tests {
 		sandbox.apply(&folder, new).expect("a branch");
 		sandbox.git(&folder, &["checkout", "--quiet", "main"]);
 		let start = sandbox.facts(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Create branch new"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Create branch new"))));
 		assert_eq!(sandbox.facts(&folder), start);
 	}
 
@@ -4845,7 +4841,7 @@ mod tests {
 				sandbox.git(&folder, &["reset", "--quiet", way, "HEAD@{1}"]);
 				let start = sandbox.facts(&folder);
 				let undone = sandbox.apply(&folder, Action::Undo(None));
-				assert!(matches!(undone, Err(GitError::UndoStale(_))), "{name}: {undone:?}");
+				assert!(matches!(undone, Err(Failure::UndoStale(_))), "{name}: {undone:?}");
 				assert_eq!(sandbox.facts(&folder), start, "{name}");
 			}
 		}
@@ -4875,7 +4871,7 @@ mod tests {
 				sandbox.git(&folder, &["reset", "--quiet", "before"]);
 				let start = sandbox.facts(&folder);
 				let undone = sandbox.apply(&folder, Action::Undo(None));
-				assert!(matches!(undone, Err(GitError::UndoStale(_))), "{name}: {undone:?}");
+				assert!(matches!(undone, Err(Failure::UndoStale(_))), "{name}: {undone:?}");
 				assert_eq!(sandbox.facts(&folder), start, "{name}");
 			}
 		}
@@ -4894,7 +4890,7 @@ mod tests {
 		sandbox.git(&inner, &["reset", "--quiet", "before"]);
 		let start = sandbox.snapshot(&inner);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&inner), start);
 	}
 
@@ -4915,7 +4911,7 @@ mod tests {
 			}
 			let start = sandbox.facts(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{is_there}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{is_there}: {undone:?}");
 			assert_eq!(sandbox.facts(&folder), start, "{is_there}");
 		}
 	}
@@ -4938,7 +4934,7 @@ mod tests {
 			sandbox.apply(&folder, save).expect("a stash");
 			sandbox.git(&folder, &["stash", "drop", "--quiet"]);
 			let start = sandbox.facts(&folder);
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))), "{name}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))), "{name}");
 			assert_eq!(sandbox.facts(&folder), start, "{name}");
 		}
 	}
@@ -4957,7 +4953,7 @@ mod tests {
 		sandbox.git(&folder, &["fetch", "--quiet"]);
 		let start = sandbox.facts(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.facts(&folder), start);
 	}
 
@@ -5032,7 +5028,7 @@ exit $exit"#;
 		// the file of the other branch wasn't here before, and git status says nothing of it
 		assert!(folder.join("made.log").exists());
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 	}
 
 	#[test]
@@ -5104,7 +5100,7 @@ exit $exit"#;
 		}
 		let is_back = fs::read(folder.join("page.txt")).is_ok_and(|held| held == mine);
 		let is_named = said.iter().any(|said| {
-			let Err(GitError::CopiesKept { folder, copies, .. }) = said else {
+			let Err(Failure::CopiesKept { folder, copies, .. }) = said else {
 				return false;
 			};
 			let mut copies = copies.iter();
@@ -5134,7 +5130,7 @@ exit $exit"#;
 			sandbox.cut_off(&folder, Action::ApplyStash { stash, staged, delete });
 			let said = sandbox.apply(&folder, Action::Undo(None));
 			let is_back = fs::read(folder.join("page.txt")).is_ok_and(|held| held == mine);
-			if !is_back && !matches!(said, Err(GitError::CopiesKept { .. })) {
+			if !is_back && !matches!(said, Err(Failure::CopiesKept { .. })) {
 				unnamed.push(format!("delete {delete}: {said:?}"));
 			}
 		}
@@ -5162,7 +5158,7 @@ exit $exit"#;
 			assert!(sandbox.apply(&folder, merge).is_err(), "{label}");
 			for _ in 0..2 {
 				let refused = sandbox.apply(&folder, Action::Undo(None));
-				assert_eq!(refused, Err(GitError::OperationInProgress), "{label}");
+				assert_eq!(refused, Err(Failure::OperationInProgress), "{label}");
 			}
 			sandbox.git(&folder, &["merge", "--abort"]);
 			let undone = sandbox.apply(&folder, Action::Undo(None));

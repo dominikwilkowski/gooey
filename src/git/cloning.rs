@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Login, LoginFailure, Repository},
+	super::{Failure, Login, LoginFailure, Repository},
 	crate::command::{Effect, Invocation, Runner},
 	jiff::Timestamp,
 	smol::fs,
@@ -18,7 +18,7 @@ impl Repository {
 		folder: &Path,
 		runner: &Arc<Runner>,
 		stop: impl Future<Output = ()>,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let address = address.into();
 		let addresses = [address.to_string_lossy().into_owned()];
 		// a name that says whose it is, because it stays behind when the app is killed halfway
@@ -29,16 +29,16 @@ impl Repository {
 		let clone = clone.operand(address)?.operand(".")?;
 		if let Some(parent) = folder.parent() {
 			let made = fs::create_dir_all(parent).await;
-			made.map_err(GitError::unwritable)?;
+			made.map_err(Failure::unwritable)?;
 		}
 		let made = fs::create_dir(&workshop).await;
-		made.map_err(GitError::unwritable)?;
+		made.map_err(Failure::unwritable)?;
 		// making the folder fails when anything is there, and from then on the place is taken
 		if let Err(error) = fs::create_dir(folder).await {
 			fs::remove_dir(&workshop).await.ok();
 			return Err(match error.kind() {
-				ErrorKind::AlreadyExists => GitError::FolderTaken,
-				kind => GitError::FileUnwritable(kind),
+				ErrorKind::AlreadyExists => Failure::FolderTaken,
+				kind => Failure::FileUnwritable(kind),
 			});
 		}
 		let mut stopped = false;
@@ -51,20 +51,20 @@ impl Repository {
 			Ok(outcome) if outcome.succeeded() => {
 				// this only replaces an empty folder, so whatever was put there meanwhile stays
 				let placed = fs::rename(&workshop, folder).await;
-				return placed.map_err(|_| GitError::ClonedBeside(workshop));
+				return placed.map_err(|_| Failure::ClonedBeside(workshop));
 			}
 			// git was stopped or died, and how much it cleaned up depends on how far it had come
 			Ok(outcome) if stopped || outcome.exit.is_none() => {
 				let removed = fs::remove_dir_all(&workshop).await;
 				match removed {
-					_ if !stopped => GitError::Refused(outcome),
-					Ok(()) => GitError::Stopped,
-					Err(error) => GitError::FileUnwritable(error.kind()),
+					_ if !stopped => Failure::Refused(outcome),
+					Ok(()) => Failure::Stopped,
+					Err(error) => Failure::FileUnwritable(error.kind()),
 				}
 			}
 			// git has emptied the folder, unless only the files could not be written and the history is all there,
 			// which it keeps and says so
-			failed => failed.map_or_else(GitError::Run, GitError::Refused),
+			failed => failed.map_or_else(Failure::Run, Failure::Refused),
 		};
 		fs::remove_dir(&workshop).await.ok();
 		// what could not be removed goes where the clone was asked for, and with nothing left that place is freed
@@ -82,7 +82,7 @@ mod tests {
 	use {
 		crate::{
 			command::{Effect, InvocationError, LogError, RunError},
-			git::{GitError, Repository},
+			git::{Failure, Repository},
 			sandbox::{Random, Sandbox},
 		},
 		smol::{Timer, future},
@@ -99,13 +99,13 @@ mod tests {
 	};
 
 	impl Sandbox {
-		fn clone(&self, address: impl Into<OsString>, folder: &Path) -> Result<(), GitError> {
+		fn clone(&self, address: impl Into<OsString>, folder: &Path) -> Result<(), Failure> {
 			let clone = Repository::clone_to(address, folder, self.runner(), future::pending());
 			smol::block_on(clone)
 		}
 
 		/// a clone that is stopped as soon as something writes the file `beat` into the sandbox
-		fn clone_until_the_beat(&self, address: impl Into<OsString>, folder: &Path) -> Result<(), GitError> {
+		fn clone_until_the_beat(&self, address: impl Into<OsString>, folder: &Path) -> Result<(), Failure> {
 			let beat = self.root().join("beat");
 			let stop = async {
 				while !beat.exists() {
@@ -116,7 +116,7 @@ mod tests {
 		}
 
 		/// a clone of a real repository that is stopped while its files are written, right after `meanwhile`
-		fn clone_stopped_after(&self, folder: &Path, meanwhile: impl FnOnce()) -> Result<(), GitError> {
+		fn clone_stopped_after(&self, folder: &Path, meanwhile: impl FnOnce()) -> Result<(), Failure> {
 			let files: [(&str, &[u8]); 2] = [(".gitattributes", b"slow filter=slow\n"), ("slow", b"1\n")];
 			let source = self.committed("source", &files);
 			self.my_settings(&format!("[filter \"slow\"]\n\tsmudge = {}\n", self.slow_program().display()));
@@ -208,7 +208,7 @@ mod tests {
 		let before = sandbox.snapshot(&places).files;
 		for name in &names {
 			let taken = sandbox.clone(&source, &places.join(name));
-			assert_eq!(taken, Err(GitError::FolderTaken), "{name:?}");
+			assert_eq!(taken, Err(Failure::FolderTaken), "{name:?}");
 		}
 		assert_eq!(sandbox.snapshot(&places).files, before);
 		assert_eq!(Sandbox::names_in(&places), names);
@@ -228,14 +228,14 @@ mod tests {
 			("", InvocationError::EmptyOperand),
 		] {
 			let folder = sandbox.root().join("new/clone");
-			assert_eq!(sandbox.clone(address, &folder), Err(GitError::Invocation(error)), "{address:?}");
+			assert_eq!(sandbox.clone(address, &folder), Err(Failure::Invocation(error)), "{address:?}");
 			assert!(!sandbox.root().join("new").exists(), "{address:?}");
 		}
 		assert_eq!(sandbox.clones(), 0);
 		// an address that names a program goes to git, which starts none unless my own settings say so
 		let program = format!("ext::touch {}", ran.display());
 		let refused = sandbox.clone(program, &sandbox.root().join("clone"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(!ran.exists(), "the address ran a program");
 	}
 
@@ -254,7 +254,7 @@ mod tests {
 		let halfway = format!("file://{}", damaged.display());
 		for address in [missing.into_os_string(), OsString::from(halfway)] {
 			let failed = sandbox.clone(&address, &places.join("clone"));
-			let Err(GitError::Refused(outcome)) = failed else { panic!("{address:?}: {failed:?}") };
+			let Err(Failure::Refused(outcome)) = failed else { panic!("{address:?}: {failed:?}") };
 			assert_eq!(outcome.exit, Some(128), "{address:?}");
 			assert!(String::from_utf8_lossy(&outcome.errors).contains("fatal: "), "{outcome:?}");
 			assert_eq!(Sandbox::names_in(&places), ["neighbor"], "{address:?}");
@@ -265,7 +265,7 @@ mod tests {
 	fn clone_to_test_command_that_never_started_leaves_no_folder_behind() {
 		let sandbox = Sandbox::with_git(PathBuf::from("/nonexistent/git"));
 		let folder = sandbox.root().join("clone");
-		assert_eq!(sandbox.clone("address", &folder), Err(GitError::Run(RunError::Start(ErrorKind::NotFound))));
+		assert_eq!(sandbox.clone("address", &folder), Err(Failure::Run(RunError::Start(ErrorKind::NotFound))));
 		assert!(!folder.exists());
 
 		let sandbox = Sandbox::with_program("true");
@@ -274,7 +274,7 @@ mod tests {
 		let unlogged = sandbox.clone("address", &folder);
 		fs::set_permissions(&log, Permissions::from_mode(0o700)).expect("writable again");
 		let denied = LogError::Write(ErrorKind::PermissionDenied);
-		assert_eq!(unlogged, Err(GitError::Run(RunError::Log(denied))));
+		assert_eq!(unlogged, Err(Failure::Run(RunError::Log(denied))));
 		assert!(!folder.exists());
 	}
 
@@ -284,7 +284,7 @@ mod tests {
 		let closed = sandbox.root().join("closed");
 		fs::create_dir(&closed).expect("a new folder");
 		fs::set_permissions(&closed, Permissions::from_mode(0o500)).expect("read-only");
-		let denied = Err(GitError::FileUnwritable(ErrorKind::PermissionDenied));
+		let denied = Err(Failure::FileUnwritable(ErrorKind::PermissionDenied));
 		for name in ["clone", "above/clone"] {
 			assert_eq!(sandbox.clone("address", &closed.join(name)), denied);
 		}
@@ -298,7 +298,7 @@ mod tests {
 		sandbox.my_settings("[protocol \"ext\"]\n\tallow = always\n");
 		let address = format!("ext::{}", sandbox.slow_program().display());
 		let folder = sandbox.root().join("clone");
-		assert_eq!(sandbox.clone_until_the_beat(address, &folder), Err(GitError::Stopped));
+		assert_eq!(sandbox.clone_until_the_beat(address, &folder), Err(Failure::Stopped));
 		let seen = fs::read_to_string(sandbox.root().join("beat")).expect("it ran");
 		assert_eq!(seen, ".git\n", "the clone had not begun when it was stopped");
 		assert!(!folder.exists());
@@ -311,7 +311,7 @@ mod tests {
 		let source = sandbox.committed("source", &files);
 		sandbox.my_settings(&format!("[filter \"slow\"]\n\tsmudge = {}\n", sandbox.slow_program().display()));
 		let folder = sandbox.root().join("clone");
-		assert_eq!(sandbox.clone_until_the_beat(source, &folder), Err(GitError::Stopped));
+		assert_eq!(sandbox.clone_until_the_beat(source, &folder), Err(Failure::Stopped));
 		let seen = fs::read_to_string(sandbox.root().join("beat")).expect("it ran");
 		// from here on git itself leaves everything where it is
 		assert_eq!(seen, ".git\n.gitattributes\nbefore\n");
@@ -325,7 +325,7 @@ mod tests {
 			Sandbox::repeats(":", "mkdir -p \"$here\"; echo x >> \"$here/part\"; touch \"$here/../beat\"; sleep 0.02")
 		));
 		let folder = sandbox.root().join("clone");
-		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(GitError::Stopped));
+		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(Failure::Stopped));
 		thread::sleep(Duration::from_millis(300));
 		assert!(!folder.exists());
 	}
@@ -337,7 +337,7 @@ mod tests {
 			Sandbox::waits_while(":")
 		));
 		let folder = sandbox.root().join("clone");
-		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(GitError::Stopped));
+		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(Failure::Stopped));
 		assert!(!folder.exists());
 	}
 
@@ -346,7 +346,7 @@ mod tests {
 		let sandbox = Sandbox::with_program("echo x > part\necho 'fatal: out of memory' >&2\nkill -9 $$");
 		let folder = sandbox.root().join("clone");
 		let died = sandbox.clone("address", &folder);
-		let Err(GitError::Refused(outcome)) = died else { panic!("{died:?}") };
+		let Err(Failure::Refused(outcome)) = died else { panic!("{died:?}") };
 		assert_eq!((outcome.exit, outcome.errors), (None, Vec::from(b"fatal: out of memory\n")));
 		assert!(!folder.exists());
 	}
@@ -362,9 +362,9 @@ mod tests {
 			assert_eq!(Sandbox::names_in(&folder), ["locked"]);
 			fs::set_permissions(folder.join("locked"), Permissions::from_mode(0o700)).expect("writable again for cleanup");
 		}
-		assert_eq!(answers.0, Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(answers.0, Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		// what git said about its own end counts for more
-		let Err(GitError::Refused(outcome)) = answers.1 else { panic!("{:?}", answers.1) };
+		let Err(Failure::Refused(outcome)) = answers.1 else { panic!("{:?}", answers.1) };
 		assert_eq!(outcome.errors, b"fatal: broken\n");
 	}
 
@@ -375,7 +375,7 @@ mod tests {
 		assert_eq!(sandbox.clone("address", &folder), Ok(()));
 		assert_eq!(Sandbox::names_in(&folder), ["file"]);
 		// and the next clone there finds it taken, however early it is stopped
-		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(GitError::FolderTaken));
+		assert_eq!(sandbox.clone_until_the_beat("address", &folder), Err(Failure::FolderTaken));
 		assert_eq!(Sandbox::names_in(&folder), ["file"]);
 	}
 
@@ -446,7 +446,7 @@ mod tests {
 			Some("mine\n"),
 			"a folder that this clone did not make is gone: {stopped:?}"
 		);
-		assert_eq!(stopped, Err(GitError::Stopped));
+		assert_eq!(stopped, Err(Failure::Stopped));
 		let beside = Sandbox::names_in(sandbox.root());
 		assert!(beside.iter().all(|name| !name.to_string_lossy().starts_with("gooey-clone-")), "{beside:?}");
 	}
@@ -463,7 +463,7 @@ mod tests {
 			Some("mine\n"),
 			"a file that this clone did not make is gone: {stopped:?}"
 		);
-		assert_eq!(stopped, Err(GitError::Stopped));
+		assert_eq!(stopped, Err(Failure::Stopped));
 		let beside = Sandbox::names_in(sandbox.root());
 		assert!(beside.iter().all(|name| !name.to_string_lossy().starts_with("gooey-clone-")), "{beside:?}");
 	}
@@ -479,7 +479,7 @@ mod tests {
 		thread::sleep(Duration::from_secs(1));
 		assert_eq!(
 			(stopped, folder.exists()),
-			(Err(GitError::Stopped), false),
+			(Err(Failure::Stopped), false),
 			"the helper was still writing when the clone was called stopped"
 		);
 	}
@@ -494,7 +494,7 @@ mod tests {
 		let started = Instant::now();
 		let stopped = sandbox.clone_until_the_beat("address", &folder);
 		let waited = started.elapsed();
-		assert_eq!(stopped, Err(GitError::Stopped));
+		assert_eq!(stopped, Err(Failure::Stopped));
 		assert!(waited < Duration::from_secs(8), "stopping took {waited:?}, as long as the helper lived");
 	}
 
@@ -506,7 +506,7 @@ mod tests {
 		let places = sandbox.root().join("places");
 		let stopped = sandbox.clone_until_the_beat("address", &places.join("clone"));
 		thread::sleep(Duration::from_secs(1));
-		assert_eq!((stopped, Sandbox::names_in(&places)), (Err(GitError::Stopped), Vec::new()));
+		assert_eq!((stopped, Sandbox::names_in(&places)), (Err(Failure::Stopped), Vec::new()));
 	}
 
 	#[test]
@@ -519,7 +519,7 @@ mod tests {
 			let sandbox = Sandbox::with_program(&format!("echo done > file\n{put}"));
 			let places = sandbox.root().join("places");
 			let cloned = sandbox.clone("address", &places.join("clone"));
-			let Err(GitError::ClonedBeside(beside)) = cloned else { panic!("{put}: {cloned:?}") };
+			let Err(Failure::ClonedBeside(beside)) = cloned else { panic!("{put}: {cloned:?}") };
 			assert_eq!(beside.parent(), Some(places.as_path()), "{put}");
 			let read = |file| fs::read_to_string(file).expect("a file");
 			assert_eq!(read(beside.join("file")), "done\n", "{put}");
@@ -536,7 +536,7 @@ mod tests {
 		let source = real.committed("source", &[("large", &large)]);
 		let folder = sandbox.root().join("clone");
 		let failed = sandbox.clone(format!("file://{}", source.display()), &folder);
-		let Err(GitError::Refused(outcome)) = failed else { panic!("{failed:?}") };
+		let Err(Failure::Refused(outcome)) = failed else { panic!("{failed:?}") };
 		let words = String::from_utf8_lossy(&outcome.errors);
 		assert!(words.contains("File too large"), "{words}");
 		assert!(!folder.exists(), "{words}");

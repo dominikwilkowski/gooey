@@ -2,7 +2,8 @@ use {
 	super::{Folder, Unusable},
 	crate::{
 		command::{Effect, Invocation, Runner},
-		git::{GitError, Repository, Warnings},
+		git::{Repository, Warnings},
+		vcs::Failure,
 	},
 	smol::fs,
 	std::{
@@ -22,7 +23,7 @@ pub enum CreateError {
 	Exists,
 	NotMade(ErrorKind),
 	/// the folder was made and git did not make a repository of it
-	Git(GitError),
+	Git(Failure),
 }
 
 impl Display for CreateError {
@@ -98,10 +99,10 @@ mod tests {
 		super::{CreateError, NewRepository},
 		crate::{
 			command::{Effect, RunError},
-			git::{GitError, Repository},
+			git::Repository,
 			repository::{Folder, Unusable},
 			sandbox::Sandbox,
-			vcs::Head,
+			vcs::{Failure, Head},
 		},
 		std::{
 			ffi::OsString,
@@ -293,20 +294,20 @@ mod tests {
 			(made, Sandbox::names_in(&parent))
 		};
 		let (made, left) = refused(&Sandbox::with_program("echo 'fatal: no' >&2; exit 128"));
-		let Err(CreateError::Git(GitError::Refused(outcome))) = made else { panic!("{made:?}") };
+		let Err(CreateError::Git(Failure::Refused(outcome))) = made else { panic!("{made:?}") };
 		assert_eq!(outcome.errors, b"fatal: no\n");
 		assert_eq!(left, [""; 0]);
 		let (made, left) = refused(&Sandbox::with_program("kill -9 $$"));
-		let Err(CreateError::Git(GitError::Refused(outcome))) = made else { panic!("{made:?}") };
+		let Err(CreateError::Git(Failure::Refused(outcome))) = made else { panic!("{made:?}") };
 		assert_eq!(outcome.exit, None);
 		assert_eq!(left, [""; 0]);
 		let (made, left) = refused(&Sandbox::with_git(PathBuf::from("/no such program")));
-		assert_eq!(made, Err(CreateError::Git(GitError::Run(RunError::Start(ErrorKind::NotFound)))));
+		assert_eq!(made, Err(CreateError::Git(Failure::Run(RunError::Start(ErrorKind::NotFound)))));
 		assert_eq!(left, [""; 0]);
 		// what git has started to write is for me to look at, and is never cleared away
 		let half = Sandbox::with_program("mkdir .git && echo half > .git/HEAD && exit 1");
 		let (made, left) = refused(&half);
-		let Err(CreateError::Git(GitError::Refused(outcome))) = made else { panic!("{made:?}") };
+		let Err(CreateError::Git(Failure::Refused(outcome))) = made else { panic!("{made:?}") };
 		assert_eq!(outcome.exit, Some(1));
 		assert_eq!(left, ["project"]);
 		assert_eq!(fs::read(half.root().join("default folder/project/.git/HEAD")).expect("readable"), b"half\n");
@@ -329,7 +330,7 @@ mod tests {
 		assert_eq!(sandbox.unborn(&parent.join("project")), Some(OsString::from("trunk/one")));
 		for branch in ["two words", "--bare", "a..b", "@{-1}"] {
 			let made = create("other", branch);
-			assert!(matches!(made, Err(CreateError::Git(GitError::Refused(_)))), "{made:?}");
+			assert!(matches!(made, Err(CreateError::Git(Failure::Refused(_)))), "{made:?}");
 			assert!(!parent.join("other").exists(), "{branch}");
 		}
 	}

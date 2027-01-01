@@ -1,9 +1,9 @@
 use {
 	crate::{
 		command::{ActivityLog, Effect, Entry, Invocation, Outcome, Runner},
-		git::{Action, Done, GitError, Repository, Side},
+		git::{Action, Done, Repository, Side},
 		undo::{Journal, JournalError},
-		vcs::{Body, FileDiff, FileState, LineId, LineKind},
+		vcs::{Body, Failure, FileDiff, FileState, LineId, LineKind},
 	},
 	smol::{Timer, future},
 	std::{
@@ -452,7 +452,7 @@ impl Sandbox {
 
 	/// on a stack of half the size that the threads behind the interface have, because a change that needs more
 	/// ends the whole app
-	pub fn apply(&self, folder: &Path, action: Action) -> Result<Done, GitError> {
+	pub fn apply(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
 		let repository = self.open(folder);
 		thread::scope(|scope| {
 			let small = thread::Builder::new().stack_size(384 * 1024);
@@ -498,7 +498,7 @@ impl Sandbox {
 		let done = self.apply(folder, action);
 		let named = match &done {
 			Ok(Done::WroteOver { files, .. }) if ended.is_empty() => files,
-			Err(GitError::WroteOver { files, .. }) if !ended.is_empty() => files,
+			Err(Failure::WroteOver { files, .. }) if !ended.is_empty() => files,
 			_ => panic!("{said}: {done:?}"),
 		};
 		assert_eq!(*named, files.iter().map(PathBuf::from).collect::<Vec<_>>());

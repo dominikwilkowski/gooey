@@ -549,9 +549,7 @@ pub(super) mod tests {
 	use {
 		super::{BranchList, Line, MainWindow, Picked, Section},
 		crate::{
-			git::{
-				Action, GitError, Hooks, InProgress, MergeCommit, NewBranch, NewWorktree, PushTo, Risk, SignOff, TreeBranch,
-			},
+			git::{Action, Hooks, InProgress, MergeCommit, NewBranch, NewWorktree, PushTo, Risk, SignOff, TreeBranch},
 			sandbox::Sandbox,
 			settings::SettingsFile,
 			ui::{
@@ -565,7 +563,7 @@ pub(super) mod tests {
 				working_copy::WorkingCopy,
 				worktree_sheet::WorktreeSheet,
 			},
-			vcs::{self, Place},
+			vcs::{self, Failure, Place},
 		},
 		gpui::{
 			App, AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -1480,7 +1478,7 @@ pub(super) mod tests {
 		assert!(!shown.asks());
 		fs::write(goes_on, "").expect("written");
 		shown.until("refused", |shown| {
-			shown.session(|session| matches!(session.report, Some(Err(GitError::RebasesAnother)))).then_some(())
+			shown.session(|session| matches!(session.report, Some(Err(Failure::RebasesAnother)))).then_some(())
 		});
 	}
 

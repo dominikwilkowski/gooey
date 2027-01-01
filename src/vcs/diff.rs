@@ -393,8 +393,9 @@ mod tests {
 		super::{Blobs, Body, FileDiff, Hunk, Line, LineKind},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Allowed, GitError, Repository, Side},
+			git::{Allowed, Repository, Side},
 			sandbox::{Random, Sandbox},
+			vcs::Failure,
 		},
 		std::{
 			fs::{self, Permissions},
@@ -677,7 +678,7 @@ mod tests {
 		// the repository names a program now, which needs my permission, and even with it the diff keeps its shape
 		let open =
 			|allowed: &[Allowed]| smol::block_on(Repository::open(&repository, Arc::clone(sandbox.runner()), allowed));
-		let Err(GitError::NamesPrograms(asked)) = open(&[]) else { panic!("an external diff program needs permission") };
+		let Err(Failure::NamesPrograms(asked)) = open(&[]) else { panic!("an external diff program needs permission") };
 		let allowed = open(std::slice::from_ref(&asked)).expect("what was allowed opens");
 		let files = smol::block_on(allowed.diff(Side::Unstaged, &[Path::new("file")])).expect("the diff is readable");
 		assert!(
@@ -761,7 +762,7 @@ mod tests {
 		// git lists a repository inside the repository as one untracked entry, and that entry is a folder
 		sandbox.repository("untracked/nested");
 		for unreadable in ["nested", "nested/", "folder", "does not exist"] {
-			assert!(matches!(diff(unreadable), Err(GitError::FileUnreadable(_))), "{unreadable}: {:?}", diff(unreadable));
+			assert!(matches!(diff(unreadable), Err(Failure::FileUnreadable(_))), "{unreadable}: {:?}", diff(unreadable));
 		}
 	}
 
@@ -833,10 +834,10 @@ mod tests {
 		// the file list showed dir/file, and before the click the folder was swapped for a link
 		symlink(&outside, repository.join("dir")).expect("symlink");
 		let diff = smol::block_on(sandbox.open(&repository).untracked_diff(Path::new("dir/file")));
-		assert!(matches!(diff, Err(GitError::FileUnreadable(_))), "{diff:?}");
+		assert!(matches!(diff, Err(Failure::FileUnreadable(_))), "{diff:?}");
 		for climbing in ["../outside/file", "/etc/hosts", "dir/../../outside/file"] {
 			let diff = smol::block_on(sandbox.open(&repository).untracked_diff(Path::new(climbing)));
-			assert!(matches!(diff, Err(GitError::FileUnreadable(_))), "{climbing}: {diff:?}");
+			assert!(matches!(diff, Err(Failure::FileUnreadable(_))), "{climbing}: {diff:?}");
 		}
 	}
 
@@ -847,7 +848,7 @@ mod tests {
 		let made = std::process::Command::new("mkfifo").arg(repository.join("pipe")).status().expect("mkfifo runs");
 		assert!(made.success());
 		let diff = smol::block_on(sandbox.open(&repository).untracked_diff(Path::new("pipe")));
-		assert!(matches!(diff, Err(GitError::FileUnreadable(_))), "{diff:?}");
+		assert!(matches!(diff, Err(Failure::FileUnreadable(_))), "{diff:?}");
 	}
 
 	#[test]

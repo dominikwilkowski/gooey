@@ -1,5 +1,5 @@
 use {
-	super::{Done, Field, GitError, Repository, Warnings},
+	super::{Done, Failure, Field, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation, Redacted},
 		undo::{Entry, JournalError, Kind, RemoteReference, RemoteSetting, State},
@@ -117,18 +117,18 @@ pub struct GoesWithRemote {
 	/// the branches of mine that follow one of its branches or are pushed to it
 	pub followers: Vec<OsString>,
 	/// why there would be no undo for a removal, and nothing where there is one
-	pub no_undo: Option<GitError>,
+	pub no_undo: Option<Failure>,
 	/// the same for another name, as far as it can be said before the name is known
-	pub no_undo_of_a_rename: Option<GitError>,
+	pub no_undo_of_a_rename: Option<Failure>,
 }
 
 impl Repository {
 	/// what removing or renaming a remote takes along here, and whether an undo could bring it back
-	pub async fn goes_with_remote(&self, name: &OsStr) -> Result<GoesWithRemote, GitError> {
+	pub async fn goes_with_remote(&self, name: &OsStr) -> Result<GoesWithRemote, Failure> {
 		let remote = name.as_bytes();
 		let names = [remote.to_vec()];
 		let State::Remotes { settings, branches, .. } = self.remote_state(&names, true).await? else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let uses = settings
 			.iter()
@@ -151,7 +151,7 @@ impl Repository {
 		});
 		let can_be_renamed = self.can_come_back(remote, None).await?;
 		let can_be_removed = can_be_renamed && self.maps_into_its_own(remote).await?;
-		let unkept = GitError::RemoteBranchesNotKept;
+		let unkept = Failure::RemoteBranchesNotKept;
 		Ok(GoesWithRemote {
 			branches: own.collect(),
 			followers: followers.map(|branch| OsStr::from_bytes(branch).to_owned()).collect(),
@@ -161,13 +161,13 @@ impl Repository {
 	}
 
 	/// the remotes of the repository with their addresses, for the interface
-	pub async fn remotes(&self) -> Result<Vec<Remote>, GitError> {
+	pub async fn remotes(&self) -> Result<Vec<Remote>, Failure> {
 		Ok(Remote::parse(&self.own_settings().await?))
 	}
 
 	/// makes a remote, for which git writes settings and asks nobody at the address
 	/// remote branches that an older remote of the name left behind pass for its own, as they do for git
-	pub(super) async fn add_remote(&self, name: &OsStr, address: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn add_remote(&self, name: &OsStr, address: &OsStr) -> Result<Done, Failure> {
 		Self::takes_address(address)?;
 		let add = Invocation::git(Effect::Writes, &self.folder, &["remote", "add"]);
 		let add = add.operand(name)?.operand(address)?;
@@ -179,12 +179,7 @@ impl Repository {
 
 	/// gives a remote the addresses that a dialog has at its end, where an address that is still as the dialog
 	/// showed it at its start was not edited and stays as it is, with the secret that the list did not show
-	pub(super) async fn edit_remote(
-		&self,
-		shown: &Remote,
-		fetch: &OsStr,
-		push: Option<&OsStr>,
-	) -> Result<Done, GitError> {
+	pub(super) async fn edit_remote(&self, shown: &Remote, fetch: &OsStr, push: Option<&OsStr>) -> Result<Done, Failure> {
 		let name = &shown.name;
 		let edited = name.as_bytes();
 		let is_shown = |address: &OsStr, shown: &[String]| {
@@ -227,7 +222,7 @@ impl Repository {
 
 	/// gives a remote another name, which git also gives to its remote branches and to what the branches say about
 	/// following it
-	pub(super) async fn rename_remote(&self, from: &OsStr, to: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn rename_remote(&self, from: &OsStr, to: &OsStr) -> Result<Done, Failure> {
 		let rename = Invocation::git(Effect::Writes, &self.folder, &["remote", "rename"]);
 		let rename = rename.operand(from)?.operand(to)?;
 		let (old, new) = (from.as_bytes(), to.as_bytes());
@@ -242,7 +237,7 @@ impl Repository {
 
 	/// removes a remote, with which git removes its remote branches and what the branches say about following it
 	/// the commits of the remote branches are kept for as long as the undo entry lives
-	pub(super) async fn remove_remote(&self, name: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn remove_remote(&self, name: &OsStr) -> Result<Done, Failure> {
 		let remove = Invocation::git(Effect::Writes, &self.folder, &["remote", "remove"]);
 		let remove = remove.operand(name)?;
 		let removed = name.as_bytes();
@@ -257,16 +252,16 @@ impl Repository {
 
 	/// has git rename or remove a remote of which an undo could not bring everything back, and says so
 	/// an undo entry would promise more than it can keep, so there is none
-	async fn without_undo(&self, change: Invocation) -> Result<Done, GitError> {
+	async fn without_undo(&self, change: Invocation) -> Result<Done, Failure> {
 		self.succeed(change).await?;
-		Err(GitError::NotRecorded(Box::new(GitError::RemoteBranchesNotKept)))
+		Err(Failure::NotRecorded(Box::new(Failure::RemoteBranchesNotKept)))
 	}
 
 	/// whether the mappings of a remote write its remote branches under its own name and nowhere else, where an
 	/// undo entry would not know of what git removes with the remote
 	/// git goes by every mapping of the remote that it finds, also in my own settings and in a file that the
 	/// settings include, so this look does too
-	async fn maps_into_its_own(&self, remote: &[u8]) -> Result<bool, GitError> {
+	async fn maps_into_its_own(&self, remote: &[u8]) -> Result<bool, Failure> {
 		let every = Invocation::git(Effect::Reads, &self.folder, &Self::EVERY_SETTING);
 		let listing = Self::read(&self.runner, every, Warnings::SpoilTheAnswer).await?;
 		let among = &b"refs/remotes/"[..];
@@ -288,7 +283,7 @@ impl Repository {
 	/// what the repository knows about some remotes, in the form the undo journal compares
 	/// an edit changes the settings of the remote itself and nothing else, so its state is without what the
 	/// branches say and without the remote branches, and what happens to those since is nothing to its undo
-	pub(super) async fn remote_state(&self, names: &[Vec<u8>], with_branches: bool) -> Result<State, GitError> {
+	pub(super) async fn remote_state(&self, names: &[Vec<u8>], with_branches: bool) -> Result<State, Failure> {
 		let listing = self.own_settings().await?;
 		let is_recorded = if with_branches { RemoteSetting::is_about } else { RemoteSetting::is_of };
 		let settings = Self::each_setting(&listing)
@@ -312,7 +307,7 @@ impl Repository {
 	}
 
 	/// the remote branches of some remotes as they are
-	async fn remote_branches_of(&self, names: &[Vec<u8>]) -> Result<Vec<RemoteReference>, GitError> {
+	async fn remote_branches_of(&self, names: &[Vec<u8>]) -> Result<Vec<RemoteReference>, Failure> {
 		let listed = self.listed_under("refs/remotes").await?;
 		// one that points at anything but a remote branch of these remotes, such as a branch of mine, is not written
 		// down, because an entry that could bring one back could also be made to plant one
@@ -326,9 +321,9 @@ impl Repository {
 	}
 
 	/// takes back an action that added, edited, renamed or removed a remote
-	pub(super) async fn put_remotes_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
-		let damaged = GitError::Journal(JournalError::Damaged);
+	pub(super) async fn put_remotes_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
+		let damaged = Failure::Journal(JournalError::Damaged);
 		let (
 			State::Remotes { names, settings: before, branches, references },
 			State::Remotes { settings: left, references: moved, .. },
@@ -423,7 +418,7 @@ impl Repository {
 		before: &[RemoteSetting],
 		present: &[RemoteSetting],
 		theirs: &BTreeSet<&[u8]>,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let (wanted, present) = (Remote::by_name(before), Remote::by_name(present));
 		let every = wanted.keys().chain(present.keys()).copied();
 		let differing =
@@ -457,7 +452,7 @@ impl Repository {
 		&self,
 		references: &[RemoteReference],
 		listed: &[RemoteReference],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let gone = references.iter().filter(|reference| listed.iter().all(|listed| listed.name != reference.name));
 		let (pointers, own) = gone.partition::<Vec<_>, _>(|gone| !gone.points_at.is_empty());
 		if !own.is_empty() {
@@ -483,7 +478,7 @@ impl Repository {
 	/// others and bring them back as they are
 	/// git moves and removes whatever is in the folder of the remote, and the undo of a rename moves back whatever
 	/// is in the folder of the new name
-	async fn can_come_back(&self, remote: &[u8], new: Option<&[u8]>) -> Result<bool, GitError> {
+	async fn can_come_back(&self, remote: &[u8], new: Option<&[u8]>) -> Result<bool, Failure> {
 		let remotes = self.remotes().await?;
 		let others = remotes.iter().filter(|other| other.name.as_bytes() != remote);
 		if !self.stands_apart(remote, others)? {
@@ -513,7 +508,7 @@ impl Repository {
 		&self,
 		name: &[u8],
 		remotes: impl Iterator<Item = &'remote Remote>,
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		for other in remotes.map(|remote| remote.name.as_bytes()) {
 			if !self.are_apart(&Remote::folder(other), &Remote::folder(name))? {
 				return Ok(false);
@@ -524,10 +519,10 @@ impl Repository {
 
 	/// refuses an address with the mark in it that the list of remotes shows where a secret is
 	/// the mark is the app's own and no part of an address, and written back it would take the place of a secret
-	fn takes_address(address: &OsStr) -> Result<(), GitError> {
+	fn takes_address(address: &OsStr) -> Result<(), Failure> {
 		let mut windows = address.as_bytes().windows(Redacted::MARKER.len());
 		if windows.any(|window| window == Redacted::MARKER) {
-			return Err(GitError::MarkInAddress);
+			return Err(Failure::MarkInAddress);
 		}
 		Ok(())
 	}
@@ -539,7 +534,7 @@ mod tests {
 		super::Remote,
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Allowed, Done, GitError, NamedProgram, Repository},
+			git::{Action, Allowed, Done, Failure, NamedProgram, Repository},
 			sandbox::{Random, Sandbox},
 			undo::{Journal, Kind, State},
 		},
@@ -594,15 +589,15 @@ mod tests {
 		}
 
 		/// what the app says after git took along remote branches that no undo could bring back as they were
-		fn no_undo() -> Result<Done, GitError> {
-			Err(GitError::NotRecorded(Box::new(GitError::RemoteBranchesNotKept)))
+		fn no_undo() -> Result<Done, Failure> {
+			Err(Failure::NotRecorded(Box::new(Failure::RemoteBranchesNotKept)))
 		}
 
 		/// a git that fails at the command whose number a file names, counted from when the file is written
 		const STOPS_AT_A_COMMAND: &'static str = "stop=\"$(dirname \"$0\")/stop\"\nif [ -f \"$stop\" ]; then\n\tleft=$(($(cat \"$stop\") - 1))\n\techo \"$left\" > \"$stop\"\n\tif [ \"$left\" = 0 ]; then echo 'fatal: stopped here' >&2; exit 1; fi\nfi\nexec git \"$@\"";
 
 		/// tries an undo that fails at its command of this number, and says whether the undo needed that many
-		fn undo_stopped_at(&self, folder: &Path, number: u32) -> (Result<Done, GitError>, bool) {
+		fn undo_stopped_at(&self, folder: &Path, number: u32) -> (Result<Done, Failure>, bool) {
 			let stop = self.root().join("stop");
 			fs::write(&stop, number.to_string()).expect("written");
 			let undone = self.apply(folder, Action::Undo(None));
@@ -721,8 +716,8 @@ mod tests {
 		let (folder, _) = sandbox.with_remote("names");
 		let start = (sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder));
 		// who refuses each name: the app before git sees it, for the reason given, or git in its own words
-		let option = Some(GitError::Invocation(InvocationError::OperandLooksLikeOption));
-		let empty = Some(GitError::Invocation(InvocationError::EmptyOperand));
+		let option = Some(Failure::Invocation(InvocationError::OperandLooksLikeOption));
+		let empty = Some(Failure::Invocation(InvocationError::EmptyOperand));
 		let refused = [
 			("-x", option.clone()),
 			("--mirror=push", option.clone()),
@@ -750,7 +745,7 @@ mod tests {
 			for action in [Sandbox::add_remote(name, "../names.git"), Sandbox::rename_remote("origin", name)] {
 				let answer = sandbox.apply(&folder, action.clone());
 				match (&answer, &by_the_app) {
-					(Err(GitError::Refused(_)), None) => {}
+					(Err(Failure::Refused(_)), None) => {}
 					(Err(refusal), Some(expected)) if refusal == expected => {}
 					_ => panic!("{action:?}: {answer:?}"),
 				}
@@ -759,7 +754,7 @@ mod tests {
 		}
 		// git refuses this one for a new remote only
 		let inside = sandbox.apply(&folder, Sandbox::add_remote("origin/fork", "../names.git"));
-		assert!(matches!(inside, Err(GitError::Refused(_))), "{inside:?}");
+		assert!(matches!(inside, Err(Failure::Refused(_))), "{inside:?}");
 		assert_eq!(sandbox.remote_state(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// odd and still a name that git and this disk take as it is written
@@ -815,7 +810,7 @@ mod tests {
 				sandbox.edit_remote(&folder, "origin", "../options.git", Some(address)),
 			] {
 				let refused = sandbox.apply(&folder, action.clone());
-				assert!(matches!(refused, Err(GitError::Invocation(_))), "{action:?}: {refused:?}");
+				assert!(matches!(refused, Err(Failure::Invocation(_))), "{action:?}: {refused:?}");
 				assert_eq!(sandbox.sorted_settings(&folder), start, "{action:?}");
 			}
 		}
@@ -870,7 +865,7 @@ mod tests {
 			sandbox.edit_remote(&folder, "origin", marked, None),
 			sandbox.edit_remote(&folder, "origin", &shown, Some(marked)),
 		] {
-			assert_eq!(sandbox.apply(&folder, action.clone()), Err(GitError::MarkInAddress), "{action:?}");
+			assert_eq!(sandbox.apply(&folder, action.clone()), Err(Failure::MarkInAddress), "{action:?}");
 			assert_eq!(sandbox.sorted_settings(&folder), start, "{action:?}");
 		}
 		// a name to log in with is no secret, and neither is a folder
@@ -915,12 +910,12 @@ mod tests {
 				folder: folder.clone(),
 				programs: vec![NamedProgram { setting: String::from(setting), program: String::from(address) }],
 			};
-			assert_eq!(smol::block_on(repository.apply(Action::Undo(None))), Err(GitError::NamesPrograms(asked.clone())));
+			assert_eq!(smol::block_on(repository.apply(Action::Undo(None))), Err(Failure::NamesPrograms(asked.clone())));
 			let open = |allowed: &[Allowed]| {
 				let opened = Repository::open(&folder, Arc::clone(sandbox.runner()), allowed);
 				smol::block_on(opened)
 			};
-			assert_eq!(open(&[]).map(drop), Err(GitError::NamesPrograms(asked.clone())));
+			assert_eq!(open(&[]).map(drop), Err(Failure::NamesPrograms(asked.clone())));
 			let allowed = open(&[asked]).expect("allowed");
 			let undone = smol::block_on(allowed.apply(Action::Undo(None)));
 			assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");
@@ -998,7 +993,7 @@ mod tests {
 				sandbox.edit_remote(&folder, name, "../elsewhere.git", None),
 			] {
 				let refused = sandbox.apply(&folder, action.clone());
-				assert!(matches!(refused, Err(GitError::Refused(_) | GitError::Invocation(_))), "{action:?}: {refused:?}");
+				assert!(matches!(refused, Err(Failure::Refused(_) | Failure::Invocation(_))), "{action:?}: {refused:?}");
 				assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), start, "{action:?}");
 			}
 		}
@@ -1087,7 +1082,7 @@ mod tests {
 		let left = (sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder));
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Remove remote origin")))
+			Err(Failure::UndoStale(String::from("Remove remote origin")))
 		);
 		// a remote that came back without its remote branches would look as if it had none
 		assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), left);
@@ -1104,7 +1099,7 @@ mod tests {
 			// an undo entry that brought such a pointer back would be one that the journal refuses to read, and git
 			// itself gives up on the rename
 			let done = sandbox.apply(&folder, action.clone());
-			assert!(done == Sandbox::no_undo() || matches!(done, Err(GitError::Refused(_))), "{action:?}: {done:?}");
+			assert!(done == Sandbox::no_undo() || matches!(done, Err(Failure::Refused(_))), "{action:?}: {done:?}");
 			assert_eq!(sandbox.snapshot(&folder), mine, "{action:?}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None));
 		}
@@ -1134,7 +1129,7 @@ mod tests {
 		let script = "while read old new name; do case \"$name\" in refs/remotes/*) exit 1;; esac; done";
 		Sandbox::with_hook(&folder, "reference-transaction", script);
 		let refused = sandbox.apply(&folder, Sandbox::rename_remote("origin", "upstream"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_ne!(sandbox.sorted_settings(&folder), start.0, "git no longer stops halfway, and this test attacks nothing");
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
@@ -1322,7 +1317,7 @@ mod tests {
 		let script = "while read old new name; do case \"$name\" in refs/remotes/*) exit 1;; esac; done";
 		Sandbox::with_hook(&folder, "reference-transaction", script);
 		let refused = sandbox.apply(&folder, Sandbox::remove_remote("origin"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.remote_branches(&folder), start.1);
 		let halfway = sandbox.sorted_settings(&folder);
 		assert_eq!(
@@ -1349,7 +1344,7 @@ mod tests {
 			Sandbox::remove_remote("origin"),
 		] {
 			let refused = sandbox.apply(&folder, action.clone());
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{action:?}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{action:?}: {refused:?}");
 			assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), start, "{action:?}");
 		}
 		assert_eq!(fs::read(&lock).expect("still there"), b"held by somebody");
@@ -1402,11 +1397,7 @@ mod tests {
 			assert!(done.is_ok(), "{title}: {done:?}");
 			sandbox.git(&folder, since);
 			let left = (sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder));
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from(title))),
-				"{since:?}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from(title))), "{since:?}");
 			assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), left, "{title} {since:?}");
 			// an entry that can never be undone again stands in the way of nothing
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{title}");
@@ -1430,7 +1421,7 @@ mod tests {
 		journal.begin(Kind::Deleted, title.clone(), before).expect("written");
 		sandbox.git(&folder, &["remote", "remove", "origin"]);
 		let left = (sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder));
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::UndoInterrupted(title)));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::UndoInterrupted(title)));
 		assert_eq!((sandbox.sorted_settings(&folder), sandbox.remote_branches(&folder)), left);
 	}
 
@@ -1447,7 +1438,7 @@ mod tests {
 		let script = "while read old new name; do case \"$name\" in refs/remotes/origin/topic) exit 1;; esac; done";
 		Sandbox::with_hook(&folder, "reference-transaction", script);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// a pointer that leads nowhere is in no list of git, so nothing would ever notice it or take it away
 		let pointer = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
 		let pointer = sandbox.run(Invocation::git(Effect::Reads, &folder, &pointer));
@@ -1483,7 +1474,7 @@ mod tests {
 		let entry = journal.begin(Kind::Configured, title.clone(), before);
 		journal.finish(entry.expect("written"), now).expect("written");
 		let start = sandbox.sorted_settings(&folder);
-		assert_eq!(smol::block_on(repository.undone()), Err(GitError::SecretNotKept(title)));
+		assert_eq!(smol::block_on(repository.undone()), Err(Failure::SecretNotKept(title)));
 		assert_eq!(sandbox.sorted_settings(&folder), start);
 		// it stands in the way of no older action
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1574,7 +1565,7 @@ mod tests {
 		let start = sandbox.sorted_settings(&folder);
 		let both = sandbox.edit_remote(&folder, "origin", "../edited.git", Some("../edited.git"));
 		let refused = sandbox.apply(&folder, both);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.sorted_settings(&folder), start);
 		sandbox.git(&folder, &["config", "--add", "remote.origin.url", "../second.git"]);
 		let in_order = ["config", "--get-all", "remote.origin.pushurl"];
@@ -1585,7 +1576,7 @@ mod tests {
 			sandbox.edit_remote(&folder, "origin", &first, Some("../edited.git")),
 		] {
 			let refused = sandbox.apply(&folder, edit.clone());
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{edit:?}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{edit:?}: {refused:?}");
 			assert_eq!(sandbox.sorted_settings(&folder), start.0, "{edit:?}");
 		}
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1597,7 +1588,7 @@ mod tests {
 		// that it wrote can be taken back
 		let both = sandbox.edit_remote(&folder, "origin", "../edited.git", Some("../pushed.git"));
 		let refused = sandbox.apply(&folder, both);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.listed_remotes(&folder), [Remote::of("origin", &[&first, "../second.git"], &["../pushed.git"])]);
 		let undone = Ok(Done::Undone(String::from("Edit remote origin")));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), undone);
@@ -1724,7 +1715,7 @@ mod tests {
 			let lock = folder.join(".git/config.lock");
 			fs::write(&lock, b"held by somebody").expect("the lock is written");
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{title}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{title}: {refused:?}");
 			assert_eq!(sandbox.remote_state(&folder), left, "{title}");
 			assert_eq!(fs::read(&lock).expect("still there"), b"held by somebody");
 			// the entry is not spent on a try that changed nothing
@@ -1810,10 +1801,7 @@ mod tests {
 		assert_eq!(edited, Ok(Done::Quietly));
 		sandbox.git(&folder, &["config", "--unset", "remote.origin.pushurl", "two"]);
 		let start = sandbox.remote_state(&folder);
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Edit remote origin")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Edit remote origin"))));
 		assert_eq!(sandbox.remote_state(&folder), start);
 	}
 
@@ -2066,7 +2054,7 @@ mod tests {
 			// a push would go to a remote that is not there anymore, where git's own removal takes the setting along
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Add remote fork"))),
+				Err(Failure::UndoStale(String::from("Add remote fork"))),
 				"{since}: {:?}",
 				sandbox.sorted_settings(&folder)
 			);
@@ -2247,7 +2235,7 @@ mod tests {
 				// git goes through with it or gives up on the way, and either way nothing says it can be undone
 				let done = sandbox.apply(&folder, action.clone());
 				assert!(
-					done == Sandbox::no_undo() || matches!(done, Err(GitError::Refused(_))),
+					done == Sandbox::no_undo() || matches!(done, Err(Failure::Refused(_))),
 					"{action:?}: {names:?}: {done:?}"
 				);
 				assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2295,7 +2283,7 @@ mod tests {
 			// a password in the address is no reason against one
 			(Some(["config", "remote.origin.url", secret]), own, None),
 			// nothing was fetched with this mapping yet, and git leaves what is there under the other name
-			(Some(["config", "remote.origin.fetch", Sandbox::MIRRORED]), &[], Some(GitError::RemoteBranchesNotKept)),
+			(Some(["config", "remote.origin.fetch", Sandbox::MIRRORED]), &[], Some(Failure::RemoteBranchesNotKept)),
 		] {
 			let sandbox = Sandbox::new();
 			let (folder, _) = sandbox.with_remote("said before");
@@ -2314,7 +2302,7 @@ mod tests {
 			match no_undo {
 				None => assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}"),
 				Some(cause) => {
-					assert_eq!(removed, Err(GitError::NotRecorded(Box::new(cause))))
+					assert_eq!(removed, Err(Failure::NotRecorded(Box::new(cause))))
 				}
 			}
 			let left = sandbox.remote_branches(&folder);

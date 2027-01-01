@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Repository},
+	super::{Failure, Repository},
 	crate::{
 		command::Invocation,
 		undo::{JournalError, Kind, Own, State},
@@ -18,9 +18,9 @@ impl Repository {
 		before: State,
 		arriving: String,
 		merge: Invocation,
-	) -> Result<Option<u64>, GitError> {
+	) -> Result<Option<u64>, Failure> {
 		let State::Head { commit: Some(mine), .. } = &before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// what git makes of the index, where whatever is staged already stays as it is
 		let staged = async {
@@ -49,7 +49,7 @@ mod tests {
 	use {
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, GitError, Hooks, Lands, MergeCommit, Repository, SignOff},
+			git::{Action, Done, Failure, Hooks, Lands, MergeCommit, Repository, SignOff},
 			sandbox::Sandbox,
 			undo::{Journal, Kind},
 		},
@@ -192,7 +192,7 @@ mod tests {
 			// asked for again, where a merge of two lines of commits waits for me to commit what is staged
 			let again = sandbox.apply(&folder, Sandbox::squash("other"));
 			let expected = match diverged {
-				true => Err(GitError::StagedInTheWay(PathBuf::from("file"))),
+				true => Err(Failure::StagedInTheWay(PathBuf::from("file"))),
 				false => Ok(Done::Quietly),
 			};
 			assert_eq!(again, expected, "{diverged}");
@@ -218,7 +218,7 @@ mod tests {
 			let lock = folder.join(".git/index.lock");
 			fs::write(&lock, b"").expect("a lock");
 			let refused = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{diverged}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{diverged}: {refused:?}");
 			assert!(lock.exists(), "{diverged}: the app removed a lock of git");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{diverged}");
 			fs::remove_file(&lock).expect("removed");
@@ -250,7 +250,7 @@ mod tests {
 		assert!(!folder.join(".git/MERGE_HEAD").exists());
 		// while the conflict waits, the action before it is not taken back
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Commit \u{201c}Mine\u{201d}"))));
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.snapshot(&folder), stopped);
 		// this is git's way back from it, which keeps what i changed beside it
 		sandbox.git(&folder, &["reset", "--merge"]);
@@ -340,14 +340,14 @@ mod tests {
 				assert_eq!(sandbox.snapshot(&folder), since, "{case}");
 				match (stages, shows) {
 					(true, _) => {
-						let stale = GitError::UndoStale(String::from("Merge other"));
+						let stale = Failure::UndoStale(String::from("Merge other"));
 						assert_eq!(refused, Err(stale), "{case}");
 						assert_eq!(sandbox.undoable(&folder), Ok(None), "{case}");
 						continue;
 					}
-					(false, true) => assert!(matches!(refused, Err(GitError::Refused(_))), "{case}: {refused:?}"),
+					(false, true) => assert!(matches!(refused, Err(Failure::Refused(_))), "{case}: {refused:?}"),
 					(false, false) => {
-						let hidden = GitError::HiddenInTheWay(PathBuf::from(file));
+						let hidden = Failure::HiddenInTheWay(PathBuf::from(file));
 						assert_eq!(refused, Err(hidden), "{case}");
 					}
 				}
@@ -392,10 +392,10 @@ mod tests {
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			match ignored {
 				true => {
-					let ignored = GitError::IgnoredInTheWay(PathBuf::from("gone"));
+					let ignored = Failure::IgnoredInTheWay(PathBuf::from("gone"));
 					assert_eq!(refused, Err(ignored));
 				}
-				false => assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}"),
+				false => assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}"),
 			}
 			assert_eq!(sandbox.snapshot(&folder), since, "{ignored}");
 			// and once it is out of the way, everything comes back
@@ -422,12 +422,12 @@ mod tests {
 				let in_the_way = PathBuf::from(file);
 				match (diverged, tracked) {
 					// where the branch could just move forward, git looks itself and says no in its own words
-					(false, _) => assert!(matches!(refused, Err(GitError::Refused(_))), "{case}: {refused:?}"),
+					(false, _) => assert!(matches!(refused, Err(Failure::Refused(_))), "{case}: {refused:?}"),
 					(true, false) => {
-						assert_eq!(refused, Err(GitError::UntrackedInTheWay(in_the_way)));
+						assert_eq!(refused, Err(Failure::UntrackedInTheWay(in_the_way)));
 					}
 					(true, true) => {
-						assert_eq!(refused, Err(GitError::ChangedInTheWay(in_the_way)));
+						assert_eq!(refused, Err(Failure::ChangedInTheWay(in_the_way)));
 					}
 				}
 				assert_eq!(sandbox.snapshot(&folder), start, "{case}");
@@ -458,7 +458,7 @@ mod tests {
 			let squashed = sandbox.apply(&folder, Sandbox::squash("other"));
 			if diverged {
 				// git first saves what is staged here, which it can't while it knows a file by its name alone
-				assert!(matches!(squashed, Err(GitError::Refused(_))), "{squashed:?}");
+				assert!(matches!(squashed, Err(Failure::Refused(_))), "{squashed:?}");
 				assert_eq!(sandbox.snapshot(&folder), start);
 				assert_eq!(sandbox.undoable(&folder), Ok(None));
 				continue;
@@ -476,20 +476,20 @@ mod tests {
 		let folder = sandbox.to_squash("words", true);
 		fs::write(folder.join("untouched"), b"changed and not staged\n").expect("written");
 		let start = sandbox.snapshot(&folder);
-		let looks_like_an_option = GitError::Invocation(InvocationError::OperandLooksLikeOption);
+		let looks_like_an_option = Failure::Invocation(InvocationError::OperandLooksLikeOption);
 		for (word, refusal) in [
 			("--abort", looks_like_an_option.clone()),
 			("--no-ff", looks_like_an_option.clone()),
 			("-", looks_like_an_option),
-			("", GitError::NoSuchCommit),
-			("nothing of that name", GitError::NoSuchCommit),
-			("other --no-squash", GitError::NoSuchCommit),
-			("HEAD~99", GitError::NoSuchCommit),
+			("", Failure::NoSuchCommit),
+			("nothing of that name", Failure::NoSuchCommit),
+			("other --no-squash", Failure::NoSuchCommit),
+			("HEAD~99", Failure::NoSuchCommit),
 			// a tree, a file, every commit but one, and a range
-			("other^{tree}", GitError::NoSuchCommit),
-			("file", GitError::NoSuchCommit),
-			("^other", GitError::NoSuchCommit),
-			("main..other", GitError::NoSuchCommit),
+			("other^{tree}", Failure::NoSuchCommit),
+			("file", Failure::NoSuchCommit),
+			("^other", Failure::NoSuchCommit),
+			("main..other", Failure::NoSuchCommit),
 		] {
 			assert_eq!(sandbox.apply(&folder, Sandbox::squash(word)), Err(refusal), "{word:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{word:?}");
@@ -573,7 +573,7 @@ mod tests {
 		fs::write(folder.join("file"), b"on disk and nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::squash("other"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -751,7 +751,7 @@ mod tests {
 				let inside = sandbox.snapshot(&inner);
 				assert_eq!(
 					sandbox.apply(&folder, Sandbox::squash("other")),
-					Err(GitError::UntrackedInTheWay(PathBuf::from(in_the_way))),
+					Err(Failure::UntrackedInTheWay(PathBuf::from(in_the_way))),
 					"{case}"
 				);
 				assert!(inner.join(".git").is_dir(), "{case}: the submodule is gone");
@@ -891,7 +891,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{obstacle}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{obstacle}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{obstacle}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{obstacle}");
 		}
@@ -919,7 +919,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			// git stops at the file that it can't make, after it wrote others and before it staged anything
 			let stopped = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(stopped, Err(GitError::Refused(_))), "{diverged}: {stopped:?}");
+			assert!(matches!(stopped, Err(Failure::Refused(_))), "{diverged}: {stopped:?}");
 			// what is committed, what is staged and what i changed are as they were, and nothing is offered that
 			// would write over what git left
 			let left = sandbox.snapshot(&folder);
@@ -985,7 +985,7 @@ mod tests {
 			assert!(!ran.exists(), "{diverged}: the program ran");
 			// every further action asks about the program first, the way back among them
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{diverged}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{diverged}: {undone:?}");
 			assert!(!ran.exists(), "{diverged}: the program ran");
 			assert!(matches!(sandbox.undoable(&folder), Ok(Some(_))));
 		}
@@ -1018,7 +1018,7 @@ mod tests {
 		// a change of mine could be one that git left there, and then the undo must not say that nothing happened
 		for (is_changed, answer) in [
 			(false, Ok(Done::never_happened("Merge other"))),
-			(true, Err(GitError::UndoInterrupted(String::from("Merge other")))),
+			(true, Err(Failure::UndoInterrupted(String::from("Merge other")))),
 		] {
 			if is_changed {
 				fs::write(folder.join("untouched"), b"changed and not staged\n").expect("written");
@@ -1033,7 +1033,7 @@ mod tests {
 		journal.begin(Kind::Moved, String::from("Merge other"), before).expect("written");
 		sandbox.git(&folder, &["merge", "--quiet", "--squash", "other"]);
 		let left = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(String::from("Merge other"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(String::from("Merge other"))));
 		assert_eq!(sandbox.snapshot(&folder), left);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1058,7 +1058,7 @@ mod tests {
 			fs::write(folder.join("untouched"), b"changed and not staged\n").expect("written");
 			let start = sandbox.snapshot(&folder);
 			let died = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(died, Err(GitError::Refused(_))), "{diverged}: {died:?}");
+			assert!(matches!(died, Err(Failure::Refused(_))), "{diverged}: {died:?}");
 			let left = sandbox.snapshot(&folder);
 			assert_eq!(
 				(&left.head, &left.index, left.files.get(Path::new("file"))),
@@ -1094,7 +1094,7 @@ mod tests {
 			fs::write(folder.join("untouched"), b"changed and not staged\n").expect("written");
 			let start = sandbox.snapshot(&folder);
 			let failed = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(failed, Err(GitError::Refused(_))), "{diverged}: {failed:?}");
+			assert!(matches!(failed, Err(Failure::Refused(_))), "{diverged}: {failed:?}");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
 				Ok(Done::Undone(String::from("Merge other"))),
@@ -1114,7 +1114,7 @@ mod tests {
 			let sandbox = Sandbox::with_program(saves);
 			let folder = sandbox.to_squash("meanwhile", diverged);
 			let refused = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{diverged}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{diverged}: {refused:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), b"saved meanwhile\n", "{diverged}: {undone:?}");
 			assert_eq!(undone, Ok(Done::NothingToUndo), "{diverged}");
@@ -1205,7 +1205,7 @@ mod tests {
 		// by my rule the file that git has just written looks changed, and git writes over no such file
 		let left = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), left);
 		// and once my change is out of the way, the undo works
 		fs::write(folder.join(".gitattributes"), "file text eol=crlf\n").expect("written");
@@ -1247,7 +1247,7 @@ mod tests {
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			if is_refused {
 				// git takes the file for changed, as it is, and what the hook wrote is in no commit
-				assert!(matches!(undone, Err(GitError::Refused(_))), "{undone:?}");
+				assert!(matches!(undone, Err(Failure::Refused(_))), "{undone:?}");
 				assert_eq!(sandbox.snapshot(&folder), left);
 			} else {
 				assert_eq!(undone, Ok(Done::Undone(String::from("Merge other"))));
@@ -1289,7 +1289,7 @@ mod tests {
 			fs::write(folder.join("mine"), b"nowhere else\n").expect("written");
 			let start = sandbox.snapshot(&folder);
 			let failed = sandbox.apply(&folder, Sandbox::squash("other"));
-			assert!(matches!(failed, Err(GitError::Refused(_))), "{diverged}: {failed:?}");
+			assert!(matches!(failed, Err(Failure::Refused(_))), "{diverged}: {failed:?}");
 			assert_eq!(sandbox.staged(&folder, "mine"), b"nowhere else\n");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
@@ -1309,7 +1309,7 @@ mod tests {
 		fs::write(folder.join("mine"), b"nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Sandbox::squash("other"));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		// git runs the hook after a squash that stopped, which leaves nothing in conflict and nothing that waits
 		assert_eq!(sandbox.tracked(&folder), "file\nmine");
 		assert_eq!(sandbox.staged(&folder, "mine"), b"nowhere else\n");
@@ -1331,7 +1331,7 @@ mod tests {
 		sandbox.git(&folder, &["reset", "--quiet", "--hard", "HEAD~1"]);
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Sandbox::squash("other"));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_eq!(sandbox.staged(&folder, "file"), b"both\n");
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Merge other"))));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Merge other"))));

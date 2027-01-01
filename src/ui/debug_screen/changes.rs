@@ -1,6 +1,9 @@
 use {
 	super::{DebugWindow, Picker, samples::Samples},
-	crate::git::{Action, Done, FetchFrom, GitError, PullFrom},
+	crate::{
+		git::{Action, Done, FetchFrom, PullFrom},
+		vcs::Failure,
+	},
 	gpui::{App, Context, IntoElement, ParentElement, Render, Styled, Window, div, px},
 	gpui_component::{h_flex, select::Select, v_flex},
 	std::time::Duration,
@@ -36,13 +39,13 @@ impl ChangesPage {
 	}
 
 	/// the end at this place of the list
-	pub fn end(place: usize) -> Option<Result<Done, GitError>> {
+	pub fn end(place: usize) -> Option<Result<Done, Failure>> {
 		let done = Samples::done().into_iter().map(Ok);
 		let mut ends = done.chain(Samples::errors().into_iter().map(Err));
 		ends.nth(place.checked_sub(1)?)
 	}
 
-	fn fire(action: Action, after: Duration, end: Option<Result<Done, GitError>>, cx: &mut App) {
+	fn fire(action: Action, after: Duration, end: Option<Result<Done, Failure>>, cx: &mut App) {
 		let words = Samples::name(&action);
 		DebugWindow::in_repository(cx, |session, _, cx| {
 			let ends = end.map(|end| (after, end));
@@ -56,7 +59,7 @@ impl ChangesPage {
 		label: &'static str,
 		action: fn() -> Action,
 		seconds: u64,
-		end: fn() -> Result<Done, GitError>,
+		end: fn() -> Result<Done, Failure>,
 	) -> impl IntoElement {
 		DebugWindow::button(label, move |_, cx| Self::fire(action(), Duration::from_secs(seconds), Some(end()), cx))
 	}
@@ -130,11 +133,11 @@ impl Render for ChangesPage {
 							2,
 							|| Err(Samples::login_failure()),
 						))
-						.child(Self::ready_made("Pull Hits a Conflict", pull, 2, || Err(GitError::InConflict)))
+						.child(Self::ready_made("Pull Hits a Conflict", pull, 2, || Err(Failure::InConflict)))
 						.child(Self::ready_made("Push Is Rejected", Samples::push, 3, || Err(Samples::rejected())))
 						.child(Self::ready_made("Slow Check Out", check_out, 8, || Ok(Done::Quietly)))
 						.child(Self::ready_made("Check Out Hook Fails", check_out, 2, || {
-							Err(GitError::HookFailedAfterwards(Box::new(Samples::refused("The hook says no\n"))))
+							Err(Failure::HookFailedAfterwards(Box::new(Samples::refused("The hook says no\n"))))
 						}))
 						.child(Self::ready_made("Commit Can't Sign", Samples::commit, 1, || Err(Samples::not_signed()))),
 				),

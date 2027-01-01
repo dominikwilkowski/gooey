@@ -2,7 +2,8 @@ use {
 	super::{Gooey, off::Off, preferences::Preferences, setting_changes::SettingChanges},
 	crate::{
 		activities::{Activities, Job, Stops, Work},
-		git::{Done, GitError, Setup, Signing, Undoable},
+		git::{Done, Setup, Signing, Undoable},
+		vcs::Failure,
 	},
 	gpui::{
 		App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, SharedString, Styled, Task, Text,
@@ -60,7 +61,7 @@ impl OwnSettings {
 		}));
 	}
 
-	fn fail(&mut self, failure: Option<GitError>, cx: &mut Context<Self>) {
+	fn fail(&mut self, failure: Option<Failure>, cx: &mut Context<Self>) {
 		self.failure = failure.map(|error| SharedString::from(error.to_string()));
 		cx.notify();
 	}
@@ -73,7 +74,7 @@ impl OwnSettings {
 		change: impl FnOnce(Signing) -> Changing + Send + 'static,
 	) -> Task<bool>
 	where
-		Changing: Future<Output = Result<Done, GitError>> + Send + 'static,
+		Changing: Future<Output = Result<Done, Failure>> + Send + 'static,
 	{
 		let Some(signing) = self.signing() else {
 			return Task::ready(false);
@@ -118,7 +119,7 @@ impl OwnSettings {
 		ask: impl FnOnce(Signing) -> Asking,
 		answered: impl FnOnce(Asked, Entity<Self>, &mut Window, &mut App) + 'static,
 	) where
-		Asking: Future<Output = Result<Asked, GitError>> + Send + 'static,
+		Asking: Future<Output = Result<Asked, Failure>> + Send + 'static,
 	{
 		let Some(signing) = this.read(cx).signing() else {
 			return;
@@ -150,7 +151,7 @@ impl OwnSettings {
 	/// shows what a change would write into my own settings, and writes it after a yes
 	pub fn propose<Asking>(this: &Entity<Self>, window: &mut Window, cx: &mut App, ask: impl FnOnce(Signing) -> Asking)
 	where
-		Asking: Future<Output = Result<Setup, GitError>> + Send + 'static,
+		Asking: Future<Output = Result<Setup, Failure>> + Send + 'static,
 	{
 		Self::ask(this, window, cx, ask, |setup, this, window, cx| {
 			SettingChanges::ask(setup, window, cx, move |setup, cx| {

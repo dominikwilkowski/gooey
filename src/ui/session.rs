@@ -13,11 +13,11 @@ use {
 	crate::{
 		command::Runner,
 		git::{
-			Action, Allowed, Committer, Consequences, Described, Done, GitError, InProgress, Operation, PushTo, Reach,
-			Repository, Resolved, Stopped, Undoable,
+			Action, Allowed, Committer, Consequences, Described, Done, InProgress, Operation, PushTo, Reach, Repository,
+			Resolved, Stopped, Undoable,
 		},
 		settings::{Settings, SettingsFile},
-		vcs::{self, FileStatus, References, Status},
+		vcs::{self, Failure, FileStatus, References, Status},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -40,11 +40,11 @@ use {
 pub enum Loaded<Value> {
 	Loading,
 	Ready(Value),
-	Failed(GitError),
+	Failed(Failure),
 }
 
-impl<Value> From<Result<Value, GitError>> for Loaded<Value> {
-	fn from(result: Result<Value, GitError>) -> Self {
+impl<Value> From<Result<Value, Failure>> for Loaded<Value> {
+	fn from(result: Result<Value, Failure>) -> Self {
 		match result {
 			Ok(value) => Self::Ready(value),
 			Err(error) => Self::Failed(error),
@@ -77,7 +77,7 @@ pub struct Activity {
 	/// whether a push that asks nothing can go somewhere else because of it
 	moves_push: bool,
 	/// how it went, and nothing while it waits or runs
-	pub result: Option<Result<Done, GitError>>,
+	pub result: Option<Result<Done, Failure>>,
 }
 
 impl Activity {
@@ -98,7 +98,7 @@ impl Activity {
 		let Some(Err(error)) = &self.result else {
 			return false;
 		};
-		!matches!(error.cause(), GitError::Stopped | GitError::NotStarted)
+		!matches!(error.cause(), Failure::Stopped | Failure::NotStarted)
 	}
 
 	/// what the sidebar says about it
@@ -116,15 +116,15 @@ impl Activity {
 			// did not come back as they were, or the undo entry
 			Some(Err(error))
 				if error.went_through()
-					|| matches!(error.cause(), GitError::BackInConflict | GitError::NotAllBack(_) | GitError::NotRecorded(_)) =>
+					|| matches!(error.cause(), Failure::BackInConflict | Failure::NotAllBack(_) | Failure::NotRecorded(_)) =>
 			{
 				done
 			}
 			Some(Err(error)) => match error.cause() {
-				GitError::Stopped => return String::from("Stopped"),
-				GitError::InConflict => return String::from("Stopped at a conflict"),
+				Failure::Stopped => return String::from("Stopped"),
+				Failure::InConflict => return String::from("Stopped at a conflict"),
 				// the change before it failed, and it was dropped without being tried
-				GitError::NotStarted => return String::from("Not started"),
+				Failure::NotStarted => return String::from("Not started"),
 				_ => failed,
 			},
 		};
@@ -169,14 +169,14 @@ impl Activity {
 				format!("{}, but the post-checkout hook failed", self.summary())
 			}
 			Err(error) => match (error.cause(), remote) {
-				(GitError::BackInConflict, _) => {
+				(Failure::BackInConflict, _) => {
 					format!("{did} {what}, but some of your changes conflict with it")
 				}
-				(GitError::NotAllBack(_), _) => {
+				(Failure::NotAllBack(_), _) => {
 					format!("{did} {what}, but some of your files are still in the stash")
 				}
-				(GitError::NotRecorded(_), _) => format!("{did} {what}"),
-				(GitError::InConflict, _) => format!("{doing} {what} stopped at a conflict"),
+				(Failure::NotRecorded(_), _) => format!("{did} {what}"),
+				(Failure::InConflict, _) => format!("{doing} {what} stopped at a conflict"),
 				// a branch on a remote is deleted and renamed with a push too, which has words of its own, as has
 				// everything that goes to no remote
 				(_, Some((does, _))) if self.reach != Reach::Push || did == "Pushed" => {
@@ -246,7 +246,7 @@ pub struct Session {
 	pub committer: Loaded<Committer>,
 	pub signatures: Entity<Signatures>,
 	/// how the last change went, until the next one or until it is dismissed
-	pub report: Option<Result<Report, GitError>>,
+	pub report: Option<Result<Report, Failure>>,
 	/// the changes that wait, run or have just ended
 	pub activity: Vec<Activity>,
 	/// whether something else can have been checked out since git was asked what is
@@ -282,14 +282,14 @@ pub struct Session {
 	/// `drops_question` tells by it whether i count on a question, and what it was about
 	looked_for: Option<&'static str>,
 	/// what git refused to say for a question while the repository was out of sight
-	refused: Vec<GitError>,
+	refused: Vec<Failure>,
 }
 
 /// how one change went, for the view that asked for it and has something to do once it is over
 pub struct Finished {
 	/// what `act` gave back when the change was asked for
 	pub ticket: u64,
-	pub result: Result<Done, GitError>,
+	pub result: Result<Done, Failure>,
 }
 
 impl EventEmitter<Finished> for Session {}
@@ -320,7 +320,7 @@ pub struct Refreshed;
 impl EventEmitter<Refreshed> for Session {}
 
 /// git refused something, and its own words are for the window to show
-pub struct Refused(pub GitError);
+pub struct Refused(pub Failure);
 
 impl EventEmitter<Refused> for Session {}
 
@@ -332,7 +332,7 @@ impl EventEmitter<NowWaits> for Session {}
 /// a change in the queue, by its number, with what git answers to the question that comes before it
 /// the answer never comes where a question to me takes the place of the change
 /// a change of mine holds the session until its end was told, because its window can close before
-type Waiting = (u64, Action, Receiver<Result<(), GitError>>, Option<Entity<Session>>);
+type Waiting = (u64, Action, Receiver<Result<(), Failure>>, Option<Entity<Session>>);
 
 impl Session {
 	/// how long a change that has ended stays in the list
@@ -420,7 +420,7 @@ impl Session {
 				}
 				let may_begin = match Runner::unless_stopped(answer.recv(), &stopped, false).await {
 					Some(Ok(answer)) => answer,
-					None => Err(GitError::Stopped),
+					None => Err(Failure::Stopped),
 					Some(Err(_)) => {
 						this
 							.update(cx, |this, cx| {
@@ -428,7 +428,7 @@ impl Session {
 								// a question took it out of the list, and what came since can be the answer to that
 								// one that is still listed lost its window before it could ask
 								if let Some(activity) = this.open_activity(ticket) {
-									let reason = GitError::NotAsked(activity.called());
+									let reason = Failure::NotAsked(activity.called());
 									this.call_off(ticket, reason, cx);
 									this.call_off_behind(ticket, cx);
 								}
@@ -468,7 +468,7 @@ impl Session {
 					Err(refusal) => Err(refusal),
 				};
 				// a hook can fail once the worktree is there, and one that was there before keeps what i ticked
-				let was_taken = matches!(result, Err(GitError::NotANewFolder));
+				let was_taken = matches!(result, Err(Failure::NotANewFolder));
 				let made_tree = match makes_tree.filter(|_| has_begun && !was_taken) {
 					Some(folder) => fs::canonicalize(folder).await.ok(),
 					None => None,
@@ -490,7 +490,7 @@ impl Session {
 							can_stop_at_a_conflict && waits.as_ref().is_some_and(|waits| waits.stopped == Stopped::Conflict);
 						let result = match result {
 							// the working copy says it better than git's words about a conflict
-							Err(error) if in_conflict && error.is_from_git() => Err(error.about(GitError::InConflict)),
+							Err(error) if in_conflict && error.is_from_tool() => Err(error.about(Failure::InConflict)),
 							result => result,
 						};
 						this.running = None;
@@ -523,7 +523,7 @@ impl Session {
 						match result {
 							// the card about the last thing that i did stays, with its undo button
 							_ if in_background => {}
-							Err(GitError::InConflict) => this.report = None,
+							Err(Failure::InConflict) => this.report = None,
 							Err(error) => this.report_failure(error, cx),
 							Ok(done) => {
 								let mut activity = this.activity.iter();
@@ -640,7 +640,7 @@ impl Session {
 
 	/// gives a change its place behind the ones before it, also while git is asked something about it, or what is
 	/// asked for meanwhile would run first
-	fn queue(&mut self, action: Action, answer: Receiver<Result<(), GitError>>, cx: &mut Context<Self>) -> u64 {
+	fn queue(&mut self, action: Action, answer: Receiver<Result<(), Failure>>, cx: &mut Context<Self>) -> u64 {
 		let ticket = self.announce(&action, cx);
 		// a fetch that nobody asked for keeps nothing waiting, and is made another time
 		if let Some(fetch) = self.background_fetch().filter(|fetch| *fetch != ticket) {
@@ -658,12 +658,12 @@ impl Session {
 		let behind = self.activity.iter();
 		let behind = behind.filter(|known| known.ticket > ticket && known.result.is_none());
 		for ticket in behind.map(|known| known.ticket).collect::<Vec<_>>() {
-			self.call_off(ticket, GitError::NotStarted, cx);
+			self.call_off(ticket, Failure::NotStarted, cx);
 		}
 	}
 
 	/// lets go of a change that still waits, so that it never begins
-	fn call_off(&mut self, ticket: u64, reason: GitError, cx: &mut Context<Self>) {
+	fn call_off(&mut self, ticket: u64, reason: Failure, cx: &mut Context<Self>) {
 		let Some(activity) = self.open_activity(ticket) else {
 			return;
 		};
@@ -699,7 +699,7 @@ impl Session {
 		look: impl FnOnce(Repository) -> Looking,
 		then: impl FnOnce(Found, &mut Window, &mut App) + 'static,
 	) where
-		Looking: Future<Output = Result<Found, GitError>> + Send + 'static,
+		Looking: Future<Output = Result<Found, Failure>> + Send + 'static,
 	{
 		let Ok(folder) = this.read_with(cx, |session, _| session.repository.folder().to_path_buf()) else {
 			return;
@@ -723,9 +723,9 @@ impl Session {
 		cx: &mut App,
 		look: impl FnOnce(Repository) -> Looking,
 		then: impl FnOnce(Found, &mut Window, &mut App) + 'static,
-	) -> Task<Result<(), GitError>>
+	) -> Task<Result<(), Failure>>
 	where
-		Looking: Future<Output = Result<Found, GitError>> + Send + 'static,
+		Looking: Future<Output = Result<Found, Failure>> + Send + 'static,
 	{
 		// the repository can have been closed behind a menu or a dialog, and then nothing is left to act on
 		let Ok(repository) = this.read_with(cx, |session, _| session.repository.git().clone()) else {
@@ -746,16 +746,16 @@ impl Session {
 				Ok(())
 			});
 			let heard = heard.and_then(|heard| heard);
-			heard.map_err(|_| refused.unwrap_or(GitError::NotAsked(what)))
+			heard.map_err(|_| refused.unwrap_or(Failure::NotAsked(what)))
 		})
 	}
 
 	/// says why nothing came of what git was asked something for first, also where i left the repository meanwhile
-	pub fn give_up(&mut self, error: GitError, cx: &mut Context<Self>) {
+	pub fn give_up(&mut self, error: Failure, cx: &mut Context<Self>) {
 		if self.is_out_of_sight {
 			Announcement::failed(self.repository.folder(), &error, cx);
 			// the sheet about it opens when i come back, and the card stays until then by itself
-			if error.is_from_git() {
+			if error.is_from_tool() {
 				self.refused.push(error.clone());
 			}
 		}
@@ -771,7 +771,7 @@ impl Session {
 		let drops = this.update(cx, |session, cx| {
 			let drops = is_covered || session.is_out_of_sight;
 			if let Some(what) = session.looked_for.filter(|_| drops) {
-				session.give_up(GitError::NotAsked(what), cx);
+				session.give_up(Failure::NotAsked(what), cx);
 			}
 			drops
 		});
@@ -868,7 +868,7 @@ impl Session {
 		let pushed = this.clone();
 		let look = |repository: Repository| async move {
 			match repository.place_to_push().await {
-				Err(GitError::NowhereToPush) => Ok(None),
+				Err(Failure::NowhereToPush) => Ok(None),
 				push => push.map(Some),
 			}
 		};
@@ -883,7 +883,7 @@ impl Session {
 		let question = this.update(cx, |session, cx| {
 			let question = Question::push(session.references.ready()?);
 			if question.is_none() {
-				session.give_up(GitError::NowhereToPush, cx);
+				session.give_up(Failure::NowhereToPush, cx);
 			}
 			question
 		});
@@ -972,7 +972,7 @@ impl Session {
 		} else {
 			let activity = self.open_activity(ticket);
 			let moves_push = activity.is_some_and(|activity| activity.moves_push);
-			self.call_off(ticket, GitError::Stopped, cx);
+			self.call_off(ticket, Failure::Stopped, cx);
 			// a push or a commit that was meant for the new branch must not end up on the old one
 			if moves_push {
 				self.call_off_behind(ticket, cx);
@@ -982,7 +982,7 @@ impl Session {
 
 	/// writes down how a change ended, unless that is written down already, and takes it out of the
 	/// list a little later
-	fn ended(&mut self, ticket: u64, result: &Result<Done, GitError>, cx: &mut Context<Self>) {
+	fn ended(&mut self, ticket: u64, result: &Result<Done, Failure>, cx: &mut Context<Self>) {
 		let Some(activity) = self.open_activity(ticket) else {
 			return;
 		};
@@ -1003,7 +1003,7 @@ impl Session {
 		}
 		// a refusal of git stands in a sheet, and the sign of it stays until that is closed
 		// one of a repository that i left says nothing else until i come back
-		if matches!(result, Err(error) if error.is_from_git()) || (failed && self.is_out_of_sight) {
+		if matches!(result, Err(error) if error.is_from_tool()) || (failed && self.is_out_of_sight) {
 			return;
 		}
 		cx.spawn(async move |this, cx| {
@@ -1035,7 +1035,7 @@ impl Session {
 
 	/// the sheet with the words of git was closed, and with it goes what it was about
 	pub fn refusal_was_read(&mut self, cx: &mut Context<Self>) {
-		self.activity.retain(|activity| !matches!(&activity.result, Some(Err(error)) if error.is_from_git()));
+		self.activity.retain(|activity| !matches!(&activity.result, Some(Err(error)) if error.is_from_tool()));
 		cx.notify();
 		cx.refresh_windows();
 	}
@@ -1051,7 +1051,7 @@ impl Session {
 		self.is_out_of_sight = false;
 		// what git had no word in stands in the card, and its line only stayed for as long as that was out of sight
 		self.activity.retain(|activity| match &activity.result {
-			Some(Err(error)) => activity.reach == Reach::BackgroundFetch || error.is_from_git(),
+			Some(Err(error)) => activity.reach == Reach::BackgroundFetch || error.is_from_tool(),
 			_ => true,
 		});
 		self.signatures.update(cx, Signatures::forget);
@@ -1060,7 +1060,7 @@ impl Session {
 		let unread = self.activity.iter().find_map(|activity| {
 			let error = activity.result.as_ref()?.as_ref().err()?;
 			let is_mine = activity.reach != Reach::BackgroundFetch;
-			(is_mine && error.is_from_git()).then(|| error.clone())
+			(is_mine && error.is_from_tool()).then(|| error.clone())
 		});
 		for error in mem::take(&mut self.refused).into_iter().chain(unread) {
 			cx.emit(Refused(error));
@@ -1068,7 +1068,7 @@ impl Session {
 	}
 
 	/// says what went wrong with something that i did, in place of the card about what i did before it
-	pub fn report_failure(&mut self, error: GitError, cx: &mut Context<Self>) {
+	pub fn report_failure(&mut self, error: Failure, cx: &mut Context<Self>) {
 		self.report = None;
 		self.explain(error, cx);
 	}
@@ -1077,8 +1077,8 @@ impl Session {
 	/// changes report
 	/// the card about the last thing that i did stays beside a sheet, with its undo button, which is what a fetch in
 	/// the background needs
-	pub fn explain(&mut self, error: GitError, cx: &mut Context<Self>) {
-		match error.is_from_git() {
+	pub fn explain(&mut self, error: Failure, cx: &mut Context<Self>) {
+		match error.is_from_tool() {
 			true => cx.emit(Refused(error)),
 			false => self.report = Some(Err(error)),
 		}
@@ -1093,7 +1093,7 @@ impl Session {
 	/// the programs this repository has come to name since it was opened, which need my permission before anything is read
 	pub fn asks_for(&self) -> Option<&Allowed> {
 		match &self.status {
-			Loaded::Failed(GitError::NamesPrograms(asked)) => Some(asked),
+			Loaded::Failed(Failure::NamesPrograms(asked)) => Some(asked),
 			_ => None,
 		}
 	}
@@ -1200,12 +1200,12 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, AtStake, Done, FetchFrom, GitError, Hooks, Lands, MergeCommit, NewBranch, NewPattern, NewTag,
-				NewWorktree, OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Repository, Risk, SharedBranch,
-				Side, SignOff, Solution, Stopped, TreeBranch, Upto,
+				Action, AtStake, Done, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree,
+				OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Repository, Risk, SharedBranch, Side, SignOff,
+				Solution, Stopped, TreeBranch, Upto,
 			},
 			sandbox::Sandbox,
-			vcs::{LineKind, Place, References},
+			vcs::{Failure, LineKind, Place, References},
 		},
 		gpui::{AppContext, Empty, Entity, TestAppContext},
 		gpui_component::{Root, WindowExt},
@@ -1270,7 +1270,7 @@ mod tests {
 		}
 
 		/// how a change ended
-		pub fn result(&mut self, ticket: u64) -> Result<Done, GitError> {
+		pub fn result(&mut self, ticket: u64) -> Result<Done, Failure> {
 			let ended = Rc::clone(&self.ended);
 			let find = move || {
 				let ended = ended.borrow();
@@ -1282,7 +1282,7 @@ mod tests {
 			find().expect("it ended")
 		}
 
-		fn report(&self) -> Option<Result<Report, GitError>> {
+		fn report(&self) -> Option<Result<Report, Failure>> {
 			self.session.read_with(&self.cx, |session, _| session.report.clone())
 		}
 
@@ -1384,7 +1384,7 @@ mod tests {
 		let said = opened.report();
 		let fetch = opened.act(Action::FetchInBackground);
 		let fetched = opened.result(fetch);
-		assert!(matches!(fetched, Err(GitError::Refused(_))), "{fetched:?}");
+		assert!(matches!(fetched, Err(Failure::Refused(_))), "{fetched:?}");
 		assert_eq!((opened.report(), *opened.refused.borrow()), (said, 0));
 		opened.cx.executor().advance_clock(Duration::from_secs(60));
 		opened.cx.run_until_parked();
@@ -1414,11 +1414,11 @@ mod tests {
 			session.explain(error, cx);
 			assert_eq!(session.report, said);
 			// what gooey itself has to say has no sheet
-			session.explain(GitError::NotStarted, cx);
+			session.explain(Failure::NotStarted, cx);
 		});
 		opened.cx.run_until_parked();
 		assert_eq!(*opened.refused.borrow(), 1);
-		assert_eq!(opened.report(), Some(Err(GitError::NotStarted)));
+		assert_eq!(opened.report(), Some(Err(Failure::NotStarted)));
 	}
 
 	#[test]
@@ -1509,7 +1509,7 @@ mod tests {
 		};
 		let here = opened.act(nothing());
 		let error = opened.result(here).expect_err("no such file");
-		let is_from_git = error.is_from_git();
+		let is_from_git = error.is_from_tool();
 		opened.session.update(&mut opened.cx, Session::refusal_was_read);
 		assert_eq!(lines(&mut opened), 0);
 		opened.session.update(&mut opened.cx, |session, _| session.leave());
@@ -1591,7 +1591,7 @@ mod tests {
 			let switch = Action::Switch(OsString::from("other"));
 			Session::begin(&session, switch, window, cx);
 		});
-		assert_eq!(opened.result(fetch), Err(GitError::Stopped));
+		assert_eq!(opened.result(fetch), Err(Failure::Stopped));
 		opened.until(|session| session.report.is_some());
 		assert_eq!(sandbox.text(&folder, &["branch", "--show-current"]), "other");
 	}
@@ -1607,7 +1607,7 @@ mod tests {
 			let onto = OsString::from("refs/heads/other");
 			session.update(cx, |session, cx| session.act(Action::Rebase(onto, Risk::Main), cx));
 		});
-		assert_eq!(opened.result(fetch), Err(GitError::Stopped));
+		assert_eq!(opened.result(fetch), Err(Failure::Stopped));
 		opened.until(Session::rebase_waits);
 		// the working copy says it, also to somebody who comes back to it later
 		opened.session.update(&mut opened.cx, Session::come_back);
@@ -1626,7 +1626,7 @@ mod tests {
 		sandbox.commit(&folder, "file", "mine\n");
 		let rebase = Action::Rebase(OsString::from("refs/heads/other"), Risk::Main);
 		let stopped = sandbox.apply(&folder, rebase);
-		assert_eq!(stopped, Err(GitError::InConflict));
+		assert_eq!(stopped, Err(Failure::InConflict));
 		let pushed = sandbox.pushed_from(&elsewhere, "new", "1\n");
 		let branches = || sandbox.text(&folder, &["for-each-ref", "refs/heads"]);
 		let before = (sandbox.snapshot(&folder), branches());
@@ -1668,7 +1668,7 @@ mod tests {
 			opened.until(|session| session.status.ready().is_some());
 			let ticket = opened.act(action);
 			let result = opened.result(ticket);
-			assert_eq!(result, Err(GitError::InConflict), "{name}");
+			assert_eq!(result, Err(Failure::InConflict), "{name}");
 			opened.until(|session| session.waits().is_some());
 			assert_eq!((opened.refused.take(), opened.report()), (0, None), "{name}");
 			opened.session.read_with(&opened.cx, |session, _| {
@@ -1710,9 +1710,9 @@ mod tests {
 				fs::write(&goes_on, "").expect("written");
 			}
 			let refused = opened.result(commit);
-			assert_eq!(refused == Err(GitError::Stopped), is_stopped, "{refused:?}");
+			assert_eq!(refused == Err(Failure::Stopped), is_stopped, "{refused:?}");
 			assert!(refused.is_err(), "{refused:?}");
-			assert_eq!(opened.result(behind), Err(GitError::NotStarted));
+			assert_eq!(opened.result(behind), Err(Failure::NotStarted));
 			let next = opened.act(Opened::branch("next"));
 			assert!(opened.result(next).is_ok(), "{is_stopped}");
 			let names = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
@@ -1734,7 +1734,7 @@ mod tests {
 		let commit = opened.act(commit);
 		let behind = opened.act(Opened::branch("behind"));
 		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(behind, cx));
-		assert_eq!(opened.result(behind), Err(GitError::Stopped));
+		assert_eq!(opened.result(behind), Err(Failure::Stopped));
 		fs::write(&goes_on, "").expect("written");
 		assert!(matches!(opened.result(commit), Ok(Done::Committed(_))));
 		// what is asked for next has its turn after it, so it had every chance
@@ -2205,7 +2205,7 @@ mod tests {
 		opened.until(|session| session.waits().is_some());
 		let commit = opened.act(Action::Commit(String::from("too early"), SignOff::No, Hooks::Run));
 		let refused = opened.result(commit).expect_err("a file is in conflict");
-		assert!(refused.is_from_git(), "{refused:?}");
+		assert!(refused.is_from_tool(), "{refused:?}");
 		assert_eq!(opened.refused.take(), 1);
 	}
 
@@ -2226,7 +2226,7 @@ mod tests {
 			..PushTo::main()
 		}));
 		let refused = opened.result(push).expect_err("there is no such remote");
-		assert!(refused.is_from_git(), "{refused:?}");
+		assert!(refused.is_from_tool(), "{refused:?}");
 		assert_eq!(opened.refused.take(), 1);
 		opened.until(|session| session.waits().is_some());
 	}
@@ -2240,7 +2240,7 @@ mod tests {
 		let rebase = Action::Rebase(OsString::from("refs/heads/topic"), Risk::NeverPushed);
 		let rebase = opened.act(rebase);
 		let refused = opened.result(rebase);
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		opened.until(|session| session.asks_for().is_some());
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 	}
@@ -2255,7 +2255,7 @@ mod tests {
 		let aside =
 			opened.act(Action::WithStash { message: String::from("put aside"), reapplies: true, then: Box::new(merge) });
 		opened.result(aside).expect_err("a conflict");
-		let kept = GitError::StashKept { message: String::from("put aside"), cause: Box::new(GitError::InConflict) };
+		let kept = Failure::StashKept { message: String::from("put aside"), cause: Box::new(Failure::InConflict) };
 		assert_eq!(opened.report(), Some(Err(kept)));
 		assert_eq!(opened.refused.take(), 0);
 	}
@@ -2273,7 +2273,7 @@ mod tests {
 		let switch = opened.act(switch);
 		opened.until(|_| reached.exists());
 		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(switch, cx));
-		let kept = GitError::StashKept { message: String::from("put aside"), cause: Box::new(GitError::Stopped) };
+		let kept = Failure::StashKept { message: String::from("put aside"), cause: Box::new(Failure::Stopped) };
 		assert_eq!(opened.result(switch), Err(kept));
 		assert_eq!(sandbox.text(&folder, &["stash", "list", "--format=%gs"]), "On main: put aside");
 	}
@@ -2292,7 +2292,7 @@ mod tests {
 		let switch = opened.act(switch);
 		opened.until(|_| reached.exists());
 		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(switch, cx));
-		assert_eq!(opened.result(switch), Err(GitError::Stopped));
+		assert_eq!(opened.result(switch), Err(Failure::Stopped));
 		fs::remove_file(hangs).expect("removed");
 		// nothing was touched, and the next change has its turn
 		assert_eq!(sandbox.text(&folder, &["branch", "--show-current"]), "main");
@@ -2357,7 +2357,7 @@ mod tests {
 		let (mut opened, fetch, server) = Opened::hanging(&sandbox, &folder);
 		let branch = opened.act(Opened::branch("first"));
 		opened.result(branch).expect("a branch");
-		assert_eq!(opened.result(fetch), Err(GitError::Stopped));
+		assert_eq!(opened.result(fetch), Err(Failure::Stopped));
 		// the fetch that gave way leaves no line, only what i asked for does
 		let made = |name: &str| (Reach::Local, format!("Created branch {name}"));
 		assert_eq!(opened.listed(), [made("first")]);
@@ -2387,7 +2387,7 @@ mod tests {
 			let (mut opened, fetch, _server) = Opened::hanging(&sandbox, &folder);
 			let acted = opened.act(action);
 			opened.result(acted).expect("done");
-			assert_eq!(opened.result(fetch), Err(GitError::Stopped), "{title}");
+			assert_eq!(opened.result(fetch), Err(Failure::Stopped), "{title}");
 			assert!(matches!(opened.report(), Some(Ok(_))), "{title}");
 			// the next one leaves the edit menu as it is
 			let (opened, _, _server) = Opened::hanging(&sandbox, &folder);
@@ -2431,7 +2431,7 @@ mod tests {
 			let acted = opened.act(action);
 			let result = opened.result(acted);
 			assert!(result.is_ok(), "{words}: {result:?}");
-			assert_eq!(opened.result(fetch), Err(GitError::Stopped), "{words}");
+			assert_eq!(opened.result(fetch), Err(Failure::Stopped), "{words}");
 			let said = opened.session.read_with(&opened.cx, |session, _| {
 				let mut activity = session.activity.iter();
 				let activity = activity.find(|activity| activity.ticket == acted);
@@ -2457,7 +2457,7 @@ mod tests {
 		let (mut opened, fetch, _server) = Opened::hanging(&sandbox, &merge);
 		let abort = opened.act(Action::Abort(shown));
 		assert_eq!(opened.result(abort), Ok(Done::Quietly));
-		assert_eq!(opened.result(fetch), Err(GitError::Stopped));
+		assert_eq!(opened.result(fetch), Err(Failure::Stopped));
 	}
 
 	#[test]
@@ -2507,7 +2507,7 @@ mod tests {
 		// the other side goes away, which ends a fetch that is still there with words of git
 		drop(server);
 		let ended = opened.result(fetch);
-		assert!(matches!(ended, Err(GitError::Refused(_))), "{ended:?}");
+		assert!(matches!(ended, Err(Failure::Refused(_))), "{ended:?}");
 	}
 
 	#[test]
@@ -2538,7 +2538,7 @@ mod tests {
 
 	#[test]
 	fn outcome_test_fetch_pull_and_push_are_told_however_they_went_and_everything_else_where_it_failed() {
-		let told = |action: &Action, what: &str, result: Option<Result<Done, GitError>>| {
+		let told = |action: &Action, what: &str, result: Option<Result<Done, Failure>>| {
 			let activity = Activity { what: String::from(what), result, ..Activity::of(action, &References::default()) };
 			activity.outcome()
 		};
@@ -2562,7 +2562,7 @@ mod tests {
 		let merge = Action::Merge(OsString::from("refs/heads/topic"), MergeCommit::WhenNeeded);
 		let apply = Action::ApplyStash { stash: String::from("abc"), staged: false, delete: false };
 		let branch = "origin refs/heads/feature/x";
-		let refused = || Some(Err(GitError::NotAsShown));
+		let refused = || Some(Err(Failure::NotAsShown));
 		for (action, what, result, words) in [
 			(push.clone(), branch, Some(Ok(Done::Pushed)), Some("Pushed feature/x to origin")),
 			(push.clone(), branch, refused(), Some("Couldn't push feature/x to origin")),
@@ -2580,39 +2580,39 @@ mod tests {
 			(
 				rename.clone(),
 				&on_the_remote(&rename),
-				Some(Err(GitError::StillFollowsTheOldName(Box::new(GitError::NotAsShown)))),
+				Some(Err(Failure::StillFollowsTheOldName(Box::new(Failure::NotAsShown)))),
 				Some("Renamed topic to new on origin"),
 			),
 			// it brought everything, and only its undo is missing
 			(
 				pull.clone(),
 				branch,
-				Some(Err(GitError::NotRecorded(Box::new(GitError::NotAsShown)))),
+				Some(Err(Failure::NotRecorded(Box::new(Failure::NotAsShown)))),
 				Some("Pulled feature/x from origin"),
 			),
 			(push.clone(), branch, None, None),
-			(push.clone(), branch, Some(Err(GitError::Stopped)), None),
-			(push.clone(), branch, Some(Err(GitError::NotStarted)), None),
+			(push.clone(), branch, Some(Err(Failure::Stopped)), None),
+			(push.clone(), branch, Some(Err(Failure::NotStarted)), None),
 			// a fetch that nobody asked for is only told where it failed
 			(Action::FetchInBackground, "origin", refused(), Some("Couldn't fetch origin")),
 			(Action::FetchInBackground, "origin", Some(Ok(Done::Quietly)), None),
-			(Action::FetchInBackground, "origin", Some(Err(GitError::Stopped)), None),
+			(Action::FetchInBackground, "origin", Some(Err(Failure::Stopped)), None),
 			// and so is everything that changes something here
 			(switch.clone(), "topic", refused(), Some("Check Out failed: topic")),
 			(switch.clone(), "topic", Some(Ok(Done::CheckedOut(1))), None),
-			(switch.clone(), "topic", Some(Err(GitError::Stopped)), None),
+			(switch.clone(), "topic", Some(Err(Failure::Stopped)), None),
 			(
 				switch,
 				"topic",
-				Some(Err(GitError::BackInConflict)),
+				Some(Err(Failure::BackInConflict)),
 				Some("Checked out topic, but some of your changes conflict with it"),
 			),
 			(commit.clone(), "", refused(), Some("Commit failed")),
 			(commit.clone(), "", Some(Ok(Done::Committed(1))), None),
-			(commit.clone(), "", Some(Err(GitError::Stopped)), None),
-			(commit, "", Some(Err(GitError::NotStarted)), None),
+			(commit.clone(), "", Some(Err(Failure::Stopped)), None),
+			(commit, "", Some(Err(Failure::NotStarted)), None),
 			(merge.clone(), "topic", refused(), Some("Merge failed: topic")),
-			(merge, "topic", Some(Err(GitError::InConflict)), Some("Merging topic stopped at a conflict")),
+			(merge, "topic", Some(Err(Failure::InConflict)), Some("Merging topic stopped at a conflict")),
 			(
 				Action::Rebase(OsString::from("refs/heads/main"), Risk::NeverPushed),
 				"main",
@@ -2651,7 +2651,7 @@ mod tests {
 			Self::new(1, action, references, "")
 		}
 
-		fn ended(action: &Action, result: Result<Done, GitError>) -> Self {
+		fn ended(action: &Action, result: Result<Done, Failure>) -> Self {
 			Self { result: Some(result), ..Self::of(action, &References::default()) }
 		}
 	}
@@ -2694,11 +2694,11 @@ mod tests {
 	#[test]
 	fn summary_test_change_that_was_made_and_has_no_undo_is_not_said_to_have_failed() {
 		let remove = Action::RemoveRemote(OsString::from("origin"));
-		let unrecorded = GitError::NotRecorded(Box::new(GitError::RemoteBranchesNotKept));
+		let unrecorded = Failure::NotRecorded(Box::new(Failure::RemoteBranchesNotKept));
 		let made = Activity::ended(&remove, Err(unrecorded));
 		assert_eq!(made.summary(), "Removed remote origin");
 		assert!(made.failed(), "what git kept nothing of must not go unseen");
-		let refused = Activity::ended(&remove, Err(GitError::NothingToSaveIn));
+		let refused = Activity::ended(&remove, Err(Failure::NothingToSaveIn));
 		assert_eq!(refused.summary(), "Remove Remote failed: origin");
 	}
 
@@ -2708,15 +2708,15 @@ mod tests {
 		let folder = sandbox.with_two_sides("part");
 		sandbox.stops(&folder, &["rebase", "topic"]);
 		let abort = Action::Abort(sandbox.waiting(&folder));
-		let in_the_way = GitError::UntrackedInTheWay(PathBuf::from("file"));
-		let in_part = Err(GitError::AbortedInPart(Box::new(in_the_way)));
+		let in_the_way = Failure::UntrackedInTheWay(PathBuf::from("file"));
+		let in_part = Err(Failure::AbortedInPart(Box::new(in_the_way)));
 		let aborted = Activity::ended(&abort, in_part);
 		assert_eq!(aborted.summary(), "Aborted rebase");
 		assert!(aborted.failed(), "a file that is missing must not go unseen");
-		let hook = || GitError::HookFailedAfterwards(Box::new(GitError::NothingToSaveIn));
+		let hook = || Failure::HookFailedAfterwards(Box::new(Failure::NothingToSaveIn));
 		// also under the words about files that git wrote over on the way and about a stash that was made first
-		let wrote_over = GitError::WroteOver { refusal: Box::new(hook()), files: vec![PathBuf::from("file")] };
-		let kept = GitError::StashKept { message: String::from("mine"), cause: Box::new(hook()) };
+		let wrote_over = Failure::WroteOver { refusal: Box::new(hook()), files: vec![PathBuf::from("file")] };
+		let kept = Failure::StashKept { message: String::from("mine"), cause: Box::new(hook()) };
 		let switch = Action::Switch(OsString::from("topic"));
 		let done = Activity::ended(&switch, Ok(Done::Quietly));
 		for refusal in [hook(), wrote_over, kept] {
@@ -2895,7 +2895,7 @@ mod tests {
 			assert_eq!(session.report, Some(Ok(Report { words, undo })));
 			assert_eq!(session.undoing(), Some("Resolve file"));
 		});
-		let refused = Activity::ended(&resolve(), Err(GitError::ChangedSince));
+		let refused = Activity::ended(&resolve(), Err(Failure::ChangedSince));
 		assert_eq!(refused.summary(), "Resolve failed: file");
 	}
 
@@ -3157,12 +3157,12 @@ mod tests {
 			then: Box::new(Action::Pull(PullFrom::default())),
 		};
 		assert_eq!(Activity::of(&pull, &References::default()).reach, Reach::Pull);
-		let kept = |cause: GitError| {
-			let result = GitError::StashKept { message: String::from("mine"), cause: Box::new(cause) };
+		let kept = |cause: Failure| {
+			let result = Failure::StashKept { message: String::from("mine"), cause: Box::new(cause) };
 			Activity::ended(&pull, Err(result)).summary()
 		};
-		assert_eq!(kept(GitError::Stopped), "Stopped");
-		assert_eq!(kept(GitError::NoOneBranchToPull), "Pull failed");
+		assert_eq!(kept(Failure::Stopped), "Stopped");
+		assert_eq!(kept(Failure::NoOneBranchToPull), "Pull failed");
 	}
 
 	#[test]
@@ -3176,9 +3176,9 @@ mod tests {
 			(&pull, None, "Pulling origin refs/heads/main", false),
 			(&push, Some(Ok(Done::Pushed)), "Pushed origin refs/heads/main", false),
 			(&fetch, Some(Ok(Done::Pruned(1))), "Fetched origin", false),
-			(&push, Some(Err(GitError::NotAsShown)), "Push failed: origin refs/heads/main", true),
-			(&push, Some(Err(GitError::Stopped)), "Stopped", false),
-			(&push, Some(Err(GitError::NotStarted)), "Not started", false),
+			(&push, Some(Err(Failure::NotAsShown)), "Push failed: origin refs/heads/main", true),
+			(&push, Some(Err(Failure::Stopped)), "Stopped", false),
+			(&push, Some(Err(Failure::NotStarted)), "Not started", false),
 		] {
 			let activity = Activity { result, ..Activity::of(action, &References::default()) };
 			assert_eq!((&activity.summary()[..], activity.failed()), (words, failed));
@@ -3243,7 +3243,7 @@ mod tests {
 		Session::until(&session, &mut app, |session| !session.is_busy());
 		assert_eq!(sandbox.names_at("between.git"), start);
 		let report = session.read_with(&app, |session, _| session.report.clone());
-		assert_eq!(report, Some(Err(GitError::Stopped)));
+		assert_eq!(report, Some(Err(Failure::Stopped)));
 	}
 
 	#[test]
@@ -3300,11 +3300,11 @@ mod tests {
 		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(undo, cx));
 		assert_eq!(
 			opened.result(undo),
-			Err(GitError::UndoneUpTo {
+			Err(Failure::UndoneUpTo {
 				actions: 1,
 				last: String::from("Commit \u{201c}mine\u{201d}"),
 				here_only: true,
-				refusal: Box::new(GitError::StashKept { message: String::from("aside"), cause: Box::new(GitError::Stopped) }),
+				refusal: Box::new(Failure::StashKept { message: String::from("aside"), cause: Box::new(Failure::Stopped) }),
 			})
 		);
 	}

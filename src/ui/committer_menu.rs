@@ -180,9 +180,10 @@ mod tests {
 	use {
 		super::{CommitterMenu, Loaded},
 		crate::{
-			git::{GitError, HostName, Origin, SigningKey},
+			git::{HostName, Origin, SigningKey},
 			sandbox::Sandbox,
 			ui::{repository_settings::RepositorySettings, session::Session},
+			vcs::Failure,
 		},
 		gpui::{
 			AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, prelude::*,
@@ -198,8 +199,8 @@ mod tests {
 	#[test]
 	fn line_test_nothing_is_claimed_about_a_committer_that_git_did_not_name() {
 		assert_eq!(CommitterMenu::line(&Loaded::Loading), (Default::default(), None, None));
-		let failed = Loaded::Failed(GitError::AuthorSetApart);
-		let error = GitError::AuthorSetApart.to_string();
+		let failed = Loaded::Failed(Failure::AuthorSetApart);
+		let error = Failure::AuthorSetApart.to_string();
 		let (words, key, explained) = CommitterMenu::line(&failed);
 		assert_eq!((&*words, key), (&*error, None));
 		assert_eq!(explained.as_deref(), Some(&*error));

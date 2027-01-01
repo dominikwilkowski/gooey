@@ -1,5 +1,5 @@
 use {
-	super::{Done, Field, GitError, Repository, Warnings},
+	super::{Done, Failure, Field, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		undo::{Entry, OwnSetting, SectionSetting, State},
@@ -18,7 +18,7 @@ impl Repository {
 	pub(super) const EVERY_SETTING: [&'static str; 4] = ["config", "--show-scope", "--null", "--list"];
 
 	/// what the repository's own settings say, as git lists them
-	pub(super) async fn own_settings(&self) -> Result<Vec<u8>, GitError> {
+	pub(super) async fn own_settings(&self) -> Result<Vec<u8>, Failure> {
 		let settings = Invocation::git(Effect::Reads, &self.folder, &Self::OWN_SETTINGS);
 		Self::read(&self.runner, settings, Warnings::SpoilTheAnswer).await
 	}
@@ -57,7 +57,7 @@ impl Repository {
 		section: &[u8],
 		now: &[SectionSetting],
 		wanted: &[SectionSetting],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		if now == wanted {
 			return Ok(());
 		}
@@ -84,7 +84,7 @@ impl Repository {
 		section: &[u8],
 		found: &[SectionSetting],
 		before: &[SectionSetting],
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		self.journal().finish(entry.undoing(), after.clone())?;
 		match self.put_section_back(section, found, before).await {
 			Ok(()) => {

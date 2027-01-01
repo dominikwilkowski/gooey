@@ -1,5 +1,5 @@
 use {
-	super::{Blame, BlamedCommit, BlamedLine, Field, GitError, Repository, Unreadable, Warnings},
+	super::{Blame, BlamedCommit, BlamedLine, Failure, Field, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
 	std::{
 		collections::BTreeMap,
@@ -62,7 +62,7 @@ impl Blame {
 
 impl Repository {
 	/// who last changed each line of a file, as it is in the working copy or as it was in a commit
-	pub async fn blame(&self, path: &Path, commit: Option<&OsStr>) -> Result<Blame, GitError> {
+	pub async fn blame(&self, path: &Path, commit: Option<&OsStr>) -> Result<Blame, Failure> {
 		// git runs the content filters of the repository on the working file
 		self.check_programs().await?;
 		let mut blame = Invocation::git(Effect::Reads, &self.folder, &Blame::OPTIONS);
@@ -71,7 +71,7 @@ impl Repository {
 			blame = blame.hash(&self.resolved(commit).await?)?;
 		}
 		let output = Self::read(&self.runner, blame.paths([path]), Warnings::AreBesideThePoint).await?;
-		Blame::parse(&output).ok_or(GitError::Unreadable(Unreadable::Blame))
+		Blame::parse(&output).ok_or(Failure::Unreadable(Unreadable::Blame))
 	}
 
 	/// who last changed some lines of a file that was made of a commit, up to where its history meets the one of
@@ -84,7 +84,7 @@ impl Repository {
 		content: &Path,
 		lines: impl Iterator<Item = &RangeInclusive<usize>>,
 		[tip, other]: [&str; 2],
-	) -> Result<Blame, GitError> {
+	) -> Result<Blame, Failure> {
 		let options = [&Blame::OPTIONS[..], &["--root"]].concat();
 		let blame = Invocation::git(Effect::Reads, &self.folder, &options);
 		let blame = blame.option("--ignore-revs-file", "");
@@ -93,7 +93,7 @@ impl Repository {
 		});
 		let blame = blame.hash(tip)?.without(other)?.paths([path]);
 		let output = Self::read(&self.runner, blame, Warnings::AreBesideThePoint).await?;
-		Blame::parse(&output).ok_or(GitError::Unreadable(Unreadable::Blame))
+		Blame::parse(&output).ok_or(Failure::Unreadable(Unreadable::Blame))
 	}
 }
 
@@ -103,7 +103,7 @@ mod tests {
 		super::Blame,
 		crate::{
 			command::{Effect, Invocation},
-			git::{Body, FileDiff, GitError},
+			git::{Body, Failure, FileDiff},
 			sandbox::{Random, Sandbox},
 		},
 		std::{ffi::OsString, fs, path::Path},
@@ -118,7 +118,7 @@ mod tests {
 			assert!(self.run(commit).succeeded());
 		}
 
-		fn blame(&self, folder: &Path, path: &str, commit: Option<&str>) -> Result<Blame, GitError> {
+		fn blame(&self, folder: &Path, path: &str, commit: Option<&str>) -> Result<Blame, Failure> {
 			let commit = commit.map(OsString::from);
 			smol::block_on(self.open(folder).blame(Path::new(path), commit.as_deref()))
 		}

@@ -1,5 +1,5 @@
 use {
-	super::{Field, GitError, Login, Repository, Setting, Signing, Unreadable, signing::Wanted},
+	super::{Failure, Field, Login, Repository, Setting, Signing, Unreadable, signing::Wanted},
 	crate::command::{Effect, Invocation, Program, Runner},
 	serde::{Deserialize, Serialize},
 	std::{
@@ -30,7 +30,7 @@ impl SigningKey {
 	/// what makes git sign every commit and every tag with this key, once it stands in one config file
 	/// the format is always said, because a key of gpg would otherwise get the format of a file that git reads
 	/// before, such as the one of a host
-	pub(super) fn wanted(&self) -> Result<Vec<Wanted>, GitError> {
+	pub(super) fn wanted(&self) -> Result<Vec<Wanted>, Failure> {
 		let (format, key) = match self {
 			Self::Ssh(key) => (&b"ssh"[..], Setting::whole(key)?),
 			Self::Gpg { gpg } => (&b"openpgp"[..], gpg.clone().into_bytes()),
@@ -171,7 +171,7 @@ pub struct OwnPrograms {
 impl OwnPrograms {
 	/// the programs that sign and check, as my own config names them for a folder that is no repository, without
 	/// a word about what logs in
-	pub(super) async fn of_signing(runner: &Runner, folder: &Path) -> Result<Self, GitError> {
+	pub(super) async fn of_signing(runner: &Runner, folder: &Path) -> Result<Self, Failure> {
 		let options = [&Signing::NO_REPOSITORY[..], &Signing::PROGRAMS].concat();
 		let asked = Invocation::git(Effect::Reads, folder, &options);
 		let listed = Repository::answer(runner, asked).await?;
@@ -180,7 +180,7 @@ impl OwnPrograms {
 		let mut programs = Self::default();
 		let (entries, _) = words.as_chunks::<2>();
 		for [_, entry] in entries {
-			let (name, program) = Field::split_once(entry, b"\n").ok_or(GitError::Unreadable(Unreadable::Config))?;
+			let (name, program) = Field::split_once(entry, b"\n").ok_or(Failure::Unreadable(Unreadable::Config))?;
 			let program = Some(PathBuf::from(OsStr::from_bytes(program)));
 			// of two names for one program git goes by the one that it reads last
 			match name {
@@ -204,26 +204,26 @@ impl Signing {
 	];
 
 	/// the programs that my own config names, and never the ones of a repository
-	pub async fn own_programs(&self) -> Result<OwnPrograms, GitError> {
+	pub async fn own_programs(&self) -> Result<OwnPrograms, Failure> {
 		let programs = OwnPrograms::of_signing(&self.runner, &self.folder).await?;
 		let login = Login::scope(&self.runner, &self.folder, &Self::NO_REPOSITORY).await?;
 		Ok(OwnPrograms { logs_in: login.is_some(), ..programs })
 	}
 
 	/// the secret keys that can sign, from the gpg that git uses, and none where that one is not installed
-	pub async fn gpg_keys(&self, programs: &OwnPrograms) -> Result<Option<Vec<GpgKey>>, GitError> {
+	pub async fn gpg_keys(&self, programs: &OwnPrograms) -> Result<Option<Vec<GpgKey>>, Failure> {
 		let gpg = programs.gpg.as_deref().unwrap_or(Path::new("gpg"));
 		if self.runner.gpg(gpg).is_none() {
 			return Ok(None);
 		}
 		let program = Program::Gpg(gpg.into());
 		let asked = Invocation::tool(program, Effect::Reads, &self.folder, &GpgKey::LIST);
-		let listed = self.runner.answer_in_time(asked).await.map_err(GitError::Gpg)?;
+		let listed = self.runner.answer_in_time(asked).await.map_err(Failure::Gpg)?;
 		if !listed.succeeded() {
-			return Err(GitError::Refused(listed));
+			return Err(Failure::Refused(listed));
 		}
 		let keys = GpgKey::parse(&listed.output);
-		keys.map(Some).ok_or(GitError::Unreadable(Unreadable::GpgKeys))
+		keys.map(Some).ok_or(Failure::Unreadable(Unreadable::GpgKeys))
 	}
 }
 
@@ -233,7 +233,7 @@ mod tests {
 		super::{GpgKey, OwnPrograms, SigningKey},
 		crate::{
 			command::BinaryError,
-			git::{Action, Done, GitError, Repository, Setting, SignsWith, Switch},
+			git::{Action, Done, Failure, Repository, Setting, SignsWith, Switch},
 			sandbox::{Random, Sandbox},
 		},
 		std::{
@@ -370,10 +370,10 @@ mod tests {
 		sandbox.gpg_with(&GpgKey::listed(GpgKey::FINGERPRINT, "Me"));
 		assert_eq!(keys(&programs()).map(|keys| keys.map(|keys| keys.len())), Ok(Some(1)));
 		sandbox.gpg("exit 2");
-		assert!(matches!(keys(&programs()), Err(GitError::Refused(_))));
+		assert!(matches!(keys(&programs()), Err(Failure::Refused(_))));
 		sandbox.gpg("sleep 600");
 		let start = Instant::now();
-		assert_eq!(keys(&programs()), Err(GitError::Gpg(BinaryError::Hangs)));
+		assert_eq!(keys(&programs()), Err(Failure::Gpg(BinaryError::Hangs)));
 		assert!(start.elapsed() < Duration::from_secs(60));
 	}
 

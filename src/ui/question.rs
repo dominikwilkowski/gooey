@@ -9,11 +9,11 @@ use {
 	},
 	crate::{
 		git::{
-			Action, AtStake, FetchFrom, GitError, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits,
-			PullFrom, PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
+			Action, AtStake, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits, PullFrom,
+			PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
 		settings::{Hooked, SettingsFile, Ticks},
-		vcs::{Change, Commit, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
+		vcs::{Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
 	gpui::{
 		App, AppContext, BorrowAppContext, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Text,
@@ -325,7 +325,7 @@ impl Question {
 	}
 
 	/// asks before the changes of the files that were meant are thrown away, where there are any that can be
-	pub fn discard(status: &Status, meant: &Meant) -> Result<Option<Self>, GitError> {
+	pub fn discard(status: &Status, meant: &Meant) -> Result<Option<Self>, Failure> {
 		let going = Self::going(&meant.files);
 		let going_back = match going.files.len() {
 			1 => going.called(),
@@ -336,7 +336,7 @@ impl Question {
 	}
 
 	/// asks before every change of the working copy is thrown away, where there is any that can be
-	pub fn discard_all(status: &Status) -> Result<Option<Self>, GitError> {
+	pub fn discard_all(status: &Status) -> Result<Option<Self>, Failure> {
 		let going = Self::going(&Vec::from_iter(&status.files));
 		let text = String::from("Takes every tracked file back to the last commit. Undo brings the changes back.");
 		Self::throwing_away(status, &going, "Discard All Local Changes", text, "Discard All Changes")
@@ -345,7 +345,7 @@ impl Question {
 	/// the refusal that every discard ends in while nothing can be saved first: before the first commit, with a
 	/// file in conflict, or with a file that is only announced to git
 	/// said in the place of a question, because no answer to it could be acted on
-	pub fn can_save(status: &Status) -> Result<(), GitError> {
+	pub fn can_save(status: &Status) -> Result<(), Failure> {
 		let blocks = |file: &FileStatus| match file.state {
 			FileState::Conflicted(_) => true,
 			// between the index and the folder git shows a file as new, renamed or copied only where it was
@@ -354,7 +354,7 @@ impl Question {
 			FileState::Untracked => false,
 		};
 		match matches!(status.head, Head::Unborn { .. }) || status.files.iter().any(blocks) {
-			true => Err(GitError::NothingToSaveIn),
+			true => Err(Failure::NothingToSaveIn),
 			false => Ok(()),
 		}
 	}
@@ -374,7 +374,7 @@ impl Question {
 		title: &'static str,
 		text: String,
 		confirm: &'static str,
-	) -> Result<Option<Self>, GitError> {
+	) -> Result<Option<Self>, Failure> {
 		if going.files.is_empty() {
 			return Ok(None);
 		}
@@ -805,7 +805,7 @@ impl Question {
 
 	/// what the sheet about a refusal of git says, and below that every word that git said itself
 	/// gooey's own word about it, such as the name of a stash that was made on the way, stands above them
-	pub(super) fn refusal(error: &GitError) -> (String, String) {
+	pub(super) fn refusal(error: &Failure) -> (String, String) {
 		// nothing says that it failed about a command that did what it was asked for
 		let sentence = "The details are below.";
 		let sentence = (!error.went_through()).then(|| String::from(sentence));
@@ -820,7 +820,7 @@ impl Question {
 	}
 
 	/// the title of the sheet about a refusal
-	fn failed(error: &GitError) -> &'static str {
+	fn failed(error: &Failure) -> &'static str {
 		match error.went_through() {
 			true => "Not everything worked",
 			false => "That didn't work",
@@ -830,7 +830,7 @@ impl Question {
 	/// the one sheet for whatever git refuses, with what gooey says about it and below that the words of git, which
 	/// can be selected and copied
 	/// a command that helps stands between the two
-	pub fn show_refusal(error: &GitError, window: &mut Window, cx: &mut App, closed: impl Fn(&mut App) + 'static) {
+	pub fn show_refusal(error: &Failure, window: &mut Window, cx: &mut App, closed: impl Fn(&mut App) + 'static) {
 		let title = Self::failed(error);
 		let (text, words) = Self::refusal(error);
 		let helps = SigningFailure::of(error).and_then(|failure| failure.command());
@@ -1543,8 +1543,8 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, Done, GitError, Hooks, Lands, LastCommit, NewBranch, Overwrite, PullFrom, PushTo, Rewrite, Risk, Side,
-				SignOff, Stash, StashedFile, Upto,
+				Action, Done, Hooks, Lands, LastCommit, NewBranch, Overwrite, PullFrom, PushTo, Rewrite, Risk, Side, SignOff,
+				Stash, StashedFile, Upto,
 			},
 			sandbox::Sandbox,
 			settings::{Hooked, Settings, SettingsFile, Ticks},
@@ -1552,7 +1552,7 @@ mod tests {
 				file_row::{FileRow, Meant},
 				session::Session,
 			},
-			vcs::{Change, Conflict, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
+			vcs::{Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 		},
 		gpui::{AppContext, Empty, Modifiers, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, WindowExt, button::ButtonVariant},
@@ -1625,12 +1625,12 @@ mod tests {
 
 	#[test]
 	fn failed_test_title_never_denies_what_the_text_says_went_through() {
-		let hook = || GitError::HookFailedAfterwards(Box::new(GitError::NothingToSaveIn));
-		let under_a_stash = GitError::StashKept { message: String::from("mine"), cause: Box::new(hook()) };
+		let hook = || Failure::HookFailedAfterwards(Box::new(Failure::NothingToSaveIn));
+		let under_a_stash = Failure::StashKept { message: String::from("mine"), cause: Box::new(hook()) };
 		for error in [hook(), under_a_stash] {
 			assert_eq!(Question::failed(&error), "Not everything worked");
 		}
-		let refused = GitError::NothingToSaveIn;
+		let refused = Failure::NothingToSaveIn;
 		assert_eq!(Question::failed(&refused), "That didn't work");
 	}
 
@@ -1805,7 +1805,7 @@ mod tests {
 			FileRow::file("announced copy", None, Some(Change::Copied)),
 			renamed,
 		];
-		let refused = Err(GitError::NothingToSaveIn);
+		let refused = Err(Failure::NothingToSaveIn);
 		for blocking in blocking {
 			// the file that blocks is one that was not meant, and is still the end of every discard
 			let files = [FileRow::modified("changed"), blocking, FileRow::untracked("new")];
@@ -1825,8 +1825,8 @@ mod tests {
 			head: Head::Unborn { branch: OsString::from("main") },
 			..Question::status(&[FileRow::file("added", Some(Change::Added), None)])
 		};
-		assert_eq!(Question::can_save(&unborn), Err(GitError::NothingToSaveIn));
-		assert!(matches!(Question::discard_all(&unborn), Err(GitError::NothingToSaveIn)));
+		assert_eq!(Question::can_save(&unborn), Err(Failure::NothingToSaveIn));
+		assert!(matches!(Question::discard_all(&unborn), Err(Failure::NothingToSaveIn)));
 		// every other change is one that can be saved
 		let fine = [
 			FileRow::modified("changed"),
@@ -1867,9 +1867,9 @@ mod tests {
 		for folder in [folder, conflict, unborn] {
 			let start = sandbox.snapshot(&folder);
 			let status = Question::read(&sandbox, &folder);
-			assert_eq!(Question::can_save(&status), Err(GitError::NothingToSaveIn), "{status:?}");
-			assert!(matches!(Question::discard_all(&status), Err(GitError::NothingToSaveIn)), "{status:?}");
-			assert_eq!(discard(&folder), Err(GitError::NothingToSaveIn), "{status:?}");
+			assert_eq!(Question::can_save(&status), Err(Failure::NothingToSaveIn), "{status:?}");
+			assert!(matches!(Question::discard_all(&status), Err(Failure::NothingToSaveIn)), "{status:?}");
+			assert_eq!(discard(&folder), Err(Failure::NothingToSaveIn), "{status:?}");
 			assert_eq!(sandbox.snapshot(&folder), start);
 		}
 	}
@@ -2208,7 +2208,7 @@ mod tests {
 			(ignored, "clean/mine"),
 		] {
 			let start = sandbox.snapshot(&folder);
-			let refused = GitError::UntrackedInTheWay(PathBuf::from(in_the_way));
+			let refused = Failure::UntrackedInTheWay(PathBuf::from(in_the_way));
 			let question = Question::discard_all(&Question::read(&sandbox, &folder));
 			let question = question.expect("no refusal").expect("something to discard");
 			let discarded = sandbox.apply(&folder, question.action.clone());
@@ -2821,17 +2821,17 @@ mod tests {
 		let sentence = "The details are below.";
 		let words = "error: Your local changes to the following files would be overwritten by checkout:\n\tfile\nPlease commit your changes or stash them before you switch branches.\nAborting";
 		assert_eq!(Question::refusal(&refused), (String::from(sentence), String::from(words)));
-		let kept = GitError::StashKept { message: String::from("mine"), cause: Box::new(refused.clone()) };
+		let kept = Failure::StashKept { message: String::from("mine"), cause: Box::new(refused.clone()) };
 		let saved = "Your changes are saved as the stash \u{201c}mine\u{201d}.";
 		assert_eq!(Question::refusal(&kept), (format!("{sentence}\n\n{saved}"), String::from(words)));
 		// a file that git had written over by then is named as well, and the words of git still stand alone
-		let wrote_over = GitError::WroteOver { refusal: Box::new(kept), files: vec![PathBuf::from("ignored")] };
+		let wrote_over = Failure::WroteOver { refusal: Box::new(kept), files: vec![PathBuf::from("ignored")] };
 		let (text, git) = Question::refusal(&wrote_over);
 		assert!(text.contains("Git overwrote \u{201c}ignored\u{201d}"), "{text}");
 		assert!(text.ends_with(saved), "{text}");
 		assert_eq!(git, words);
 		// where the copies of such files are is no word of git either
-		let copies_kept = GitError::CopiesKept {
+		let copies_kept = Failure::CopiesKept {
 			refusal: Box::new(refused),
 			files: vec![PathBuf::from("ignored")],
 			copies: vec![PathBuf::from("4")],
@@ -3285,7 +3285,7 @@ mod tests {
 			let before = sandbox.snapshot(&folder);
 			let refused = question.answered(&[], &["origin/topic", "topic"]);
 			let refused = sandbox.apply(&folder, refused.expect("both are filled in"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), before);
 			// another one that is chosen in the sheet is one that a fetch brings
 			let track = question.answered(&[], &["origin/main", "new"]);

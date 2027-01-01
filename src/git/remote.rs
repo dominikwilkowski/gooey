@@ -1,6 +1,6 @@
 use {
 	super::{
-		Commit, Done, Field, GitError, Hooks, Mapping, MergeCommit, Place, Redacted, Repository, Warnings, rebasing::Merges,
+		Commit, Done, Failure, Field, Hooks, Mapping, MergeCommit, Place, Redacted, Repository, Warnings, rebasing::Merges,
 	},
 	crate::{
 		command::{Effect, Invocation, InvocationError, Outcome},
@@ -93,7 +93,7 @@ enum Joins {
 impl Repository {
 	/// brings the remote branches up to date, which is not undone
 	/// where it also clears away the ones that are gone on the remote, an undo entry knows where they were
-	pub(super) async fn fetch(&self, from: &FetchFrom) -> Result<Done, GitError> {
+	pub(super) async fn fetch(&self, from: &FetchFrom) -> Result<Done, Failure> {
 		let mut options = Self::FETCH.to_vec();
 		// git goes by the last word about it
 		options.extend(from.prunes.then_some("--prune"));
@@ -120,7 +120,7 @@ impl Repository {
 	}
 
 	/// what the settings of every remote say about the names here
-	pub(super) async fn mappings(&self) -> Result<Vec<Mapping>, GitError> {
+	pub(super) async fn mappings(&self) -> Result<Vec<Mapping>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, &Mapping::LIST).matching_bytes();
 		let list = self.optional(list).await?;
 		Ok(Mapping::parse(&list.unwrap_or_default()))
@@ -128,7 +128,7 @@ impl Repository {
 
 	/// every branch here and of the remotes, every tag and whatever else has a name, each in full with its object
 	/// my own are among them, because the settings of a remote can have a fetch write there
-	async fn fetched(&self) -> Result<Vec<(Vec<u8>, String)>, GitError> {
+	async fn fetched(&self) -> Result<Vec<(Vec<u8>, String)>, Failure> {
 		let options = ["for-each-ref", "--format=%(objectname)%00%(symref)%00%(refname)"];
 		let list = Invocation::git(Effect::Reads, &self.folder, &options);
 		let list = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
@@ -144,7 +144,7 @@ impl Repository {
 	}
 
 	/// the names that a fetch found and that are still there, whatever became of their objects
-	pub(super) async fn still_fetched(&self, found: &[(Vec<u8>, String)]) -> Result<State, GitError> {
+	pub(super) async fn still_fetched(&self, found: &[(Vec<u8>, String)]) -> Result<State, Failure> {
 		let now = self.fetched().await?;
 		let now = now.iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
 		let still_there = found.iter().filter(|(name, _)| now.contains(name));
@@ -156,7 +156,7 @@ impl Repository {
 		&self,
 		found: &[(Vec<u8>, String)],
 		left: &[(Vec<u8>, String)],
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		let now = self.fetched().await?;
 		let mut gone = found.iter().filter(|name| !left.contains(name));
 		Ok(gone.all(|name| now.contains(name)))
@@ -169,7 +169,7 @@ impl Repository {
 		entry: &Entry,
 		found: &[(Vec<u8>, String)],
 		left: &[(Vec<u8>, String)],
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		let left = left.iter().collect::<BTreeSet<_>>();
 		let gone = found.iter().filter(|name| !left.contains(name));
 		// where a name was there can be a folder of others by now, or a name where its folder was, which can have come
@@ -182,7 +182,7 @@ impl Repository {
 			name == b"refs/stash" || now.any(|(there, _)| within(there, name) || within(name, there))
 		});
 		if back.is_empty() || !self.holds(back.iter().map(|(_, commit)| commit)).await? {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let back = back.iter().flat_map(|(name, commit)| [b"create ", &name[..], b"\0", commit.as_bytes(), b"\0"].concat());
 		let again = Invocation::git(Effect::Writes, &self.folder, &["update-ref", "--stdin", "-z"]);
@@ -212,21 +212,21 @@ impl Repository {
 
 	/// refuses where a file of the repository gives commits other parents than they have, which no setting
 	/// switches off, so that nobody can say what a force push replaces
-	async fn has_real_parents(&self) -> Result<(), GitError> {
+	async fn has_real_parents(&self) -> Result<(), Failure> {
 		// the file is one for all working trees, and git knows where that is
 		let file = ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"];
 		let file = Invocation::git(Effect::Reads, &self.folder, &file);
 		let file = Self::read(&self.runner, file, Warnings::SpoilTheAnswer).await?;
 		let file = OsStr::from_bytes(file.strip_suffix(b"\n").unwrap_or(&file));
 		match fs::symlink_metadata(file).await {
-			Ok(_) => Err(GitError::Grafted),
+			Ok(_) => Err(Failure::Grafted),
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-			Err(error) => Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => Err(Failure::FileUnreadable(error.kind())),
 		}
 	}
 
 	/// refuses where a list of commits made here can lack some that a remote has
-	pub(super) async fn has_whole_history(&self) -> Result<(), GitError> {
+	pub(super) async fn has_whole_history(&self) -> Result<(), Failure> {
 		self.has_real_parents().await?;
 		// the commits that were never fetched are on the remote as well, and no list made here would name them
 		let partial = ["rev-parse", "--is-shallow-repository"];
@@ -234,12 +234,12 @@ impl Repository {
 		let partial = Self::read(&self.runner, partial, Warnings::SpoilTheAnswer).await?;
 		match partial.trim_ascii_end() {
 			b"false" => Ok(()),
-			_ => Err(GitError::PartOfTheHistory),
+			_ => Err(Failure::PartOfTheHistory),
 		}
 	}
 
 	/// the commits that some revisions stand for, one on each line, as everybody else has them too
-	pub(super) async fn listed_as_shared(&self, revisions: Vec<u8>) -> Result<Vec<Commit>, GitError> {
+	pub(super) async fn listed_as_shared(&self, revisions: Vec<u8>) -> Result<Vec<Commit>, Failure> {
 		// a commit can be made to stand for another one in this repository alone, and a damaged file in which git
 		// keeps parents for speed gives commits other ones, and the remote knows nothing of either
 		let log = Invocation::git(Effect::Reads, &self.folder, &Commit::LIST)
@@ -260,7 +260,7 @@ impl Repository {
 
 	/// sends the commits of a branch to a branch on a remote, and has it follow that one where this is asked for
 	/// what is sent is public from then on, so there is nothing to undo
-	pub(super) async fn push(&self, push: &PushTo) -> Result<Done, GitError> {
+	pub(super) async fn push(&self, push: &PushTo) -> Result<Done, Failure> {
 		let mut options = Self::PUSH.to_vec();
 		options.extend(push.tags.then_some("--tags"));
 		options.extend(push.follows.then_some("--set-upstream"));
@@ -269,8 +269,8 @@ impl Repository {
 			let listed = self.listed().await?;
 			let own = listed.iter().find(|own| own.name == push.branch.as_bytes());
 			// what a name follows that only points at a branch is written by git into the settings of that branch
-			if !own.ok_or(GitError::NoSuchReference)?.points_at.is_empty() {
-				return Err(GitError::PointerReference);
+			if !own.ok_or(Failure::NoSuchReference)?.points_at.is_empty() {
+				return Err(Failure::PointerReference);
 			}
 		}
 		let mut sends = Invocation::git(Effect::Writes, &self.folder, &options);
@@ -292,19 +292,19 @@ impl Repository {
 		let wanted = [&push.place.remote, &push.place.branch];
 		let wanted = wanted.map(|value| Some(value.as_bytes().to_vec()));
 		if push.follows && self.followed_by(mine).await? != wanted {
-			return Err(GitError::Warned(pushed));
+			return Err(Failure::Warned(pushed));
 		}
 		Ok(Done::Pushed)
 	}
 
 	/// what a force push of the checked-out branch would replace on the remote, by what the last fetch knows, for
 	/// the confirmation to say what is lost
-	pub async fn replaced_by_force_push(&self, push: &PushTo) -> Result<Overwrite, GitError> {
+	pub async fn replaced_by_force_push(&self, push: &PushTo) -> Result<Overwrite, Failure> {
 		let State::Head { branch: Some(branch), commit: Some(sends), .. } = self.head().await? else {
-			return Err(GitError::NowhereToPush);
+			return Err(Failure::NowhereToPush);
 		};
 		if branch != push.branch.as_bytes() {
-			return Err(GitError::NotAsShown);
+			return Err(Failure::NotAsShown);
 		}
 		let expects = match &push.fetched_as {
 			Some(fetched_as) => self.told("--format=%(refname)%00%(objectname)", fetched_as.as_bytes()).await?,
@@ -312,7 +312,7 @@ impl Repository {
 		};
 		let expects = expects.and_then(|told| Field::hash(told.first()?));
 		let Some(expects) = expects else {
-			return Err(GitError::RemoteBranchUnknown);
+			return Err(Failure::RemoteBranchUnknown);
 		};
 		self.has_whole_history().await?;
 		// the list leaves out a commit that is gone from this disk without a word, and would then show nothing to lose
@@ -333,10 +333,10 @@ impl Repository {
 	/// replaces what the remote has of the checked-out branch by the commit of mine, exactly as the confirmation
 	/// showed it, and only while the remote branch is still at the commit that was shown
 	/// what it replaces is gone from the remote for good, so there is nothing to undo
-	pub(super) async fn force_push(&self, shown: &Overwrite) -> Result<Done, GitError> {
+	pub(super) async fn force_push(&self, shown: &Overwrite) -> Result<Done, Failure> {
 		// a commit, a fetch or another checkout since would have this replace what nobody was shown
 		if self.replaced_by_force_push(&shown.push).await? != *shown {
-			return Err(GitError::NotAsShown);
+			return Err(Failure::NotAsShown);
 		}
 		// the commit goes by its hash, so that a branch that moves in this very instant sends nothing else, and
 		// with a sign behind it that no name can hold, because git would send a branch or a tag of that name instead
@@ -375,9 +375,9 @@ impl Repository {
 
 	/// the push that needs no question: the checked-out branch goes to the branch of the same name that it follows,
 	/// on the remote that my settings name for pushing, which is the followed one unless they say otherwise
-	pub async fn place_to_push(&self) -> Result<PushTo, GitError> {
+	pub async fn place_to_push(&self) -> Result<PushTo, Failure> {
 		let State::Head { branch: Some(branch), commit: Some(_), .. } = self.head().await? else {
-			return Err(GitError::NowhereToPush);
+			return Err(Failure::NowhereToPush);
 		};
 		let [follows_on, followed] = self.followed_by(&branch).await?;
 		// the branch here has one sign for an accent where the one that it was made from can have two
@@ -401,13 +401,13 @@ impl Repository {
 					hooks: Hooks::Run,
 				})
 			}
-			_ => Err(GitError::NowhereToPush),
+			_ => Err(Failure::NowhereToPush),
 		}
 	}
 
 	/// what git says about the one reference that has exactly this name in full, each part of the answer by itself,
 	/// where the format asks for the name first
-	async fn told(&self, format: &'static str, reference: &[u8]) -> Result<Option<Vec<Vec<u8>>>, GitError> {
+	async fn told(&self, format: &'static str, reference: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Failure> {
 		let asked = Invocation::git(Effect::Reads, &self.folder, &["for-each-ref", format]).as_spelled();
 		let asked = asked.operand(OsStr::from_bytes(reference))?;
 		let answer = Self::read(&self.runner, asked, Warnings::SpoilTheAnswer).await?;
@@ -419,7 +419,7 @@ impl Repository {
 	/// the remote and the branch there that my settings have a branch follow, of which git goes by the last remote
 	/// and the first branch
 	/// git itself says nothing of them where no fetch would leave that branch here, as in a clone of a single branch
-	async fn followed_by(&self, branch: &[u8]) -> Result<[Option<Vec<u8>>; 2], GitError> {
+	async fn followed_by(&self, branch: &[u8]) -> Result<[Option<Vec<u8>>; 2], Failure> {
 		let said = async |name: &[u8]| {
 			let setting = [b"branch.", Self::short(branch), name].concat();
 			// the name goes in as the value of the option, and starts with a word that is no option
@@ -434,7 +434,7 @@ impl Repository {
 
 	/// sends one commit or branch of mine to one branch of a remote, both named in full, so that no setting and no
 	/// branch whose name starts with a plus can make the push force, mirror or send another branch
-	async fn send(&self, push: Invocation, mine: &[u8], place: &Place) -> Result<Outcome, GitError> {
+	async fn send(&self, push: Invocation, mine: &[u8], place: &Place) -> Result<Outcome, Failure> {
 		let refspec = [mine, b":", place.branch.as_bytes()].concat();
 		// as it is spelled there, or git would send it to the twin of a name whose accent is two signs
 		let push = push.as_spelled_in(&place.branch).operand(&place.remote)?.operand(OsStr::from_bytes(&refspec))?;
@@ -445,12 +445,12 @@ impl Repository {
 	/// what arrives has to be known before git writes it, so that the files it writes over can be kept, so the two
 	/// halves of git's own pull run one after the other, in the way pull itself runs them, which also gives the
 	/// merge the message of a pull
-	pub(super) async fn pull(&self, from: &PullFrom) -> Result<Done, GitError> {
+	pub(super) async fn pull(&self, from: &PullFrom) -> Result<Done, Failure> {
 		// the fetch can take long and is over before anything is written down, so a commit that i make in a terminal
 		// meanwhile is never taken for a part of the pull
 		let before = self.head().await?;
 		let State::Head { branch, commit: mine, .. } = &before else {
-			return Err(GitError::NoOneBranchToPull);
+			return Err(Failure::NoOneBranchToPull);
 		};
 		// the fetch can move the remote branch away from what my commits were made on, so git looks before it
 		let fork_point = match branch {
@@ -466,7 +466,7 @@ impl Repository {
 		self.succeed(fetch).await?;
 		// what was fetched was picked for the branch that was checked out when the fetch began
 		if self.head().await? != before {
-			return Err(GitError::MovedMeanwhile);
+			return Err(Failure::MovedMeanwhile);
 		}
 		let (theirs, described) = self.fetched_to_merge().await?;
 		let title = String::from("Pull");
@@ -508,7 +508,7 @@ impl Repository {
 	/// that one was, and none where git finds none
 	/// a pull that rebases makes only the commits after it anew, so that what somebody took off the remote since
 	/// does not come back as mine
-	async fn fork_point(&self, branch: &[u8], place: Option<&Place>) -> Result<Option<String>, GitError> {
+	async fn fork_point(&self, branch: &[u8], place: Option<&Place>) -> Result<Option<String>, Failure> {
 		let theirs = match place {
 			Some(place) => {
 				let mappings = self.mappings().await?;
@@ -526,14 +526,14 @@ impl Repository {
 		let fork = fork.operand(OsStr::from_bytes(&theirs))?;
 		match self.optional(fork.operand(OsStr::from_bytes(branch))?).await {
 			// the remote branch was never fetched, and git's own pull goes on without the answer too
-			Err(GitError::Refused(_)) => Ok(None),
+			Err(Failure::Refused(_)) => Ok(None),
 			fork => Ok(fork?.and_then(|fork| Field::hash(&fork))),
 		}
 	}
 
 	/// the way in which git's pull would join two commits here: a tick for a rebase comes first, and without it
 	/// what my settings say
-	async fn joins(&self, from: &PullFrom, branch: Option<&[u8]>, mine: &str, theirs: &str) -> Result<Joins, GitError> {
+	async fn joins(&self, from: &PullFrom, branch: Option<&[u8]>, mine: &str, theirs: &str) -> Result<Joins, Failure> {
 		if from.rebases {
 			return Ok(Joins::Rebase(Merges::LeftOut));
 		}
@@ -574,7 +574,7 @@ impl Repository {
 
 	/// has git's own pull refuse to join two commits, for the words that it has for that
 	/// it fetches from this very repository, where the commit has arrived already, so nothing is asked of a remote
-	async fn refused_to_join(&self, theirs: &str) -> Result<Done, GitError> {
+	async fn refused_to_join(&self, theirs: &str) -> Result<Done, Failure> {
 		let pull = Invocation::git(Effect::Writes, &self.folder, &["pull", "--quiet"]);
 		// only the newer way in which git talks to a remote takes any commit by its hash
 		let pull = pull.setting("protocol.version", "2");
@@ -583,11 +583,11 @@ impl Repository {
 
 	/// the one commit that the fetch marked for the checked-out branch, and the line that describes it, in the
 	/// file where the first half of a pull tells the second half what to merge
-	async fn fetched_to_merge(&self) -> Result<(String, Vec<u8>), GitError> {
+	async fn fetched_to_merge(&self) -> Result<(String, Vec<u8>), Failure> {
 		let fetched = match fs::read(self.git_directory.join("FETCH_HEAD")).await {
 			Ok(fetched) => fetched,
 			Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 		};
 		// a line is a commit, a mark for what is not to be merged, and a description, with tabs between them
 		let mut to_merge = fetched.split(|byte| *byte == b'\n').filter_map(|line| {
@@ -598,7 +598,7 @@ impl Repository {
 		});
 		match (to_merge.next(), to_merge.next()) {
 			(Some(marked), None) => Ok(marked),
-			_ => Err(GitError::NoOneBranchToPull),
+			_ => Err(Failure::NoOneBranchToPull),
 		}
 	}
 }
@@ -609,7 +609,7 @@ mod tests {
 		super::{FetchFrom, Overwrite, Place, PullFrom, PushTo},
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, FileState, GitError, Hooks, NewBranch, Repository, Upstream},
+			git::{Action, Done, Failure, FileState, Hooks, NewBranch, Repository, Upstream},
 			sandbox::Sandbox,
 		},
 		smol::{Timer, future},
@@ -626,7 +626,7 @@ mod tests {
 
 	impl Repository {
 		/// what the confirmation of the force push shows that needs no question about the place
-		async fn to_confirm(&self) -> Result<Overwrite, GitError> {
+		async fn to_confirm(&self) -> Result<Overwrite, Failure> {
 			let push = self.place_to_push().await?;
 			self.replaced_by_force_push(&push).await
 		}
@@ -665,7 +665,7 @@ mod tests {
 		}
 
 		/// the push that asks nothing
-		pub fn push(&self, folder: &Path) -> Result<Done, GitError> {
+		pub fn push(&self, folder: &Path) -> Result<Done, Failure> {
 			let push = smol::block_on(self.open(folder).place_to_push())?;
 			self.apply(folder, Action::Push(push))
 		}
@@ -788,7 +788,7 @@ mod tests {
 		let theirs = sandbox.pushed_from(&elsewhere, "file", "theirs\n");
 		sandbox.commit(&folder, "file", "mine again\n");
 		let start = sandbox.snapshot(&folder);
-		let Err(GitError::Refused(refusal)) = sandbox.push(&folder) else {
+		let Err(Failure::Refused(refusal)) = sandbox.push(&folder) else {
 			panic!("the remote has a commit that i don't have")
 		};
 		assert!(String::from_utf8_lossy(&refusal.errors).contains("rejected"), "{refusal:?}");
@@ -803,13 +803,13 @@ mod tests {
 		let (folder, elsewhere) = sandbox.with_remote("unpublished");
 		sandbox.git(&folder, &["checkout", "--quiet", "-b", "topic"]);
 		sandbox.commit(&folder, "file", "on a new branch\n");
-		assert_eq!(sandbox.push(&folder), Err(GitError::NowhereToPush));
+		assert_eq!(sandbox.push(&folder), Err(Failure::NowhereToPush));
 		// a branch that was made from the remote's main branch follows it, and is no reason to push there
 		sandbox.git(&folder, &["branch", "--quiet", "--set-upstream-to=origin/main"]);
-		assert_eq!(sandbox.push(&folder), Err(GitError::NowhereToPush));
+		assert_eq!(sandbox.push(&folder), Err(Failure::NowhereToPush));
 		// and a checkout without a branch has nothing to push at all
 		sandbox.git(&folder, &["checkout", "--quiet", "--detach"]);
-		assert_eq!(sandbox.push(&folder), Err(GitError::NowhereToPush));
+		assert_eq!(sandbox.push(&folder), Err(Failure::NowhereToPush));
 		sandbox.git(&elsewhere, &["fetch", "--quiet"]);
 		assert_eq!(sandbox.text(&elsewhere, &["for-each-ref", "refs/remotes/origin/topic"]), "");
 		let main = sandbox.text(&folder, &["rev-parse", "main"]);
@@ -846,7 +846,7 @@ mod tests {
 		sandbox.git(&folder, &["config", "branch.main.remote", "."]);
 		sandbox.commit(&folder, "file", "mine\n");
 		// nothing leaves this machine, so "pushed" would be a lie
-		assert_eq!(sandbox.push(&folder), Err(GitError::NowhereToPush));
+		assert_eq!(sandbox.push(&folder), Err(Failure::NowhereToPush));
 		sandbox.git(&elsewhere, &["fetch", "--quiet"]);
 		assert_eq!(sandbox.text(&elsewhere, &["rev-list", "--count", "origin/main"]), "1");
 	}
@@ -873,7 +873,7 @@ mod tests {
 		let theirs = sandbox.text(&elsewhere, &["rev-parse", "HEAD"]);
 		sandbox.commit(&folder, "file", "mine\n");
 		let refused = sandbox.push(&folder);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		sandbox.git(&elsewhere, &["fetch", "--quiet"]);
 		assert_eq!(sandbox.text(&elsewhere, &["rev-parse", "refs/remotes/origin/+topic"]), theirs);
 	}
@@ -976,8 +976,8 @@ mod tests {
 			assert_eq!(fs::read(empty.join("file")).expect("readable"), b"nowhere else\n", "{ignored}: {pulled:?}");
 			// git itself refuses to overwrite a file that it doesn't ignore
 			let said_why = match pulled {
-				Err(GitError::IgnoredInTheWay(path)) => ignored && path == Path::new("file"),
-				Err(GitError::Refused(_)) => !ignored,
+				Err(Failure::IgnoredInTheWay(path)) => ignored && path == Path::new("file"),
+				Err(Failure::Refused(_)) => !ignored,
 				_ => false,
 			};
 			assert!(said_why, "{ignored}");
@@ -1190,7 +1190,7 @@ mod tests {
 		sandbox.git(&elsewhere, &["push", "--quiet", "origin", "--delete", "topic"]);
 		// nothing was merged, and to say nothing would look like a branch that is up to date
 		let pulled = sandbox.apply(&folder, Action::Pull(PullFrom::default()));
-		assert_eq!(pulled, Err(GitError::NoOneBranchToPull));
+		assert_eq!(pulled, Err(Failure::NoOneBranchToPull));
 	}
 
 	#[test]
@@ -1290,7 +1290,7 @@ mod tests {
 		fs::write(folder.join("file"), b"theirs\nand my own line\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// and once the change is out of the way, the same undo still works, although the file was written anew
 		fs::write(folder.join("file"), b"theirs\n").expect("the file is written");
@@ -1506,7 +1506,7 @@ mod tests {
 		// a file that git doesn't know stands where the way back writes one
 		fs::write(folder.join("gone"), b"in the way\n").expect("the file is written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		fs::remove_file(folder.join("gone")).expect("removed");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -1522,7 +1522,7 @@ mod tests {
 		let (folder, elsewhere) = sandbox.with_remote("during the fetch");
 		sandbox.pushed_from(&elsewhere, "file", "theirs\n");
 		let before = sandbox.text(&folder, &["rev-parse", "HEAD"]);
-		assert_eq!(sandbox.apply(&folder, Action::Pull(PullFrom::default())), Err(GitError::MovedMeanwhile));
+		assert_eq!(sandbox.apply(&folder, Action::Pull(PullFrom::default())), Err(Failure::MovedMeanwhile));
 		assert_eq!(sandbox.text(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/elsewhere");
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD"]), before);
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "refs/heads/main"]), before);
@@ -1573,7 +1573,7 @@ mod tests {
 		let before = sandbox.text(&folder, &["rev-parse", "HEAD"]);
 		let pulled = sandbox.apply(&folder, Action::Pull(PullFrom::default()));
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD"]), before, "{pulled:?}");
-		assert_eq!(pulled, Err(GitError::NoOneBranchToPull));
+		assert_eq!(pulled, Err(Failure::NoOneBranchToPull));
 	}
 
 	#[test]
@@ -1584,7 +1584,7 @@ mod tests {
 		sandbox.commit(&folder, "file", "mine\n");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.push(&folder);
-		let Err(GitError::Refused(refusal)) = refused else { panic!("the hook refuses: {refused:?}") };
+		let Err(Failure::Refused(refusal)) = refused else { panic!("the hook refuses: {refused:?}") };
 		assert!(String::from_utf8_lossy(&refusal.errors).contains("not today"), "{refusal:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		sandbox.git(&elsewhere, &["fetch", "--quiet"]);
@@ -1611,7 +1611,7 @@ mod tests {
 			unverified.collect::<Vec<_>>()
 		};
 		let refused = sandbox.apply(&folder, Action::Push(quick.clone()));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		let skipping = PushTo { hooks: Hooks::Skipped, ..quick.clone() };
 		assert_eq!(sandbox.apply(&folder, Action::Push(skipping)), Ok(Done::Pushed));
 		assert_eq!(sandbox.names_at("unhooked.git"), format!("refs/heads/main {mine}"));
@@ -1621,7 +1621,7 @@ mod tests {
 		// and the push after it meets the hook again
 		sandbox.commit(&folder, "file", "more\n");
 		let refused = sandbox.apply(&folder, Action::Push(quick));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.names_at("unhooked.git"), format!("refs/heads/main {mine}"));
 	}
 
@@ -1642,7 +1642,7 @@ mod tests {
 		sandbox.pushed_from(&elsewhere, "file", "theirs once more\n");
 		let on_remote = sandbox.names_at("forced past.git");
 		let refused = sandbox.apply(&folder, Action::ForcePush(shown));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.names_at("forced past.git"), on_remote);
 		assert_eq!(sandbox.apply(&folder, Action::Fetch(FetchFrom::default())), Ok(Done::Quietly));
 		let shown = confirm();
@@ -1668,7 +1668,7 @@ mod tests {
 		// the tick is about the hooks of this repository, and what git starts inside a submodule is no hook
 		sandbox.git(&outer, &["config", "push.recurseSubmodules", "check"]);
 		let refused = sandbox.apply(&outer, Action::Push(skipping));
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		assert_eq!(sandbox.names_at("outer.git"), there);
 		// a force push looks into no submodule, also where my settings have a push do that
 		let forced = sandbox.apply(&outer, Action::ForcePush(shown.expect("a place")));
@@ -1697,7 +1697,7 @@ mod tests {
 		}
 
 		/// opens a repository without any permission and does something there, unless the app asks first
-		fn unasked(&self, folder: &Path, action: Action) -> Result<Done, GitError> {
+		fn unasked(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
 			let opened = Repository::open(folder, Arc::clone(self.runner()), &[]);
 			smol::block_on(opened)?;
 			self.apply(folder, action)
@@ -1847,7 +1847,7 @@ mod tests {
 		let pulled = sandbox.apply(&folder, Action::Pull(PullFrom::default()));
 		assert_eq!(String::from_utf8_lossy(&fs::read(&ignored).expect("still there")), "nowhere else\n", "{pulled:?}");
 		// and nothing is merged, with git's own words for the reason
-		let Err(GitError::Refused(refusal)) = &pulled else { panic!("nobody knows what the merge writes: {pulled:?}") };
+		let Err(Failure::Refused(refusal)) = &pulled else { panic!("nobody knows what the merge writes: {pulled:?}") };
 		assert_eq!(String::from_utf8_lossy(&refusal.errors), "fatal: no\n");
 	}
 
@@ -1971,10 +1971,10 @@ mod tests {
 		for remote in ["Origin", "origin/main", "-origin", "+origin", ""] {
 			let refused = sandbox.apply(&folder, Sandbox::publish("topic", remote));
 			let said_why = match (remote, &refused) {
-				("-origin", Err(GitError::Invocation(refusal))) => *refusal == InvocationError::OperandLooksLikeOption,
-				("+origin", Err(GitError::Invocation(refusal))) => *refusal == InvocationError::OperandForces,
-				("", Err(GitError::Invocation(refusal))) => *refusal == InvocationError::EmptyOperand,
-				(_, Err(refusal @ GitError::Refused(_))) => refusal.to_string().contains(&format!("'{remote}'")),
+				("-origin", Err(Failure::Invocation(refusal))) => *refusal == InvocationError::OperandLooksLikeOption,
+				("+origin", Err(Failure::Invocation(refusal))) => *refusal == InvocationError::OperandForces,
+				("", Err(Failure::Invocation(refusal))) => *refusal == InvocationError::EmptyOperand,
+				(_, Err(refusal @ Failure::Refused(_))) => refusal.to_string().contains(&format!("'{remote}'")),
 				_ => false,
 			};
 			assert!(said_why, "{remote:?}: {refused:?}");
@@ -2010,7 +2010,7 @@ mod tests {
 			"topic^",
 			"",
 		] {
-			assert_eq!(sandbox.apply(&folder, Sandbox::publish(name, "origin")), Err(GitError::NoSuchReference), "{name:?}");
+			assert_eq!(sandbox.apply(&folder, Sandbox::publish(name, "origin")), Err(Failure::NoSuchReference), "{name:?}");
 			assert_eq!(sandbox.names_at("no branch.git"), on_remote, "{name:?}");
 			assert_eq!(sandbox.settings(&folder), settings, "{name:?}");
 		}
@@ -2018,7 +2018,7 @@ mod tests {
 		let empty = sandbox.repository("empty");
 		sandbox.bare("empty.git");
 		sandbox.git(&empty, &["remote", "add", "origin", "../empty.git"]);
-		assert_eq!(sandbox.apply(&empty, Sandbox::publish("main", "origin")), Err(GitError::NoSuchReference));
+		assert_eq!(sandbox.apply(&empty, Sandbox::publish("main", "origin")), Err(Failure::NoSuchReference));
 		assert_eq!(sandbox.names_at("empty.git"), "");
 	}
 
@@ -2084,7 +2084,7 @@ mod tests {
 		let settings = sandbox.settings(&folder);
 		let on_remote = sandbox.names_at("hooked.git");
 		let refused = sandbox.apply(&folder, Sandbox::publish("topic", "origin"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(asked.exists(), "the hook was skipped");
 		assert_eq!(sandbox.names_at("hooked.git"), on_remote);
 		assert_eq!(sandbox.settings(&folder), settings);
@@ -2102,7 +2102,7 @@ mod tests {
 		let settings = sandbox.settings(&folder);
 		let on_remote = sandbox.names_at("taken.git");
 		let refused = sandbox.apply(&folder, Sandbox::publish("topic", "origin"));
-		let Err(GitError::Refused(refusal)) = refused else {
+		let Err(Failure::Refused(refusal)) = refused else {
 			panic!("the remote has a commit that i don't have: {refused:?}")
 		};
 		assert!(String::from_utf8_lossy(&refusal.errors).contains("rejected"), "{refusal:?}");
@@ -2140,7 +2140,7 @@ mod tests {
 		let half = sandbox.apply(&folder, Sandbox::publish("topic", "origin"));
 		assert!(lock.exists(), "the lock of another program was removed");
 		fs::remove_file(&lock).expect("the test's own lock");
-		let Err(GitError::Warned(said)) = half else { panic!("the branch follows nothing: {half:?}") };
+		let Err(Failure::Warned(said)) = half else { panic!("the branch follows nothing: {half:?}") };
 		assert!(String::from_utf8_lossy(&said.errors).contains("config"), "{said:?}");
 		// asked again, the branch is there already and only what it follows is left to write down
 		assert_eq!(sandbox.apply(&folder, Sandbox::publish("topic", "origin")), Ok(Done::Pushed));
@@ -2186,28 +2186,28 @@ mod tests {
 
 	#[test]
 	fn replaced_by_force_push_test_remote_branch_that_no_fetch_left_here_is_never_guessed_at() {
-		let unknown: [(&[&[&'static str]], GitError); 12] = [
-			(&[&["update-ref", "-d", "refs/remotes/origin/main"]], GitError::RemoteBranchUnknown),
+		let unknown: [(&[&[&'static str]], Failure); 12] = [
+			(&[&["update-ref", "-d", "refs/remotes/origin/main"]], Failure::RemoteBranchUnknown),
 			// a branch of mine whose name is what a fetch would have left is no remote branch
 			(
 				&[&["update-ref", "-d", "refs/remotes/origin/main"], &["branch", "refs/remotes/origin/main", "HEAD~1"]],
-				GitError::RemoteBranchUnknown,
+				Failure::RemoteBranchUnknown,
 			),
 			// and neither is a remote branch that lies in a folder of that name
 			(
 				&[&["update-ref", "-d", "refs/remotes/origin/main"], &["update-ref", "refs/remotes/origin/main/sub", "HEAD~1"]],
-				GitError::RemoteBranchUnknown,
+				Failure::RemoteBranchUnknown,
 			),
 			// without a place where a fetch leaves the branch, nothing here says what the remote holds of it
-			(&[&["config", "--unset", "remote.origin.fetch"]], GitError::RemoteBranchUnknown),
+			(&[&["config", "--unset", "remote.origin.fetch"]], Failure::RemoteBranchUnknown),
 			// what is known of the followed remote says nothing about another remote that the push goes to
 			(
 				&[&["remote", "add", "fork", "../fork.git"], &["config", "branch.main.pushRemote", "fork"]],
-				GitError::RemoteBranchUnknown,
+				Failure::RemoteBranchUnknown,
 			),
 			(
 				&[&["remote", "add", "fork", "../fork.git"], &["config", "remote.pushDefault", "fork"]],
-				GitError::RemoteBranchUnknown,
+				Failure::RemoteBranchUnknown,
 			),
 			// a second remote to follow, which is the one that git goes by, says nothing about the first one, which
 			// the push goes to
@@ -2218,30 +2218,30 @@ mod tests {
 					&["config", "--add", "branch.main.remote", "fork"],
 					&["config", "branch.main.pushRemote", "origin"],
 				],
-				GitError::RemoteBranchUnknown,
+				Failure::RemoteBranchUnknown,
 			),
-			(&[&["checkout", "--quiet", "--detach"]], GitError::NowhereToPush),
-			(&[&["checkout", "--quiet", "-b", "topic"]], GitError::NowhereToPush),
+			(&[&["checkout", "--quiet", "--detach"]], Failure::NowhereToPush),
+			(&[&["checkout", "--quiet", "-b", "topic"]], Failure::NowhereToPush),
 			// the same commits under a name that the remote doesn't have
-			(&[&["branch", "--quiet", "--move", "renamed"]], GitError::NowhereToPush),
-			(&[&["config", "branch.main.remote", "."]], GitError::NowhereToPush),
+			(&[&["branch", "--quiet", "--move", "renamed"]], Failure::NowhereToPush),
+			(&[&["config", "branch.main.remote", "."]], Failure::NowhereToPush),
 			// an address is no remote of this repository, also where it leads to the very same place, so no fetch
 			// leaves anything here for it
-			(&[&["config", "branch.main.remote", "../unknown.git"]], GitError::RemoteBranchUnknown),
+			(&[&["config", "branch.main.remote", "../unknown.git"]], Failure::RemoteBranchUnknown),
 		];
 		// what becomes of a push that was shown before the changes: it is refused, or it goes to the very place that was
 		// shown, which my settings no longer change
 		let gone = [
-			Some(GitError::RemoteBranchUnknown),
-			Some(GitError::RemoteBranchUnknown),
-			Some(GitError::RemoteBranchUnknown),
+			Some(Failure::RemoteBranchUnknown),
+			Some(Failure::RemoteBranchUnknown),
+			Some(Failure::RemoteBranchUnknown),
 			None,
 			None,
 			None,
 			None,
-			Some(GitError::NowhereToPush),
-			Some(GitError::NotAsShown),
-			Some(GitError::NotAsShown),
+			Some(Failure::NowhereToPush),
+			Some(Failure::NotAsShown),
+			Some(Failure::NotAsShown),
 			None,
 			None,
 		];
@@ -2267,7 +2267,7 @@ mod tests {
 		}
 		let sandbox = Sandbox::new();
 		let empty = sandbox.repository("empty");
-		assert_eq!(smol::block_on(sandbox.open(&empty).to_confirm()), Err(GitError::NowhereToPush));
+		assert_eq!(smol::block_on(sandbox.open(&empty).to_confirm()), Err(Failure::NowhereToPush));
 	}
 
 	#[test]
@@ -2313,7 +2313,7 @@ mod tests {
 		let shown = sandbox.to_confirm(&folder);
 		let theirs = sandbox.pushed_from(&elsewhere, "file", "pushed since\n");
 		let refused = sandbox.apply(&folder, Action::ForcePush(shown));
-		let Err(GitError::Refused(refusal)) = refused else {
+		let Err(Failure::Refused(refusal)) = refused else {
 			panic!("the remote has a commit that nobody was shown: {refused:?}")
 		};
 		assert!(String::from_utf8_lossy(&refusal.errors).contains("stale info"), "{refusal:?}");
@@ -2328,7 +2328,7 @@ mod tests {
 		let theirs = sandbox.pushed_from(&elsewhere, "file", "pushed since\n");
 		// the app fetches in the background, and what git believes the remote to hold is right again
 		assert_eq!(sandbox.apply(&folder, Action::Fetch(FetchFrom::default())), Ok(Done::Quietly));
-		assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(GitError::NotAsShown));
+		assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(Failure::NotAsShown));
 		assert_eq!(sandbox.names_at("fetched since.git"), format!("refs/heads/main {theirs}"));
 	}
 
@@ -2344,7 +2344,7 @@ mod tests {
 		fs::write(sandbox.root().join("program.armed"), b"").expect("written");
 		let refused = sandbox.apply(&folder, Action::ForcePush(shown));
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "origin/main"]), theirs, "the fetch never ran");
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.names_at("fetched meanwhile.git"), format!("refs/heads/main {theirs}"));
 	}
 
@@ -2364,7 +2364,7 @@ mod tests {
 			let shown = sandbox.to_confirm(&folder);
 			let on_remote = sandbox.names_at("changed here.git");
 			sandbox.git(&folder, change);
-			assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(GitError::NotAsShown), "change {number}");
+			assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(Failure::NotAsShown), "change {number}");
 			assert_eq!(sandbox.names_at("changed here.git"), on_remote, "change {number}");
 		}
 	}
@@ -2436,7 +2436,7 @@ mod tests {
 		let shown = sandbox.to_confirm(&folder);
 		let on_remote = sandbox.names_at("hooked.git");
 		let refused = sandbox.apply(&folder, Action::ForcePush(shown));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(asked.exists(), "the hook was skipped");
 		assert_eq!(sandbox.names_at("hooked.git"), on_remote);
 	}
@@ -2534,7 +2534,7 @@ mod tests {
 		let mine = records("two\n");
 		sandbox.git(&outer, &["config", "push.recurseSubmodules", "check"]);
 		let refused = sandbox.push(&outer);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(!sandbox.names_at("outer.git").contains(&mine));
 		assert_eq!(sandbox.names_at("inner.git"), before);
 		sandbox.git(&outer, &["config", "push.recurseSubmodules", "on-demand"]);
@@ -2558,7 +2558,7 @@ mod tests {
 		let before = (sandbox.names_at("inner.git"), sandbox.names_at("outer.git"));
 		let refused = sandbox.push(&outer);
 		assert!(!ran.exists(), "the program ran before anybody was asked");
-		let Err(GitError::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
+		let Err(Failure::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
 		assert_eq!(asked.folder, inner);
 		let after = (sandbox.names_at("inner.git"), sandbox.names_at("outer.git"));
 		assert_eq!(after, before);
@@ -2608,7 +2608,7 @@ mod tests {
 		sandbox.git(&outer, &["config", "push.recurseSubmodules", "check"]);
 		let refused = sandbox.push(&outer);
 		assert!(!sandbox.root().join("ran").exists(), "the program ran before anybody was asked");
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 	}
 
 	#[test]
@@ -2721,7 +2721,7 @@ mod tests {
 		let push = PushTo { tags: true, ..PushTo::main() };
 		let refused = sandbox.apply(&outer, Action::Push(push));
 		assert!(!ran.exists(), "the program ran before anybody was asked");
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		assert!(!sandbox.names_at("outer.git").contains("light"));
 		// as a control, the same push by git alone
 		let check = "--recurse-submodules=check";
@@ -2816,7 +2816,7 @@ mod tests {
 		assert!(sandbox.run(fetch.expect("names")).succeeded());
 		assert_eq!(sandbox.to_confirm(&folder), shown);
 		let refused = sandbox.apply(&folder, Action::ForcePush(shown));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.names_at("leased by a name.git"), format!("refs/heads/main {theirs}"));
 	}
 
@@ -2850,7 +2850,7 @@ mod tests {
 			let on_remote = sandbox.names_at("pointer.git");
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::publish("alias", "origin")),
-				Err(GitError::PointerReference),
+				Err(Failure::PointerReference),
 				"{pointed_at}"
 			);
 			assert_eq!(sandbox.names_at("pointer.git"), on_remote, "{pointed_at}");
@@ -2875,7 +2875,7 @@ mod tests {
 		fs::write(folder.join(".git/info/grafts"), format!("{theirs} {mine}\n")).expect("written");
 		// the file holds for every working tree of the repository
 		for repository in [sandbox.open(&folder), repository] {
-			assert_eq!(smol::block_on(repository.to_confirm()), Err(GitError::Grafted));
+			assert_eq!(smol::block_on(repository.to_confirm()), Err(Failure::Grafted));
 		}
 	}
 
@@ -2897,7 +2897,7 @@ mod tests {
 		sandbox.commit(&partial, "untouched", "mine\n");
 		// a list with the one commit that is here would leave out the other one that the remote loses
 		let asked = smol::block_on(sandbox.open(&partial).to_confirm());
-		assert_eq!(asked, Err(GitError::PartOfTheHistory));
+		assert_eq!(asked, Err(Failure::PartOfTheHistory));
 		let shown = Overwrite {
 			push: PushTo::main(),
 			sends: sandbox.text(&partial, &["rev-parse", "HEAD"]),
@@ -2905,7 +2905,7 @@ mod tests {
 			replaces: Vec::new(),
 			on_main: true,
 		};
-		assert_eq!(sandbox.apply(&partial, Action::ForcePush(shown)), Err(GitError::PartOfTheHistory));
+		assert_eq!(sandbox.apply(&partial, Action::ForcePush(shown)), Err(Failure::PartOfTheHistory));
 		assert_eq!(sandbox.names_at("partly.git"), format!("refs/heads/main {theirs}"));
 	}
 
@@ -2963,7 +2963,7 @@ mod tests {
 		let (start, rest) = theirs.split_at(2);
 		fs::remove_file(folder.join(".git/objects").join(start).join(rest)).expect("a commit in a file of its own");
 		let on_remote = sandbox.names_at("damaged.git");
-		assert_eq!(smol::block_on(sandbox.open(&folder).to_confirm()), Err(GitError::NoSuchCommit));
+		assert_eq!(smol::block_on(sandbox.open(&folder).to_confirm()), Err(Failure::NoSuchCommit));
 		// a list without the two commits that the remote would lose is no leave to push either
 		let shown = Overwrite {
 			push: PushTo::main(),
@@ -2972,7 +2972,7 @@ mod tests {
 			replaces: Vec::new(),
 			on_main: true,
 		};
-		assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(GitError::NoSuchCommit));
+		assert_eq!(sandbox.apply(&folder, Action::ForcePush(shown)), Err(Failure::NoSuchCommit));
 		assert_eq!(sandbox.names_at("damaged.git"), on_remote);
 	}
 
@@ -3078,7 +3078,7 @@ mod tests {
 			sandbox.git(&remote, &["update-ref", "-d", "refs/heads/main"]);
 			let sent = sandbox.apply(&folder, action);
 			assert_eq!(sandbox.names_at("taken for it.git"), format!("{nested} {theirs}"), "{nested}: {sent:?}");
-			assert!(matches!(sent, Err(GitError::Refused(_))), "{nested}: {sent:?}");
+			assert!(matches!(sent, Err(Failure::Refused(_))), "{nested}: {sent:?}");
 		}
 	}
 
@@ -3105,7 +3105,7 @@ mod tests {
 				sandbox.git(&folder, setting);
 			}
 			let on_remote = sandbox.names_at("no place.git");
-			assert_eq!(sandbox.push(&folder), Err(GitError::NowhereToPush), "settings {number}");
+			assert_eq!(sandbox.push(&folder), Err(Failure::NowhereToPush), "settings {number}");
 			assert_eq!(sandbox.names_at("no place.git"), on_remote, "settings {number}");
 		}
 	}
@@ -3155,7 +3155,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "-b", "topic"]);
 		assert_eq!(sandbox.apply(&folder, Sandbox::publish("topic", "origin")), Ok(Done::Pushed));
 		// no fetch leaves the branch here, so nothing says what the remote would lose
-		assert_eq!(smol::block_on(sandbox.open(&folder).to_confirm()), Err(GitError::RemoteBranchUnknown));
+		assert_eq!(smol::block_on(sandbox.open(&folder).to_confirm()), Err(Failure::RemoteBranchUnknown));
 	}
 
 	#[test]
@@ -3308,7 +3308,7 @@ mod tests {
 		let published = sandbox.apply(&folder, Sandbox::publish("topic", "origin"));
 		let followed = ["rev-parse", "--symbolic-full-name", "topic@{upstream}"];
 		assert_eq!(sandbox.text(&folder, &followed), "refs/remotes/origin/main");
-		assert!(matches!(published, Err(GitError::Warned(_))), "{published:?}");
+		assert!(matches!(published, Err(Failure::Warned(_))), "{published:?}");
 	}
 
 	#[test]
@@ -3323,7 +3323,7 @@ mod tests {
 		assert!(written.contains(address));
 		fs::write(&file, written).expect("written");
 		let refused = sandbox.push(&folder);
-		let Err(refused @ GitError::Refused(_)) = refused else { panic!("nobody answers: {refused:?}") };
+		let Err(refused @ Failure::Refused(_)) = refused else { panic!("nobody answers: {refused:?}") };
 		assert!(!refused.to_string().contains("HUNTER2"), "{refused}");
 		assert!(!sandbox.log_shows(b"HUNTER2"));
 	}
@@ -3590,7 +3590,7 @@ mod tests {
 				"rebase" => assert_eq!(parents, theirs, "{settings:?}"),
 				words => {
 					let refusal = pulled.expect_err("git refuses");
-					assert!(refusal.is_from_git(), "{settings:?}: {refusal:?}");
+					assert!(refusal.is_from_tool(), "{settings:?}: {refusal:?}");
 					assert!(refusal.to_string().contains(words), "{refusal}");
 					assert_eq!(sandbox.snapshot(&folder), start);
 					assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -3807,7 +3807,7 @@ mod tests {
 			let left = names();
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Prune"))),
+				Err(Failure::UndoStale(String::from("Prune"))),
 				"{change:?}"
 			);
 			assert_eq!(names(), left, "{change:?}");
@@ -4056,7 +4056,7 @@ mod tests {
 		let fetched = sandbox.apply(&folder, Action::Fetch(fetch));
 		assert!(matches!(fetched, Ok(Done::Pruned(_))), "{fetched:?}");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		let Err(GitError::UndoneInPart { left_out, .. }) = undone else {
+		let Err(Failure::UndoneInPart { left_out, .. }) = undone else {
 			panic!("{undone:?}");
 		};
 		assert!(left_out.contains(&(b"refs/stash".to_vec(), stash)));
@@ -4143,7 +4143,7 @@ mod tests {
 		assert_ne!(sandbox.text(&folder, &names), before);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		let expected =
-			GitError::UndoneInPart { title: String::from("Prune"), left_out: vec![(b"refs/stash".to_vec(), stash.clone())] };
+			Failure::UndoneInPart { title: String::from("Prune"), left_out: vec![(b"refs/stash".to_vec(), stash.clone())] };
 		assert_eq!(
 			expected.to_string(),
 			format!("\u{201c}Prune\u{201d} was only partly undone. These didn't come back: refs/stash ({stash})")

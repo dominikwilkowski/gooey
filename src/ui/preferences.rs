@@ -5,8 +5,9 @@ use {
 		signing_preferences::SigningPreferences,
 	},
 	crate::{
-		git::{GitError, Signing},
+		git::Signing,
 		settings::{Settings, SettingsError, UndoKept},
+		vcs::Failure,
 	},
 	gpui::{
 		AnyView, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, IntoElement, ParentElement, Render,
@@ -42,7 +43,7 @@ pub struct Preferences {
 	/// why the last change could not be saved
 	notice: Option<SettingsError>,
 	/// why git's settings did not change, where the tab that asked is gone by now
-	refused: Option<GitError>,
+	refused: Option<Failure>,
 	focus: FocusHandle,
 }
 
@@ -182,7 +183,7 @@ impl Preferences {
 	}
 
 	/// says in the open window why git's settings did not change, or that nothing is wrong any more
-	pub fn tell(refused: Option<GitError>, cx: &mut App) {
+	pub fn tell(refused: Option<Failure>, cx: &mut App) {
 		let mut windows = cx.windows().into_iter();
 		if let Some(open) = windows.find_map(|window| Gooey::view::<Self>(window, cx)) {
 			open.update(cx, |this, cx| {

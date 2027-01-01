@@ -1,16 +1,16 @@
 use {
-	super::{Committer, GitError, InProgress, Repository, Resolved, Undoable},
+	super::{Committer, Failure, InProgress, Repository, Resolved, Undoable},
 	crate::vcs::{References, Status},
 	smol::future,
 };
 
 /// everything that the views of a repository show, read at one time
 pub struct Reading {
-	pub status: Result<Status, GitError>,
-	pub references: Result<References, GitError>,
-	pub committer: Result<Committer, GitError>,
+	pub status: Result<Status, Failure>,
+	pub references: Result<References, Failure>,
+	pub committer: Result<Committer, Failure>,
 	pub undoable: Undoable,
-	pub in_progress: Result<Option<InProgress>, GitError>,
+	pub in_progress: Result<Option<InProgress>, Failure>,
 	/// the files whose conflict is solved and not committed yet
 	pub solved: Vec<Resolved>,
 	/// the message that git has ready for the next commit, whatever that is from
@@ -45,7 +45,7 @@ impl Repository {
 	}
 
 	/// what git waits with, once the programs are known to be allowed
-	pub async fn in_progress_now(&self) -> Result<Option<InProgress>, GitError> {
+	pub async fn in_progress_now(&self) -> Result<Option<InProgress>, Failure> {
 		// a change can have been refused because of a program that the status would run
 		self.check_programs().await?;
 		self.in_progress(&self.status().await?).await

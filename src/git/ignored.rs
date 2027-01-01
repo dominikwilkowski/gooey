@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Repository, Warnings},
+	super::{Failure, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		undo::State,
@@ -20,14 +20,14 @@ use {
 
 impl Repository {
 	/// the first file that git ignores and that a move to this tree or commit would replace
-	pub(super) async fn ignored_in_the_way(&self, tree: &OsStr) -> Result<Option<PathBuf>, GitError> {
+	pub(super) async fn ignored_in_the_way(&self, tree: &OsStr) -> Result<Option<PathBuf>, Failure> {
 		Ok(self.all_ignored_in_the_way(tree).await?.pop_first())
 	}
 
 	/// every file that git ignores and that a move to this tree or commit would replace
 	/// git's merge is told to stop there and overwrites such a file all the same when both sides have commits, and
 	/// the command that moves files back from a half step can't be told at all
-	pub(super) async fn all_ignored_in_the_way(&self, tree: &OsStr) -> Result<BTreeSet<PathBuf>, GitError> {
+	pub(super) async fn all_ignored_in_the_way(&self, tree: &OsStr) -> Result<BTreeSet<PathBuf>, Failure> {
 		// what the tree has at each name that the index lacks, has as another kind of thing or has in conflict
 		// my own settings for diffs can leave submodules out, and one of them can arrive where a file stands
 		let options = ["diff", "--cached", "--raw", "-z", "--no-renames", "--diff-filter=TDU", "--ignore-submodules=none"];
@@ -48,18 +48,14 @@ impl Repository {
 	}
 
 	/// the files among some that git ignores
-	pub(super) async fn ignored_among(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, GitError> {
+	pub(super) async fn ignored_among(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
 		// a star in a name would be matched against every file in the index, which is left out of it here
 		self.ignored_by(&["--no-index"], files).await
 	}
 
 	/// the files among some that git ignores, and without a word more none that it tracks and no folder that holds one
 	/// of those
-	pub(super) async fn ignored_by(
-		&self,
-		how: &[&'static str],
-		files: &[PathBuf],
-	) -> Result<BTreeSet<PathBuf>, GitError> {
+	pub(super) async fn ignored_by(&self, how: &[&'static str], files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
 		if files.is_empty() {
 			return Ok(BTreeSet::new());
 		}
@@ -80,7 +76,7 @@ impl Repository {
 	/// with the refusal for where it must stay
 	/// that is a file that git ignores, a file whose bytes a filter or the rules for line ends hide from git, and all
 	/// that git doesn't know in a folder that makes room for a file
-	pub(super) async fn overlooked(&self, from: &str, to: &[&str]) -> Result<BTreeMap<PathBuf, GitError>, GitError> {
+	pub(super) async fn overlooked(&self, from: &str, to: &[&str]) -> Result<BTreeMap<PathBuf, Failure>, Failure> {
 		let (mut arriving, mut held) = (BTreeSet::new(), BTreeMap::new());
 		for tree in to {
 			for file in self.differing_from(&[from, tree], &[]).await? {
@@ -97,7 +93,7 @@ impl Repository {
 		}
 		let held = Vec::from_iter(held);
 		let hidden = self.hidden_among(Some(from), &held).await?.into_iter();
-		let mut overlooked = hidden.map(|path| (path.clone(), GitError::HiddenInTheWay(path))).collect::<BTreeMap<_, _>>();
+		let mut overlooked = hidden.map(|path| (path.clone(), Failure::HiddenInTheWay(path))).collect::<BTreeMap<_, _>>();
 		let names = Self::names(&arriving);
 		let untracked = self.untracked_at(names).await?;
 		if untracked.is_empty() {
@@ -115,15 +111,15 @@ impl Repository {
 				// what the folder of a submodule holds stays, with a repository in it or without, and the folder stands
 				// for all of it, because it is no file that could be copied
 				let refusal = overlooked.entry(submodule.to_path_buf());
-				refusal.or_insert(GitError::UntrackedInTheWay(path));
+				refusal.or_insert(Failure::UntrackedInTheWay(path));
 			} else if tracked.contains(&name) {
 				if !self.is_as_git_writes(from, &name).await? {
-					overlooked.insert(name.clone(), GitError::HiddenInTheWay(name));
+					overlooked.insert(name.clone(), Failure::HiddenInTheWay(name));
 				}
 			} else if ignored.contains(&path) {
-				overlooked.insert(name.clone(), GitError::IgnoredInTheWay(name));
+				overlooked.insert(name.clone(), Failure::IgnoredInTheWay(name));
 			} else if is_inside {
-				overlooked.insert(name.clone(), GitError::UntrackedInTheWay(name));
+				overlooked.insert(name.clone(), Failure::UntrackedInTheWay(name));
 			}
 			// git refuses by itself to write over any other file that it doesn't know
 		}
@@ -138,7 +134,7 @@ impl Repository {
 		&'step self,
 		from: &'step str,
 		to: &'step str,
-	) -> Pin<Box<dyn Future<Output = Result<(), GitError>> + Send + 'step>> {
+	) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'step>> {
 		Box::pin(async move {
 			match self.overlooked(from, &[to]).await?.pop_first() {
 				Some((_, refusal)) => Err(refusal),
@@ -151,7 +147,7 @@ impl Repository {
 	/// for an undo entry to keep their bytes
 	/// a repository of its own goes with its whole history, and a link has no bytes that could be kept, so nothing
 	/// is moved over those, nor over the folder of a submodule
-	pub(super) async fn leaving_for(&self, from: &str, to: &[&str]) -> Result<State, GitError> {
+	pub(super) async fn leaving_for(&self, from: &str, to: &[&str]) -> Result<State, Failure> {
 		let overlooked = self.overlooked(from, to).await?;
 		for (path, refusal) in &overlooked {
 			if !self.can_be_copied(path) {
@@ -173,11 +169,11 @@ impl Repository {
 
 	/// refuses where a stash action would clear something away that no copy can hold, or that this disk has under
 	/// another spelling of its name, where git and the disk don't mean the same file
-	pub(super) fn can_all_be_copied(&self, in_the_way: &[PathBuf]) -> Result<(), GitError> {
+	pub(super) fn can_all_be_copied(&self, in_the_way: &[PathBuf]) -> Result<(), Failure> {
 		let mut in_the_way = in_the_way.iter();
 		let lost = |path: &&PathBuf| !self.can_be_copied(path) || self.spelled_on_disk(path).is_some();
 		match in_the_way.find(lost) {
-			Some(path) => Err(GitError::UntrackedInTheWay(path.clone())),
+			Some(path) => Err(Failure::UntrackedInTheWay(path.clone())),
 			None => Ok(()),
 		}
 	}
@@ -218,7 +214,7 @@ impl Repository {
 		&self,
 		tree: Option<&str>,
 		files: &[(PathBuf, String)],
-	) -> Result<Vec<PathBuf>, GitError> {
+	) -> Result<Vec<PathBuf>, Failure> {
 		let (paths, blobs) = files.iter().cloned().unzip::<_, _, Vec<_>, Vec<_>>();
 		// a file that holds the very bytes of its blob hides nothing, which is all there is to ask about most
 		let bytes = self.bytes_of(&paths).await?;
@@ -276,7 +272,7 @@ impl Repository {
 		path: &Path,
 		blob: &str,
 		rules: &[String],
-	) -> Result<bool, GitError> {
+	) -> Result<bool, Failure> {
 		let mut kept = OsString::from(format!("{tree}:"));
 		kept.push(path);
 		let by_disk = Invocation::git(Effect::Reads, &self.folder, &["cat-file", "--filters"]);
@@ -284,14 +280,14 @@ impl Repository {
 		let by_trees = rules.iter();
 		let by_trees = by_trees.map(|tree| by_disk.clone().setting("attr.tree", tree));
 		let held = smol::fs::read(self.folder.join(path)).await;
-		let held = held.map_err(GitError::unreadable)?;
+		let held = held.map_err(Failure::unreadable)?;
 		// only the name of another blob counts, which is as long as the name of this one and made of the same signs
 		// and which git writes into that blob when it writes it as this file, because git wrote no other name
 		// there, while to git itself any words in that place are the same file
 		let (start, end) = ("$Id: ", " $");
 		let named = format!("{start}{blob}{end}");
 		for by_git in iter::once(by_disk.clone()).chain(by_trees) {
-			let by_git = self.runner.run(by_git).await.map_err(GitError::Run)?;
+			let by_git = self.runner.run(by_git).await.map_err(Failure::Run)?;
 			let mut held = held.clone();
 			let written = by_git.output.windows(named.len()).enumerate();
 			for (at, _) in written.filter(|(_, name)| *name == named.as_bytes()) {
@@ -316,10 +312,10 @@ impl Repository {
 	/// the name of a blob that is not there, or that has no place for a name, is words of mine
 	/// which blob the file was once written from is in no history: a version that was only staged, a stash or a
 	/// copy of another file all leave their name
-	async fn names_itself(&self, path: &Path, name: &[u8]) -> Result<bool, GitError> {
+	async fn names_itself(&self, path: &Path, name: &[u8]) -> Result<bool, Failure> {
 		let by_git = Invocation::git(Effect::Reads, &self.folder, &["cat-file", "--filters"]);
 		let by_git = by_git.as_spelled().option("--path", path).operand(OsStr::from_bytes(name))?;
-		let by_git = self.runner.run(by_git).await.map_err(GitError::Run)?;
+		let by_git = self.runner.run(by_git).await.map_err(Failure::Run)?;
 		let named = [b"$Id: ", name, b" $"].concat();
 		let mut written = by_git.output.windows(named.len());
 		Ok(by_git.succeeded() && written.any(|signs| signs == named))
@@ -328,7 +324,7 @@ impl Repository {
 	/// what stands on disk where some paths are about to be written, given with a zero byte after each, and is
 	/// not in the index: a file at the path, everything in a folder that stands in its place, and a file where
 	/// the path needs a folder
-	pub(super) async fn untracked_at(&self, arriving: Vec<u8>) -> Result<Vec<PathBuf>, GitError> {
+	pub(super) async fn untracked_at(&self, arriving: Vec<u8>) -> Result<Vec<PathBuf>, Failure> {
 		let folder = self.folder.clone();
 		let occupied = smol::unblock(move || {
 			let arriving = arriving.split(|byte| *byte == 0).filter(|path| !path.is_empty());
@@ -422,7 +418,7 @@ impl Repository {
 mod tests {
 	use {
 		crate::{
-			git::{Action, Done, GitError, Upto},
+			git::{Action, Done, Failure, Upto},
 			sandbox::Sandbox,
 		},
 		std::{ffi::OsString, fs, path::PathBuf},
@@ -442,7 +438,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let discarded = sandbox.apply(&folder, Action::Discard(vec![PathBuf::from(".")], Upto::Commit));
 		assert_eq!(sandbox.snapshot(&folder), start, "{discarded:?}");
-		assert_eq!(discarded, Err(GitError::UntrackedInTheWay(PathBuf::from("d/local"))));
+		assert_eq!(discarded, Err(Failure::UntrackedInTheWay(PathBuf::from("d/local"))));
 	}
 
 	#[test]
@@ -459,7 +455,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let discarded = sandbox.apply(&folder, Action::Discard(vec![PathBuf::from(".")], Upto::Commit));
 		assert_eq!(sandbox.snapshot(&folder), start, "{discarded:?}");
-		assert_eq!(discarded, Err(GitError::UntrackedInTheWay(PathBuf::from("d/other/local"))));
+		assert_eq!(discarded, Err(Failure::UntrackedInTheWay(PathBuf::from("d/other/local"))));
 	}
 
 	#[test]

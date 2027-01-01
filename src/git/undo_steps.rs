@@ -1,5 +1,5 @@
 use {
-	super::{Done, GitError, Repository},
+	super::{Done, Failure, Repository},
 	crate::undo::{Entry, Kind, State, Whole},
 };
 
@@ -7,7 +7,7 @@ use {
 impl Repository {
 	/// takes back a change that had several steps, from the newest one that is left of it
 	/// a step is refused by the same checks as an action of its own, and none is left behind without a word
-	pub(super) async fn undo_whole(&self, whole: &Whole, newest: &Entry, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn undo_whole(&self, whole: &Whole, newest: &Entry, now: &State) -> Result<Done, Failure> {
 		// a step that can't even be read stops the undo before anything moves
 		let steps = self.journal().steps_before(newest)?;
 		let checkout = self.head().await?;
@@ -41,7 +41,7 @@ impl Repository {
 				{
 					return Err(refusal);
 				}
-				return Err(GitError::UndoneUpTo {
+				return Err(Failure::UndoneUpTo {
 					actions: 1,
 					last: last.clone(),
 					here_only: false,
@@ -55,9 +55,9 @@ impl Repository {
 
 	/// brings the changes back into the files after an undo took them out and got no further, so that the
 	/// repository is as the change left it and the undo can be tried again
-	async fn brought_back(&self, whole: &Whole, steps: &[Entry], refused: &Entry) -> Result<(), GitError> {
+	async fn brought_back(&self, whole: &Whole, steps: &[Entry], refused: &Entry) -> Result<(), Failure> {
 		self.check_programs().await?;
-		let (stash, _) = Self::put_aside(steps).ok_or(GitError::NoSuchStash)?;
+		let (stash, _) = Self::put_aside(steps).ok_or(Failure::NoSuchStash)?;
 		// not through the list of actions, which takes more of the stack than is left this far into an undo
 		Box::pin(self.apply_stash(&stash, false, true)).await?;
 		// a step that was given up for good leaves nothing to join, and where joining fails, the changes are back all
@@ -70,10 +70,10 @@ impl Repository {
 	}
 
 	/// a refusal with the name of the stash that holds the changes, where it is still in the list
-	async fn with_the_stash(&self, steps: &[Entry], refusal: GitError) -> GitError {
+	async fn with_the_stash(&self, steps: &[Entry], refusal: Failure) -> Failure {
 		match Self::put_aside(steps) {
 			Some((commit, message)) if !self.is_no_stash(&commit).await => {
-				GitError::StashKept { message, cause: Box::new(refusal) }
+				Failure::StashKept { message, cause: Box::new(refusal) }
 			}
 			_ => refusal,
 		}
@@ -101,7 +101,7 @@ impl Repository {
 
 	/// takes back the newest actions one after the other, given their numbers as the list showed them, and stops at
 	/// the first that is refused
-	pub(super) async fn undo_to(&self, shown: &[u64]) -> Result<Done, GitError> {
+	pub(super) async fn undo_to(&self, shown: &[u64]) -> Result<Done, Failure> {
 		let (mut undone, mut here_only) = (Vec::new(), false);
 		let mut nothing_left = None;
 		for id in shown {
@@ -118,11 +118,11 @@ impl Repository {
 					undone.push(done);
 				}
 				// it was taken back elsewhere
-				Err(GitError::NotTheLastAction) if !self.journal().ids()?.contains(id) => {}
+				Err(Failure::NotTheLastAction) if !self.journal().ids()?.contains(id) => {}
 				Err(refusal) => {
 					let actions = undone.len();
 					return Err(match Self::last_of(&undone) {
-						Some(last) => GitError::UndoneUpTo { actions, last, here_only, refusal: Box::new(refusal) },
+						Some(last) => Failure::UndoneUpTo { actions, last, here_only, refusal: Box::new(refusal) },
 						None => refusal,
 					});
 				}
@@ -130,7 +130,7 @@ impl Repository {
 		}
 		if undone.len() < 2 {
 			let done = undone.pop().or(nothing_left);
-			return done.ok_or(GitError::NotTheLastAction);
+			return done.ok_or(Failure::NotTheLastAction);
 		}
 		Ok(Done::UndoneTo { actions: undone.len(), last: Self::last_of(&undone).unwrap_or_default(), here_only })
 	}
@@ -138,11 +138,11 @@ impl Repository {
 	/// what there is to say after i stopped an undo, given the numbers of the actions that it was about, the newest
 	/// first, and how many actions it takes back at most, because the steps of a rebase have an entry each
 	/// the journal knows how far it got, because an entry is retired in the last step of its undo
-	pub async fn undo_stopped(&self, actions: &[u64], at_most: usize) -> GitError {
+	pub async fn undo_stopped(&self, actions: &[u64], at_most: usize) -> Failure {
 		let journal = self.journal();
 		let left = journal.ids().unwrap_or_default();
 		let (mut undone, mut here_only) = (Vec::new(), false);
-		let mut stopped = GitError::Stopped;
+		let mut stopped = Failure::Stopped;
 		let entries = actions.iter().filter_map(|id| journal.kept_entry(*id));
 		for (entry, _) in entries.take(at_most) {
 			let first = entry.part_of.as_ref().map_or(entry.id, |whole| whole.first);
@@ -162,7 +162,7 @@ impl Repository {
 			undone.push(entry);
 		}
 		match undone.last() {
-			Some(last) => GitError::UndoneUpTo {
+			Some(last) => Failure::UndoneUpTo {
 				actions: undone.len(),
 				last: String::from(last.name()),
 				here_only,
@@ -186,7 +186,7 @@ mod tests {
 	use {
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, Hooks, NewBranch, PullFrom, SignOff, Undoable, Upto},
+			git::{Action, Done, Failure, Hooks, NewBranch, PullFrom, SignOff, Undoable, Upto},
 			sandbox::{Sandbox, Snapshot},
 			undo::Journal,
 		},
@@ -234,7 +234,7 @@ mod tests {
 		sandbox.text(folder, &["stash", "list", "--format=%gs"])
 	}
 
-	fn undone(title: &str) -> Result<Done, GitError> {
+	fn undone(title: &str) -> Result<Done, Failure> {
 		Ok(Done::Undone(String::from(title)))
 	}
 
@@ -294,7 +294,7 @@ mod tests {
 		for _ in 0..2 {
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			// git's own words, and not a word about something that was undone, because nothing is
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(state(&sandbox, &folder), before);
 			let undoable = sandbox.open(&folder).undoable();
 			assert_eq!(undoable.title, "Check out other");
@@ -314,7 +314,7 @@ mod tests {
 		sandbox.git(&folder, &["branch", "--quiet", "--force", "main", "other"]);
 		let before = state(&sandbox, &folder);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		let stale = GitError::UndoStale(String::from("Check out other"));
+		let stale = Failure::UndoStale(String::from("Check out other"));
 		assert_eq!(refused, Err(stale));
 		assert_eq!(state(&sandbox, &folder), before);
 	}
@@ -329,7 +329,7 @@ mod tests {
 		// each refusal is about another step, and the same words twice would look as if the second did nothing
 		for title in ["Apply stash", "Check out other", "Stash"] {
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert_eq!(refused, Err(GitError::UndoStale(String::from(title))));
+			assert_eq!(refused, Err(Failure::UndoStale(String::from(title))));
 			assert_eq!(state(&sandbox, &folder), before);
 		}
 	}
@@ -343,7 +343,7 @@ mod tests {
 		sandbox.apply(&folder, switch()).expect("switched");
 		fs::write(folder.join("beside"), "edited since\n").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		let stale = GitError::UndoStale(String::from("Apply stash"));
+		let stale = Failure::UndoStale(String::from("Apply stash"));
 		assert_eq!(refused, Err(stale));
 		let done = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(done, undone("Check out other"));
@@ -367,13 +367,13 @@ mod tests {
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
 			refused,
-			Err(GitError::UndoneUpTo {
+			Err(Failure::UndoneUpTo {
 				actions: 1,
 				last: String::from("Check out other"),
 				here_only: false,
-				refusal: Box::new(GitError::StashKept {
+				refusal: Box::new(Failure::StashKept {
 					message: String::from("put aside"),
-					cause: Box::new(GitError::UndoStale(String::from("Stash"))),
+					cause: Box::new(Failure::UndoStale(String::from("Stash"))),
 				}),
 			})
 		);
@@ -497,7 +497,7 @@ mod tests {
 		fs::write(folder.join("file"), "written since\n").expect("written");
 		let ids = sandbox.open(&folder).past().expect("readable").into_iter().map(|past| past.id);
 		let refused = sandbox.apply(&folder, Action::UndoTo(ids.collect()));
-		let stale = GitError::UndoStale(String::from("Discard changes in file"));
+		let stale = Failure::UndoStale(String::from("Discard changes in file"));
 		let words = format!("\u{201c}Create branch topic\u{201d} was undone, and then Undo stopped. {stale}");
 		assert_eq!(refused.map_err(|error| error.to_string()), Err(words));
 		assert_eq!(sandbox.text(&folder, &["branch", "--list", "topic"]), "");
@@ -516,7 +516,7 @@ mod tests {
 		sandbox.apply(&folder, commit("since")).expect("made");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::UndoTo(ids));
-		assert_eq!(refused, Err(GitError::NotTheLastAction));
+		assert_eq!(refused, Err(Failure::NotTheLastAction));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -536,12 +536,12 @@ mod tests {
 		sandbox.linked_tree(&folder, "tree", "main");
 		let ids = sandbox.open(&folder).past().expect("readable").into_iter().map(|past| past.id);
 		let refused = sandbox.apply(&folder, Action::UndoTo(ids.collect()));
-		let Err(GitError::UndoneUpTo { actions: 1, last, here_only: false, refusal }) = refused else {
+		let Err(Failure::UndoneUpTo { actions: 1, last, here_only: false, refusal }) = refused else {
 			panic!("{refused:?}");
 		};
 		assert_eq!(last, "Create branch extra");
 		// git's own words
-		assert!(matches!(*refusal, GitError::Refused(_)), "{refusal:?}");
+		assert!(matches!(*refusal, Failure::Refused(_)), "{refusal:?}");
 		assert_eq!(state(&sandbox, &folder), before);
 		assert_eq!(sandbox.text(&folder, &["branch", "--list", "extra"]), "");
 		assert_eq!(sandbox.open(&folder).undoable().title, "Check out other");
@@ -552,7 +552,7 @@ mod tests {
 		let folder = sandbox.with_other_branch(name);
 		fs::write(folder.join("file"), "mine\n").expect("written");
 		let done = sandbox.apply(&folder, switch());
-		let is_in_conflict = matches!(&done, Err(GitError::StashKept { cause, .. }) if **cause == GitError::BackInConflict);
+		let is_in_conflict = matches!(&done, Err(Failure::StashKept { cause, .. }) if **cause == Failure::BackInConflict);
 		assert!(is_in_conflict, "{done:?}");
 		folder
 	}
@@ -587,7 +587,7 @@ mod tests {
 		fs::write(folder.join("untouched"), "changed\n").expect("written");
 		let start = state(&sandbox, &folder);
 		let stopped = sandbox.apply(&folder, with_stash(Action::Pull(PullFrom::default())));
-		assert!(matches!(stopped, Err(GitError::WroteOver { .. })), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::WroteOver { .. })), "{stopped:?}");
 		sandbox.git(&folder, &["merge", "--abort"]);
 		fs::write(folder.join("env"), "secret\n").expect("written");
 		let ids = sandbox.open(&folder).past().expect("readable").into_iter().map(|past| past.id);
@@ -613,7 +613,7 @@ mod tests {
 		fs::write(file("unfinished"), &json[..json.len() / 2]).expect("written");
 		fs::write(folder.join("beside"), "edited since\n").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(refused, Err(GitError::UndoStale(String::from("Apply stash"))));
+		assert_eq!(refused, Err(Failure::UndoStale(String::from("Apply stash"))));
 	}
 
 	#[test]

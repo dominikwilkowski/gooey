@@ -1,6 +1,6 @@
 use {
 	super::{
-		Field, GitError, Repository, Setting, Setup, Signing, SigningKey, Unreadable,
+		Failure, Field, Repository, Setting, Setup, Signing, SigningKey, Unreadable,
 		signing::{ConfigFile, Wanted},
 	},
 	crate::command::{Effect, Invocation, Runner},
@@ -20,11 +20,11 @@ pub struct Identity {
 
 impl Identity {
 	/// the settings that make git commit under this identity, and sign with its key where it has one
-	fn settings(&self) -> Result<Vec<Wanted>, GitError> {
+	fn settings(&self) -> Result<Vec<Wanted>, Failure> {
 		// a zero byte would cut short the word that carries a value to git
 		let is_cut = [&self.name, &self.email].iter().any(|text| text.contains('\0'));
 		if is_cut {
-			return Err(GitError::NotAnIdentity);
+			return Err(Failure::NotAnIdentity);
 		}
 		let mut settings = vec![
 			(Setting::Name, Some(self.name.clone().into_bytes())),
@@ -59,7 +59,7 @@ impl ActiveIdentity {
 	const KEY: [&'static str; 5] = ["config", "--null", "--type=path", "--get", "user.signingkey"];
 
 	/// what git's settings say in a folder, where some words can stand in front that say which files count
-	async fn read(runner: &Runner, folder: &Path, apart: &[&'static str]) -> Result<Self, GitError> {
+	async fn read(runner: &Runner, folder: &Path, apart: &[&'static str]) -> Result<Self, Failure> {
 		let asked = Invocation::git(Effect::Reads, folder, &[apart, &Self::ASKED].concat());
 		let listed = Repository::answer(runner, asked).await?.unwrap_or_default();
 		let mut active = Self::parse(&listed)?;
@@ -69,27 +69,27 @@ impl ActiveIdentity {
 			let asked = Invocation::git(Effect::Reads, folder, &[apart, &Self::KEY].concat());
 			let key = Repository::answer(runner, asked).await?.unwrap_or_default();
 			let key = key.strip_suffix(b"\0");
-			let key = key.ok_or(GitError::Unreadable(Unreadable::Config))?;
+			let key = key.ok_or(Failure::Unreadable(Unreadable::Config))?;
 			active.signing_key = Some(key.to_vec());
 		}
 		Ok(active)
 	}
 
-	fn parse(listed: &[u8]) -> Result<Self, GitError> {
+	fn parse(listed: &[u8]) -> Result<Self, Failure> {
 		let mut active = Self::default();
 		let entries = listed.split(|byte| *byte == 0);
 		for entry in entries.filter(|entry| !entry.is_empty()) {
 			// git stops at one of these names without a value, so there is nothing that it would commit under
-			let (name, value) = Field::split_once(entry, b"\n").ok_or(GitError::Unreadable(Unreadable::Config))?;
+			let (name, value) = Field::split_once(entry, b"\n").ok_or(Failure::Unreadable(Unreadable::Config))?;
 			let setting = match name {
 				b"user.name" => &mut active.name,
 				b"user.email" => &mut active.email,
 				b"user.signingkey" => &mut active.signing_key,
 				// git puts these in the place of the name and the email, each for one half of a commit
 				b"author.name" | b"author.email" | b"committer.name" | b"committer.email" => {
-					return Err(GitError::AuthorSetApart);
+					return Err(Failure::AuthorSetApart);
 				}
-				_ => return Err(GitError::Unreadable(Unreadable::Config)),
+				_ => return Err(Failure::Unreadable(Unreadable::Config)),
 			};
 			// git lists the files in the order it reads them, and what it reads last is what it uses
 			*setting = Some(value.to_vec());
@@ -115,14 +115,14 @@ impl ActiveIdentity {
 
 impl Repository {
 	/// what git's settings give to the commits of this repository
-	pub async fn identity(&self) -> Result<ActiveIdentity, GitError> {
+	pub async fn identity(&self) -> Result<ActiveIdentity, Failure> {
 		ActiveIdentity::read(&self.runner, &self.folder, &[]).await
 	}
 
 	/// what picking an identity for this repository would write into its config, to show before it is written
 	/// without an identity the repository gets no name and email of its own, and commits under the default one
 	/// again
-	pub async fn identity_setup(&self, identity: Option<&Identity>) -> Result<Setup, GitError> {
+	pub async fn identity_setup(&self, identity: Option<&Identity>) -> Result<Setup, Failure> {
 		let file = ConfigFile::OfTheRepository;
 		let (title, mut wanted) = match identity {
 			Some(identity) => (format!("Commit as {}", identity.name), identity.settings()?),
@@ -140,13 +140,13 @@ impl Repository {
 
 impl Signing {
 	/// what git's settings give to the commits of every repository that says nothing of its own
-	pub async fn identity(&self) -> Result<ActiveIdentity, GitError> {
+	pub async fn identity(&self) -> Result<ActiveIdentity, Failure> {
 		ActiveIdentity::read(&self.runner, &self.folder, &Self::NO_REPOSITORY).await
 	}
 
 	/// what making an identity the default would write into my own config, to show before it is written
 	/// one without a key of its own leaves the key alone that my own config names
-	pub async fn identity_setup(&self, identity: &Identity) -> Result<Setup, GitError> {
+	pub async fn identity_setup(&self, identity: &Identity) -> Result<Setup, Failure> {
 		let title = format!("Commit as {} by default", identity.name);
 		let file = ConfigFile::MyOwn;
 		let wanted = identity.settings()?;
@@ -160,7 +160,7 @@ mod tests {
 		super::{ActiveIdentity, Identity},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, AllowedSigners, Done, GitError, Repository, Setting, Setup, Signature, SigningKey, Unreadable},
+			git::{Action, AllowedSigners, Done, Failure, Repository, Setting, Setup, Signature, SigningKey, Unreadable},
 			sandbox::{Random, Sandbox},
 			undo::{Journal, Kind},
 		},
@@ -218,12 +218,12 @@ mod tests {
 	}
 
 	impl Sandbox {
-		fn identity_in(&self, folder: &Path) -> Result<ActiveIdentity, GitError> {
+		fn identity_in(&self, folder: &Path) -> Result<ActiveIdentity, Failure> {
 			smol::block_on(self.open(folder).identity())
 		}
 
 		/// picks an identity for a repository the way a screen does: the changes are read first, then written
-		fn pick(&self, folder: &Path, identity: Option<&Identity>) -> Result<Done, GitError> {
+		fn pick(&self, folder: &Path, identity: Option<&Identity>) -> Result<Done, Failure> {
 			let setup = smol::block_on(self.open(folder).identity_setup(identity))?;
 			self.apply(folder, Action::Configure(setup))
 		}
@@ -317,7 +317,7 @@ mod tests {
 			let folder = sandbox.repository("no value");
 			sandbox.set(&folder, "user.name", "Somebody");
 			Sandbox::config_with(&folder, format!("[user]\n\t{name}\n").as_bytes());
-			assert_eq!(sandbox.identity_in(&folder), Err(GitError::Unreadable(Unreadable::Config)), "{name}");
+			assert_eq!(sandbox.identity_in(&folder), Err(Failure::Unreadable(Unreadable::Config)), "{name}");
 		}
 	}
 
@@ -408,14 +408,14 @@ mod tests {
 			sandbox.set(&folder, "user.name", "Somebody");
 			sandbox.set(&folder, "user.email", "somebody@example.invalid");
 			sandbox.set(&folder, apart, "somebody else");
-			assert_eq!(sandbox.identity_in(&folder), Err(GitError::AuthorSetApart), "{apart}");
+			assert_eq!(sandbox.identity_in(&folder), Err(Failure::AuthorSetApart), "{apart}");
 			// in my own config it holds for every repository
 			sandbox.git(&folder, &["config", "--unset", apart]);
 			assert!(sandbox.identity_in(&folder).is_ok(), "{apart}");
 			let mine = Invocation::git(Effect::Writes, &folder, &["config", "--global"]);
 			assert!(sandbox.run(mine.option(apart, "somebody else")).succeeded());
-			assert_eq!(sandbox.identity_in(&folder), Err(GitError::AuthorSetApart), "{apart}");
-			assert_eq!(smol::block_on(sandbox.signing().identity()), Err(GitError::AuthorSetApart), "{apart}");
+			assert_eq!(sandbox.identity_in(&folder), Err(Failure::AuthorSetApart), "{apart}");
+			assert_eq!(smol::block_on(sandbox.signing().identity()), Err(Failure::AuthorSetApart), "{apart}");
 		}
 	}
 
@@ -445,7 +445,7 @@ mod tests {
 		sandbox.set(&folder, "user.name", "Somebody");
 		Sandbox::config_with(&folder, b"[user\n");
 		let identity = sandbox.identity_in(&folder);
-		assert!(matches!(identity, Err(GitError::Refused(_))), "{identity:?}");
+		assert!(matches!(identity, Err(Failure::Refused(_))), "{identity:?}");
 	}
 
 	#[test]
@@ -455,12 +455,12 @@ mod tests {
 		let sandbox = Sandbox::with_program(spoiling);
 		let identity = sandbox.identity_in(sandbox.root());
 		fs::set_permissions(sandbox.root().join("log"), Permissions::from_mode(0o700)).expect("writable again for cleanup");
-		assert!(matches!(identity, Err(GitError::Unlogged(_))), "{identity:?}");
+		assert!(matches!(identity, Err(Failure::Unlogged(_))), "{identity:?}");
 	}
 
 	#[test]
 	fn parse_test_answers_that_git_never_gives_are_refused_and_none_panics() {
-		let unreadable = Err(GitError::Unreadable(Unreadable::Config));
+		let unreadable = Err(Failure::Unreadable(Unreadable::Config));
 		for answer in [
 			&b"user.name"[..],
 			b"user.name\0",
@@ -754,7 +754,7 @@ mod tests {
 		let work = Identity::sample("Work", "work@example.invalid", None);
 		let key = Path::new("/keys/work.pub");
 		let keyed = Identity::sample("Work", "work@example.invalid", Some(key));
-		let unreadable = GitError::Unreadable(Unreadable::Config);
+		let unreadable = Failure::Unreadable(Unreadable::Config);
 		for name in ["name", "email", "signingKey"] {
 			let without_a_value = format!("[user]\n\t{name}\n");
 			for picked in [Some(&work), None] {
@@ -779,7 +779,7 @@ mod tests {
 		// git looks for these in the folder of each repository, or takes them for the key itself
 		for key in ["keys/id.pub", "key::ssh-ed25519 AAAA", "", "~/.ssh/id.pub", "/keys/zero\0byte"] {
 			let identity = Identity::sample("Work", "work@example.invalid", Some(Path::new(key)));
-			let refused = GitError::FileUnreadable(ErrorKind::InvalidFilename);
+			let refused = Failure::FileUnreadable(ErrorKind::InvalidFilename);
 			assert_eq!(sandbox.pick(&folder, Some(&identity)), Err(refused.clone()), "{key:?}");
 			assert_eq!(smol::block_on(sandbox.signing().identity_setup(&identity)), Err(refused), "{key:?}");
 		}
@@ -796,10 +796,10 @@ mod tests {
 		let config = Sandbox::config_of(&folder);
 		for (name, email) in [("zero\0byte", "work@example.invalid"), ("Work", "zero\0byte")] {
 			let identity = Identity::sample(name, email, None);
-			assert_eq!(sandbox.pick(&folder, Some(&identity)), Err(GitError::NotAnIdentity), "{name:?} {email:?}");
+			assert_eq!(sandbox.pick(&folder, Some(&identity)), Err(Failure::NotAnIdentity), "{name:?} {email:?}");
 			assert_eq!(
 				smol::block_on(sandbox.signing().identity_setup(&identity)),
-				Err(GitError::NotAnIdentity),
+				Err(Failure::NotAnIdentity),
 				"{name:?} {email:?}"
 			);
 		}
@@ -831,7 +831,7 @@ mod tests {
 				let decided = Sandbox::config_of(&folder);
 				assert_eq!(
 					sandbox.apply(&folder, Action::Configure(setup.expect("a setup"))),
-					Err(GitError::SettingsChangedSince),
+					Err(Failure::SettingsChangedSince),
 					"{name} {was_set}"
 				);
 				assert_eq!(Sandbox::config_of(&folder), decided, "{name} {was_set}");
@@ -871,7 +871,7 @@ mod tests {
 				let decided = Sandbox::config_of(&folder);
 				let undone = sandbox.apply(&folder, Action::Undo(None));
 				if is_part(name) {
-					assert_eq!(undone, Err(GitError::UndoStale(title)), "{name}");
+					assert_eq!(undone, Err(Failure::UndoStale(title)), "{name}");
 					assert_eq!(Sandbox::config_of(&folder), decided, "{name}");
 				} else {
 					assert_eq!(undone, Ok(Done::Undone(title)), "{name}");
@@ -951,7 +951,7 @@ mod tests {
 		let left = Sandbox::config_of(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Commit as Work")))
+			Err(Failure::UndoInterrupted(String::from("Commit as Work")))
 		);
 		assert_eq!(Sandbox::config_of(&folder), left);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
@@ -969,7 +969,7 @@ mod tests {
 		let start = sandbox.settings_in(&folder, "--local");
 		let work = Identity::sample("Work", "work@example.invalid", None);
 		let refused = sandbox.pick(&folder, Some(&work));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// what git will commit under is half of each, which is no saved identity, and the app says so
 		let active = sandbox.identity_in(&folder).expect("an identity");
 		assert_eq!(active, ActiveIdentity::of(Some(b"Work"), Some(b"somebody@example.invalid"), None));
@@ -990,7 +990,7 @@ mod tests {
 		// somebody else is writing the config, or left the lock behind
 		fs::write(&lock, b"held").expect("written");
 		let refused = sandbox.apply(&folder, Action::Configure(setup.expect("a setup")));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(Sandbox::config_of(&folder), start);
 		assert_eq!(fs::read(&lock).expect("the lock is still there"), b"held");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1062,7 +1062,7 @@ mod tests {
 			let shown = [&[name.clone(), email.clone()][..], more].concat();
 			assert_eq!(setup.in_words(), shown);
 			// the setup is for my own config and for no other file
-			assert_eq!(sandbox.apply(&folder, Action::Configure(setup.clone())), Err(GitError::SettingsChangedSince));
+			assert_eq!(sandbox.apply(&folder, Action::Configure(setup.clone())), Err(Failure::SettingsChangedSince));
 			let done = smol::block_on(signing.set_up(&setup));
 			assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 			assert_eq!(Sandbox::config_of(&folder), local);
@@ -1116,7 +1116,7 @@ mod tests {
 		// git has no way to write the old values back in front of the line that includes the file, where they
 		// lost, and behind it they would win, so an undo would not bring back what was there
 		let title = String::from("Commit as the default identity");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::DecidedElsewhere(title)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::DecidedElsewhere(title)));
 		assert_eq!(Sandbox::config_of(&folder), picked);
 		// and it does not stand in the way of what was done before it
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
@@ -1139,7 +1139,7 @@ mod tests {
 		// the old values would land behind the line that includes the file, and win over it
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::DecidedElsewhere(String::from("Commit as the default identity")))
+			Err(Failure::DecidedElsewhere(String::from("Commit as the default identity")))
 		);
 		assert_eq!(Sandbox::config_of(&folder), decided);
 		assert_eq!(
@@ -1161,7 +1161,7 @@ mod tests {
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
 			(undone, sandbox.values_in(&folder, "--local", "user.email")),
-			(Err(GitError::UndoStale(String::from("Commit as Work"))), vec![b"first@example.invalid".to_vec()])
+			(Err(Failure::UndoStale(String::from("Commit as Work"))), vec![b"first@example.invalid".to_vec()])
 		);
 	}
 }

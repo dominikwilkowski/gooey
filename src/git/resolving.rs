@@ -1,6 +1,6 @@
 use {
 	super::{
-		BlamedCommit, Body, Conflict, Done, Field, FileDiff, FileState, FileStatus, GitError, IndexEntry, IndexPath,
+		BlamedCommit, Body, Conflict, Done, Failure, Field, FileDiff, FileState, FileStatus, IndexEntry, IndexPath,
 		Operation, Repository, StagedPath, Unreadable, Version, VersionContent, Warnings, discarding::Glance,
 	},
 	crate::{
@@ -444,7 +444,7 @@ impl Blamed<'_> {
 impl Repository {
 	/// who wrote the lines of each side that is a branch, where a side that is one commit has them all from it
 	/// it only reads, and takes too long to wait for before the lines show
-	pub async fn credits(&self, file: &Conflicted) -> Result<Credits, GitError> {
+	pub async fn credits(&self, file: &Conflicted) -> Result<Credits, Failure> {
 		// git runs the content filters of the repository on what it looks for
 		self.check_programs().await?;
 		let mut credits = Credits { places: vec![[None, None]; file.conflicts.len()], holder: None };
@@ -493,7 +493,7 @@ impl Repository {
 		file: &Conflicted,
 		side: Half,
 		[tip, other]: [&str; 2],
-	) -> Result<Vec<Option<Credit>>, GitError> {
+	) -> Result<Vec<Option<Credit>>, Failure> {
 		let content = file.with(&vec![side.pick(); file.conflicts.len()]);
 		let content = content.unwrap_or_default();
 		let count = |bytes: &[u8]| bytes.split_inclusive(|byte| *byte == b'\n').count();
@@ -517,9 +517,9 @@ impl Repository {
 		if asked.is_empty() {
 			return Ok(vec![None; places.len()]);
 		}
-		let passage = self.runner.passage().map_err(GitError::unwritable)?;
+		let passage = self.runner.passage().map_err(Failure::unwritable)?;
 		let written = passage.folder().join("side");
-		fs::write(&written, &content).await.map_err(GitError::unwritable)?;
+		fs::write(&written, &content).await.map_err(Failure::unwritable)?;
 		let text = |line: &[u8]| {
 			let line = line.strip_suffix(b"\n").unwrap_or(line);
 			line.strip_suffix(b"\r").unwrap_or(line).to_vec()
@@ -529,7 +529,7 @@ impl Repository {
 		let blame = self.blame_since(&file.path, &written, asked.iter(), [tip, other]);
 		let blame = match blame.await {
 			// it has its reasons, as where the commit has the file under another name
-			Err(GitError::Refused(_)) => return Ok(vec![None; places.len()]),
+			Err(Failure::Refused(_)) => return Ok(vec![None; places.len()]),
 			blame => blame?,
 		};
 		let numbers = asked.into_iter().flatten().collect::<BTreeSet<_>>();
@@ -572,7 +572,7 @@ impl Repository {
 	/// whether something was staged on top of the commit, which is the only way for its side to have lines that are
 	/// in no commit
 	/// git also says so of lines that it can't find, as where the commit has the file under another name
-	async fn is_staged_anew(&self, file: &Conflicted, side: Half, tip: &str) -> Result<bool, GitError> {
+	async fn is_staged_anew(&self, file: &Conflicted, side: Half, tip: &str) -> Result<bool, Failure> {
 		if side != Half::Here {
 			return Ok(false);
 		}
@@ -586,7 +586,7 @@ impl Repository {
 
 	/// whether the commit that old lines come from had more lines below them than stand there now, where none of
 	/// those is left
-	async fn ends_earlier(&self, blamed: &Blamed<'_>, place: &Range<usize>) -> Result<bool, GitError> {
+	async fn ends_earlier(&self, blamed: &Blamed<'_>, place: &Range<usize>) -> Result<bool, Failure> {
 		let last = blamed.lines.get(&(place.end - 1));
 		let last = last.filter(|_| place.end > blamed.count);
 		let Some((commit, number)) = last else {
@@ -600,7 +600,7 @@ impl Repository {
 	}
 
 	/// the one branch that holds a commit, where the one of a remote with the same name is no other one
-	async fn holder(&self, commit: &str) -> Result<Option<OsString>, GitError> {
+	async fn holder(&self, commit: &str) -> Result<Option<OsString>, Failure> {
 		let list = ["for-each-ref", "--format=%(symref)%00%(refname)"];
 		let list = Invocation::git(Effect::Reads, &self.folder, &list)
 			.option("--contains", commit)
@@ -627,7 +627,7 @@ impl Repository {
 
 	/// a file in conflict with the places where git left both sides, or why there are none to choose from
 	/// it only reads, and a conflict that i solved by hand is not among them
-	pub async fn conflicted(&self, path: &Path) -> Result<Result<Conflicted, NoLines>, GitError> {
+	pub async fn conflicted(&self, path: &Path) -> Result<Result<Conflicted, NoLines>, Failure> {
 		let (step, stages) = self.in_conflict(path).await?;
 		let stage = |number| IndexEntry::of(&stages, number);
 		let (Some(here), Some(there)) = (stage(2), stage(3)) else {
@@ -637,7 +637,7 @@ impl Repository {
 			return Ok(Err(NoLines::NotText));
 		}
 		let (file, metadata) = match self.file_on_disk(path).await {
-			Err(GitError::FileUnreadable(ErrorKind::NotFound)) => {
+			Err(Failure::FileUnreadable(ErrorKind::NotFound)) => {
 				return Ok(Err(NoLines::NotAsWritten));
 			}
 			on_disk => on_disk?,
@@ -687,13 +687,13 @@ impl Repository {
 
 	/// a file in conflict for taking the whole of one side, and nothing where no side can be taken: for a submodule,
 	/// and where a folder or anything else stands that is neither a file nor a link
-	pub async fn sides(&self, path: &Path) -> Result<Option<Sides>, GitError> {
+	pub async fn sides(&self, path: &Path) -> Result<Option<Sides>, Failure> {
 		let (step, stages) = self.in_conflict(path).await?;
 		if stages.iter().any(|side| side.mode == IndexEntry::SUBMODULE) {
 			return Ok(None);
 		}
 		let has_marks = match self.file_on_disk(path).await {
-			Err(GitError::FileUnreadable(ErrorKind::NotFound)) => None,
+			Err(Failure::FileUnreadable(ErrorKind::NotFound)) => None,
 			on_disk => {
 				let (file, metadata) = on_disk?;
 				if !metadata.is_file() && !metadata.is_symlink() {
@@ -715,13 +715,13 @@ impl Repository {
 	/// a line of equals signs doesn't count, because it can just as well be below a heading
 	/// git's own search skips what the attributes call binary, and text in utf-16, where a mark has zero bytes in it
 	/// the file is read part by part, because one without line feeds can be as large as the disk
-	async fn has_marks(file: &Path) -> Result<bool, GitError> {
-		let mut file = fs::File::open(file).await.map_err(GitError::unreadable)?;
+	async fn has_marks(file: &Path) -> Result<bool, Failure> {
+		let mut file = fs::File::open(file).await.map_err(Failure::unreadable)?;
 		let mut part = vec![0; 1 << 16];
 		// a mark can begin in one part and end in the next
 		let mut start = Vec::with_capacity(7);
 		loop {
-			let read = file.read(&mut part).await.map_err(GitError::unreadable)?;
+			let read = file.read(&mut part).await.map_err(Failure::unreadable)?;
 			if read == 0 {
 				return Ok(false);
 			}
@@ -744,14 +744,14 @@ impl Repository {
 	/// where git stopped and what the index holds of a file, which has to be in conflict
 	/// asked before anything else about the file, and the step first, so that one that ends meanwhile makes a
 	/// difference later
-	async fn in_conflict(&self, path: &Path) -> Result<(Stop, Vec<IndexEntry>), GitError> {
+	async fn in_conflict(&self, path: &Path) -> Result<(Stop, Vec<IndexEntry>), Failure> {
 		let stop = self.stop().await?;
 		let mut listed = self.index_paths(&StagedPath::CONFLICTS).await?.into_iter();
 		let listed = listed.find(|listed| listed.path == path.as_os_str().as_bytes());
-		Ok((stop, listed.ok_or(GitError::ChangedSince)?.entries))
+		Ok((stop, listed.ok_or(Failure::ChangedSince)?.entries))
 	}
 
-	pub(super) async fn stop(&self) -> Result<Stop, GitError> {
+	pub(super) async fn stop(&self) -> Result<Stop, Failure> {
 		let commit = self.commit_id().await?;
 		Ok(Stop {
 			operation: self.marked_operation(commit.as_deref()).await?,
@@ -761,7 +761,7 @@ impl Repository {
 	}
 
 	/// writes a file in conflict as it was picked and stages it, if everything about it is still as it was shown
-	pub(super) async fn resolve(&self, solution: &Solution) -> Result<Done, GitError> {
+	pub(super) async fn resolve(&self, solution: &Solution) -> Result<Done, Failure> {
 		let path = solution.path();
 		let title = format!("Resolve {}", path.display());
 		let before = self.staged_beside(path.to_path_buf()).await?;
@@ -772,7 +772,7 @@ impl Repository {
 			let solved = self.solved_as(solution).await?;
 			let put = self.put(path, solved.clone(), seen).await;
 			put.map_err(|refusal| match refusal {
-				GitError::WrittenMeanwhile(_) => GitError::ChangedSince,
+				Failure::WrittenMeanwhile(_) => Failure::ChangedSince,
 				refusal => refusal,
 			})?;
 			written = Some(solved);
@@ -791,9 +791,9 @@ impl Repository {
 		&self,
 		path: &Path,
 		known: Option<u64>,
-		done: Result<Option<u64>, GitError>,
+		done: Result<Option<u64>, Failure>,
 		written: Option<Standing>,
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		// an editor that saved the file by now can have done so before the look at what the action left, and then an
 		// undo would take that work for the action's own and write over it
 		let entry = self.journal().ids()?.first().copied();
@@ -807,7 +807,7 @@ impl Repository {
 			Some(written) if !now.as_ref().is_ok_and(|now| now.is_like(&written)) => {
 				let entry = self.journal().read(id)?;
 				self.journal().retire(id)?;
-				let saved = || GitError::SavedMeanwhile(path.to_path_buf());
+				let saved = || Failure::SavedMeanwhile(path.to_path_buf());
 				return Err(self.all_copies_kept(&entry, done.err().unwrap_or_else(saved)));
 			}
 			Some(_) => {}
@@ -817,7 +817,7 @@ impl Repository {
 
 	/// the files whose conflict was solved, for as long as what git stopped in is not committed
 	/// git remembers them for longer, but how it calls both sides is only written down until then
-	pub async fn solved_files(&self) -> Result<Vec<Resolved>, GitError> {
+	pub async fn solved_files(&self) -> Result<Vec<Resolved>, Failure> {
 		if !self.has("MERGE_LABELS")? {
 			return Ok(Vec::new());
 		}
@@ -869,21 +869,21 @@ impl Repository {
 	}
 
 	/// what the index holds of some paths, where one that it doesn't hold is missing
-	async fn entries_of(&self, paths: &[IndexPath]) -> Result<BTreeMap<Vec<u8>, Vec<IndexEntry>>, GitError> {
+	async fn entries_of(&self, paths: &[IndexPath]) -> Result<BTreeMap<Vec<u8>, Vec<IndexEntry>>, Failure> {
 		let mut found = BTreeMap::new();
 		for some in paths.chunks(Self::PATHS_AT_ONCE) {
 			let list = Invocation::git(Effect::Reads, &self.folder, &IndexPath::LIST);
 			let list = list.paths(some.iter().map(|wanted| OsStr::from_bytes(&wanted.path)));
 			let list = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
 			let listed = IndexPath::parse(&list);
-			let listed = listed.ok_or(GitError::Unreadable(Unreadable::Index))?;
+			let listed = listed.ok_or(Failure::Unreadable(Unreadable::Index))?;
 			found.extend(listed.into_iter().map(|held| (held.path, held.entries)));
 		}
 		Ok(found)
 	}
 
 	/// what a commit holds at a name
-	pub(super) async fn committed(&self, commit: Option<&str>, path: &[u8]) -> Result<Option<IndexEntry>, GitError> {
+	pub(super) async fn committed(&self, commit: Option<&str>, path: &[u8]) -> Result<Option<IndexEntry>, Failure> {
 		let Some(commit) = commit else {
 			return Ok(None);
 		};
@@ -900,12 +900,12 @@ impl Repository {
 			};
 			Some(IndexEntry { mode: Field::mode(mode)?, blob: Field::hash(blob)?, stage: 0 })
 		});
-		held.map(Some).ok_or(GitError::Unreadable(Unreadable::Index))
+		held.map(Some).ok_or(Failure::Unreadable(Unreadable::Index))
 	}
 
 	/// brings the conflict of a file back as git left it, if everything about it is still as it was shown
 	/// what i typed in the file before or after it was solved is not a part of that, and undo has the last of it
-	pub(super) async fn reopen(&self, shown: &Resolved) -> Result<Done, GitError> {
+	pub(super) async fn reopen(&self, shown: &Resolved) -> Result<Done, Failure> {
 		let path = &shown.path;
 		let title = format!("Reopen conflict in {}", path.display());
 		// git runs a filter or a merge program of the repository to write the file
@@ -921,15 +921,15 @@ impl Repository {
 		let reopen = async {
 			let seen = Glance::at(&self.folder.join(path));
 			if !self.solved_files().await?.contains(shown) {
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			if let Some((_, stood)) = stood
 				&& self.files_at(vec![path.clone()]).await? != *stood
 			{
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			if self.has_another_there(shown).await? {
-				return Err(GitError::StandsInThePlace(path.clone()));
+				return Err(Failure::StandsInThePlace(path.clone()));
 			}
 			let entries = [IndexPath { path: path.as_os_str().as_bytes().to_vec(), entries: shown.stages.clone() }];
 			self.put_together(path, left.clone(), seen, &entries).await
@@ -940,7 +940,7 @@ impl Repository {
 	}
 
 	/// whether the name of a file that was solved is in use for something else, on disk or in the index
-	async fn has_another_there(&self, shown: &Resolved) -> Result<bool, GitError> {
+	async fn has_another_there(&self, shown: &Resolved) -> Result<bool, Failure> {
 		let on_disk = fs::symlink_metadata(self.folder.join(&shown.path)).await;
 		let is_other = |metadata: fs::Metadata| shown.is_deleted() || !(metadata.is_file() || metadata.is_symlink());
 		if on_disk.is_ok_and(is_other) {
@@ -957,7 +957,7 @@ impl Repository {
 	}
 
 	/// what git had at the name of a file when it stopped, as far as the versions in conflict say it
-	async fn as_git_left(&self, shown: &Resolved) -> Result<Standing, GitError> {
+	async fn as_git_left(&self, shown: &Resolved) -> Result<Standing, Failure> {
 		let stage = |number| IndexEntry::of(&shown.stages, number);
 		let (here, there) = (stage(2), stage(3));
 		if here.is_none() && there.is_none() {
@@ -993,7 +993,7 @@ impl Repository {
 	}
 
 	/// a refusal that also says where every copy of an entry is, if it has any
-	pub(super) fn all_copies_kept(&self, entry: &Entry, refusal: GitError) -> GitError {
+	pub(super) fn all_copies_kept(&self, entry: &Entry, refusal: Failure) -> Failure {
 		let files = entry.before.copies().iter();
 		let files = files.map(|copy| Self::path(&copy.path));
 		let files = files.collect::<BTreeSet<_>>();
@@ -1004,27 +1004,27 @@ impl Repository {
 	}
 
 	/// a refusal that also says where the link led that a resolved file was before, if it was one
-	pub(super) fn link_told(entry: &Entry, refusal: GitError) -> GitError {
+	pub(super) fn link_told(entry: &Entry, refusal: Failure) -> Failure {
 		if let State::Index { file: Some((_, stood)), .. } = &entry.before
 			&& let State::Files { links, .. } = &**stood
 			&& let [(path, target), ..] = &links[..]
 		{
-			return GitError::LinkReplaced { refusal: Box::new(refusal), path: Self::path(path), target: Self::path(target) };
+			return Failure::LinkReplaced { refusal: Box::new(refusal), path: Self::path(path), target: Self::path(target) };
 		}
 		refusal
 	}
 
 	/// what is to stand at the name of a file in conflict, once it is sure that the file is still as it was shown
-	async fn solved_as(&self, solution: &Solution) -> Result<Standing, GitError> {
+	async fn solved_as(&self, solution: &Solution) -> Result<Standing, Failure> {
 		match solution {
 			Solution::Lines(shown, picks) => {
 				if self.conflicted(&shown.path).await?.as_ref() != Ok(shown) {
-					return Err(GitError::ChangedSince);
+					return Err(Failure::ChangedSince);
 				}
 				let metadata = fs::symlink_metadata(self.folder.join(&shown.path)).await;
 				Ok(Standing::File {
-					content: shown.with(picks).ok_or(GitError::ChangedSince)?,
-					mode: metadata.map_err(GitError::unreadable)?.permissions().mode() & 0o7777,
+					content: shown.with(picks).ok_or(Failure::ChangedSince)?,
+					mode: metadata.map_err(Failure::unreadable)?.permissions().mode() & 0o7777,
 				})
 			}
 			Solution::Whole(shown, half) => {
@@ -1034,7 +1034,7 @@ impl Repository {
 					None => Ok(Standing::Nothing),
 				};
 				if self.sides(&shown.path).await?.as_ref() != Some(shown) {
-					return Err(GitError::ChangedSince);
+					return Err(Failure::ChangedSince);
 				}
 				side
 			}
@@ -1042,7 +1042,7 @@ impl Repository {
 	}
 
 	/// the file of one side as git checks it out, with its filters, its rules for line ends and its mode
-	async fn side(&self, path: &Path, half: Half) -> Result<Standing, GitError> {
+	async fn side(&self, path: &Path, half: Half) -> Result<Standing, Failure> {
 		let option = match half {
 			Half::Here => "--stage=2",
 			Half::There => "--stage=3",
@@ -1056,48 +1056,48 @@ impl Repository {
 	}
 
 	/// what a command writes at the name of a file in a folder of the app
-	async fn passed(&self, path: &Path, write: impl FnOnce(&Path) -> Invocation) -> Result<Standing, GitError> {
-		let passage = self.runner.passage().map_err(GitError::unwritable)?;
+	async fn passed(&self, path: &Path, write: impl FnOnce(&Path) -> Invocation) -> Result<Standing, Failure> {
+		let passage = self.runner.passage().map_err(Failure::unwritable)?;
 		// a link on the way to the folder of the app is mine, and the look below follows none
 		let folder = fs::canonicalize(passage.folder()).await;
-		let folder = folder.map_err(GitError::unwritable)?;
+		let folder = folder.map_err(Failure::unwritable)?;
 		let write = write(&folder).paths([path]);
 		Self::read(&self.runner, write, Warnings::AreBesideThePoint).await?;
 		match Self::standing(&folder.join(path)).await? {
 			// taken for what is to stand there, this would delete the file
-			Standing::Nothing => Err(GitError::FileUnreadable(ErrorKind::NotFound)),
+			Standing::Nothing => Err(Failure::FileUnreadable(ErrorKind::NotFound)),
 			written => Ok(written),
 		}
 	}
 
-	async fn standing(file: &Path) -> Result<Standing, GitError> {
+	async fn standing(file: &Path) -> Result<Standing, Failure> {
 		let metadata = match fs::symlink_metadata(file).await {
 			Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Standing::Nothing),
-			metadata => metadata.map_err(GitError::unreadable)?,
+			metadata => metadata.map_err(Failure::unreadable)?,
 		};
 		if metadata.is_symlink() {
-			let target = fs::read_link(file).await.map_err(GitError::unreadable)?;
+			let target = fs::read_link(file).await.map_err(Failure::unreadable)?;
 			return Ok(Standing::Link(target));
 		}
 		if !metadata.is_file() {
 			// reading a pipe would wait forever
-			return Err(GitError::FileUnreadable(ErrorKind::InvalidInput));
+			return Err(Failure::FileUnreadable(ErrorKind::InvalidInput));
 		}
 		Ok(Standing::File { content: Self::content_of(file).await?, mode: metadata.permissions().mode() & 0o7777 })
 	}
 
 	/// has something else stand at the name of a file, in one step, and only while what the caller saw there still does
-	async fn put(&self, path: &Path, wanted: Standing, seen: Glance) -> Result<(), GitError> {
+	async fn put(&self, path: &Path, wanted: Standing, seen: Glance) -> Result<(), Failure> {
 		// a folder on the way that became a link would lead out of the repository
 		match self.file_on_disk(path).await {
-			Ok(_) | Err(GitError::FileUnreadable(ErrorKind::NotFound)) => {}
+			Ok(_) | Err(Failure::FileUnreadable(ErrorKind::NotFound)) => {}
 			Err(refusal) => return Err(refusal),
 		}
 		let file = self.folder.join(path);
 		match wanted {
-			Standing::Nothing if Glance::at(&file) != seen => Err(GitError::WrittenMeanwhile(path.to_path_buf())),
+			Standing::Nothing if Glance::at(&file) != seen => Err(Failure::WrittenMeanwhile(path.to_path_buf())),
 			Standing::Nothing if seen == Glance::NOTHING => Ok(()),
-			Standing::Nothing => fs::remove_file(&file).await.map_err(GitError::unwritable),
+			Standing::Nothing => fs::remove_file(&file).await.map_err(Failure::unwritable),
 			// no content is ever written through a link, so the file that takes its place is made beside it
 			Standing::File { content, mode } if file.is_symlink() => {
 				let beside = Self::free_draft(&file)?;
@@ -1108,28 +1108,28 @@ impl Repository {
 			Standing::File { content, mode } => Self::replace(&self.folder, path, content, Some(mode), seen).await,
 			Standing::Link(target) => {
 				if let Some(folder) = file.parent() {
-					fs::create_dir_all(folder).await.map_err(GitError::unwritable)?;
+					fs::create_dir_all(folder).await.map_err(Failure::unwritable)?;
 				}
 				let beside = Self::free_draft(&file)?;
 				let made = fs::unix::symlink(target, &beside).await;
-				made.map_err(GitError::unwritable)?;
+				made.map_err(Failure::unwritable)?;
 				self.take_the_place(&beside, path, seen).await
 			}
 		}
 	}
 
-	fn free_draft(file: &Path) -> Result<PathBuf, GitError> {
+	fn free_draft(file: &Path) -> Result<PathBuf, Failure> {
 		let mut drafts = Self::drafts(file);
 		let free = drafts.find(|beside| beside.symlink_metadata().is_err());
-		free.ok_or(GitError::FileUnwritable(ErrorKind::AlreadyExists))
+		free.ok_or(Failure::FileUnwritable(ErrorKind::AlreadyExists))
 	}
 
 	/// gives a draft the name of its file, or takes the draft away again
-	async fn take_the_place(&self, beside: &Path, path: &Path, seen: Glance) -> Result<(), GitError> {
+	async fn take_the_place(&self, beside: &Path, path: &Path, seen: Glance) -> Result<(), Failure> {
 		let file = self.folder.join(path);
 		let taken = match Glance::at(&file) == seen {
-			true => fs::rename(beside, &file).await.map_err(GitError::unwritable),
-			false => Err(GitError::WrittenMeanwhile(path.to_path_buf())),
+			true => fs::rename(beside, &file).await.map_err(Failure::unwritable),
+			false => Err(Failure::WrittenMeanwhile(path.to_path_buf())),
 		};
 		if taken.is_err() {
 			fs::remove_file(beside).await.ok();
@@ -1142,7 +1142,7 @@ impl Repository {
 	pub(super) fn staged_beside(
 		&self,
 		path: PathBuf,
-	) -> Pin<Box<dyn Future<Output = Result<State, GitError>> + Send + '_>> {
+	) -> Pin<Box<dyn Future<Output = Result<State, Failure>> + Send + '_>> {
 		Box::pin(async move {
 			let mut staged = self.staged().await?;
 			if let State::Index { file, .. } = &mut staged {
@@ -1161,14 +1161,14 @@ impl Repository {
 		path: &'undo [u8],
 		left: &'undo State,
 		restored: &'undo [IndexPath],
-	) -> Pin<Box<dyn Future<Output = Result<(), GitError>> + Send + 'undo>> {
+	) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'undo>> {
 		Box::pin(async move {
-			let stale = || GitError::UndoStale(entry.title.clone());
+			let stale = || Failure::UndoStale(entry.title.clone());
 			let path = Self::path(path);
 			let seen = Glance::at(&self.folder.join(&path));
 			let is_as_left = self.files_at(vec![path.clone()]).await? == *left;
 			if left.files().is_empty() && seen != Glance::NOTHING {
-				return Err(GitError::StandsThereAgain(path));
+				return Err(Failure::StandsThereAgain(path));
 			}
 			let copies = entry.before.copies().iter().enumerate().collect::<Vec<_>>();
 			if !is_as_left || !self.holds_copies(entry.id, &copies).await? {
@@ -1177,7 +1177,7 @@ impl Repository {
 			let old = self.stood_before(entry).await?;
 			let put = self.put_together(&path, old, seen, restored).await;
 			put.map_err(|refusal| match refusal {
-				GitError::ChangedSince => stale(),
+				Failure::ChangedSince => stale(),
 				refusal => refusal,
 			})
 		})
@@ -1192,7 +1192,7 @@ impl Repository {
 		wanted: Standing,
 		seen: Glance,
 		entries: &[IndexPath],
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		// a solution can be what the commit holds, and then no state names its entry
 		let mut held = self.entries_of(entries).await?;
 		if !entries.is_empty() {
@@ -1208,15 +1208,15 @@ impl Repository {
 			self.write_index(&held.collect::<Vec<_>>()).await?;
 		}
 		Err(match refusal {
-			GitError::WrittenMeanwhile(_) => GitError::ChangedSince,
+			Failure::WrittenMeanwhile(_) => Failure::ChangedSince,
 			refusal => refusal,
 		})
 	}
 
 	/// what stood at the name of a file before it was resolved, with the bytes that the entry keeps
-	async fn stood_before(&self, entry: &Entry) -> Result<Standing, GitError> {
+	async fn stood_before(&self, entry: &Entry) -> Result<Standing, Failure> {
 		let State::Index { file: Some((_, file)), .. } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		Ok(match &**file {
 			State::Files { copies, links } => match (&copies[..], &links[..]) {
@@ -1227,34 +1227,34 @@ impl Repository {
 				([], [(_, target), ..]) => Standing::Link(Self::path(target)),
 				([], []) => Standing::Nothing,
 			},
-			_ => return Err(GitError::Journal(JournalError::Damaged)),
+			_ => return Err(Failure::Journal(JournalError::Damaged)),
 		})
 	}
 
 	/// what git makes of here, the base and there, with a letter in front of every line of all three
 	/// the letter keeps the lines apart from the markers of git, and without it this command joins two conflicts
 	/// with only brackets and blank lines between them, which no other merge of git does
-	async fn merged_with_letters(&self, versions: &[Vec<u8>; 3], algorithm: Vec<u8>) -> Result<Vec<u8>, GitError> {
-		let passage = self.runner.passage().map_err(GitError::unwritable)?;
+	async fn merged_with_letters(&self, versions: &[Vec<u8>; 3], algorithm: Vec<u8>) -> Result<Vec<u8>, Failure> {
+		let passage = self.runner.passage().map_err(Failure::unwritable)?;
 		let files = ["here", "base", "there"].map(|name| passage.folder().join(name));
 		for (file, version) in files.iter().zip(versions) {
 			let lines = version.split_inclusive(|byte| *byte == b'\n');
 			let lettered = lines.flat_map(|line| [b"a", line]).collect::<Vec<_>>();
-			fs::write(file, lettered.concat()).await.map_err(GitError::unwritable)?;
+			fs::write(file, lettered.concat()).await.map_err(Failure::unwritable)?;
 		}
 		// the merge takes the place of the first file, because what a command prints goes into the activity log
 		// how a conflict is written stays unsaid, because git reads that from my settings here as in every merge
 		let merge = Invocation::git(Effect::Reads, &self.folder, &["merge-file", "--quiet"])
 			.option("--diff-algorithm", OsString::from_vec(algorithm))
 			.paths(&files);
-		let outcome = self.runner.run(merge).await.map_err(GitError::Run)?;
-		outcome.logged.map_err(GitError::Unlogged)?;
+		let outcome = self.runner.run(merge).await.map_err(Failure::Run)?;
+		outcome.logged.map_err(Failure::Unlogged)?;
 		// the number of conflicts, where 127 also stands for more of them
 		if !matches!(outcome.exit, Some(0..=127)) {
-			return Err(GitError::Refused(outcome));
+			return Err(Failure::Refused(outcome));
 		}
 		let [merged, ..] = &files;
-		fs::read(merged).await.map_err(GitError::unreadable)
+		fs::read(merged).await.map_err(Failure::unreadable)
 	}
 }
 
@@ -1264,7 +1264,7 @@ mod tests {
 		super::{Conflicted, Credit, Credits, Half, NoLines, Pick, Resolved, Sides, Solution},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, FileDiff, FileState, GitError, Repository},
+			git::{Action, Done, Failure, FileDiff, FileState, Repository},
 			sandbox::{Random, Sandbox, Snapshot},
 		},
 		rustix::process::{Resource, Rlimit, setrlimit},
@@ -1495,7 +1495,7 @@ mod tests {
 			folder
 		}
 
-		fn conflicted(&self, folder: &Path, path: &str) -> Result<Result<Conflicted, NoLines>, GitError> {
+		fn conflicted(&self, folder: &Path, path: &str) -> Result<Result<Conflicted, NoLines>, Failure> {
 			smol::block_on(self.open(folder).conflicted(Path::new(path)))
 		}
 
@@ -1584,7 +1584,7 @@ mod tests {
 		}
 	}
 
-	impl GitError {
+	impl Failure {
 		/// the failure inside and what the one copy that it names holds
 		fn with_copy(self) -> (Self, Vec<u8>) {
 			let Self::CopiesKept { refusal, files, copies, folder } = self else { panic!("no copy is named: {self:?}") };
@@ -1821,7 +1821,7 @@ mod tests {
 		// a folder is no file, and neither is a file that is not in conflict
 		for name in ["sub", "gone"] {
 			let shown = sandbox.conflicted(&folder, name);
-			assert_eq!(shown, Err(GitError::ChangedSince), "{name}");
+			assert_eq!(shown, Err(Failure::ChangedSince), "{name}");
 		}
 	}
 
@@ -1913,7 +1913,7 @@ mod tests {
 				let name = number.to_string();
 				let shown = match sandbox.conflicted(&folder, &name) {
 					// it went through without a conflict
-					Err(GitError::ChangedSince) => continue,
+					Err(Failure::ChangedSince) => continue,
 					shown => shown.expect("readable"),
 				};
 				let shown = shown.unwrap_or_else(|reason| panic!("{said}: {reason:?}"));
@@ -2138,7 +2138,7 @@ mod tests {
 			let shown = sandbox.conflicted(&folder, "0");
 			let wanted = match stops {
 				true => Ok(Err(NoLines::NotAsWritten)),
-				false => Err(GitError::ChangedSince),
+				false => Err(Failure::ChangedSince),
 			};
 			assert_eq!(shown, wanted, "{attributes:?} {settings:?}");
 			assert_eq!(stops, !attributes.contains("union"));
@@ -2228,7 +2228,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			for action in &actions {
 				let resolved = sandbox.apply(&folder, action.clone());
-				assert_eq!(resolved, Err(GitError::ChangedSince), "{said}");
+				assert_eq!(resolved, Err(Failure::ChangedSince), "{said}");
 				assert_eq!(sandbox.snapshot(&folder), start, "{said}");
 				assert_eq!(sandbox.undoable(&folder), Ok(None), "{said}");
 			}
@@ -2265,7 +2265,7 @@ mod tests {
 		assert_eq!(sandbox.snapshot(&folder), first, "the test needs twins");
 		for action in actions {
 			let resolved = sandbox.apply(&folder, action);
-			assert_eq!(resolved, Err(GitError::ChangedSince));
+			assert_eq!(resolved, Err(Failure::ChangedSince));
 			assert_eq!(sandbox.snapshot(&folder), first);
 		}
 	}
@@ -2277,7 +2277,7 @@ mod tests {
 			let disk = fs::read(folder.join("0")).expect("readable");
 			let resolved = sandbox.apply(&folder, sandbox.picked(&folder, &[Pick::There]));
 			let (refusal, copy) = resolved.expect_err("a save in between").with_copy();
-			assert_eq!(refusal, GitError::SavedMeanwhile(PathBuf::from("0")));
+			assert_eq!(refusal, Failure::SavedMeanwhile(PathBuf::from("0")));
 			assert_eq!(copy, disk, "{script}");
 			let left = sandbox.snapshot(&folder);
 			assert_eq!(Sandbox::read(&folder, "0"), "mine\n");
@@ -2307,7 +2307,7 @@ mod tests {
 		let resolved = sandbox.apply(&folder, sandbox.whole(&folder, "0", Half::There));
 		assert!(!ran.exists(), "the program ran");
 		let (refusal, copy) = resolved.expect_err("nobody allowed it").with_copy();
-		assert!(matches!(refusal, GitError::NamesPrograms(_)), "{refusal:?}");
+		assert!(matches!(refusal, Failure::NamesPrograms(_)), "{refusal:?}");
 		assert_eq!(copy, b"# mine\n");
 		assert_eq!(Sandbox::read(&folder, "0"), naming);
 		assert_eq!(sandbox.snapshot(&folder).index, start.index);
@@ -2334,7 +2334,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.merging(Versions::new("old\n", "here\n", "there\n"));
 		let file = folder.join("0");
-		let refused = |action: Action, why: Option<GitError>| {
+		let refused = |action: Action, why: Option<Failure>| {
 			let start = sandbox.snapshot(&folder);
 			let refusal = sandbox.apply(&folder, action).expect_err("a refusal");
 			assert!(why.is_none_or(|why| why == refusal), "{refusal:?}");
@@ -2345,12 +2345,12 @@ mod tests {
 		let second = sandbox.root().join("second");
 		fs::hard_link(&file, &second).expect("a second name");
 		for action in actions() {
-			refused(action, Some(GitError::HardLinked));
+			refused(action, Some(Failure::HardLinked));
 		}
 		fs::remove_file(&second).expect("removed");
 		for action in actions() {
 			fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
-			let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+			let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 			refused(action, Some(denied));
 			fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
 		}
@@ -2360,7 +2360,7 @@ mod tests {
 		symlink(&second, &file).expect("a link");
 		let outside = fs::read(&second).expect("readable");
 		for action in shown {
-			refused(action, Some(GitError::ChangedSince));
+			refused(action, Some(Failure::ChangedSince));
 		}
 		assert_eq!(fs::read(&second).expect("readable"), outside);
 	}
@@ -2423,7 +2423,7 @@ mod tests {
 		limit(Some(100_000));
 		let resolved = sandbox.apply(&folder, action);
 		limit(None);
-		assert!(matches!(resolved, Err(GitError::FileUnwritable(_))), "{resolved:?}");
+		assert!(matches!(resolved, Err(Failure::FileUnwritable(_))), "{resolved:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// and what stood there before is the long one
@@ -2435,7 +2435,7 @@ mod tests {
 		limit(Some(100_000));
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		limit(None);
-		assert!(matches!(undone, Err(GitError::FileUnwritable(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::FileUnwritable(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&folder), solved);
 		sandbox.undoes(&folder);
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -2470,7 +2470,7 @@ mod tests {
 		assert_eq!(Sandbox::read(&folder, "0"), "mine\nthere\n");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		let (refusal, copy) = undone.expect_err("nobody knows").with_copy();
-		assert_eq!(refusal, GitError::UndoInterrupted(String::from("Resolve 0")));
+		assert_eq!(refusal, Failure::UndoInterrupted(String::from("Resolve 0")));
 		assert_eq!(copy, disk);
 	}
 
@@ -2479,7 +2479,7 @@ mod tests {
 		let (sandbox, folder) = Sandbox::merging_with("echo 'no room' >&2; exit 1");
 		let start = sandbox.snapshot(&folder);
 		let resolved = sandbox.apply(&folder, sandbox.picked(&folder, &[Pick::There]));
-		assert!(matches!(resolved, Err(GitError::Refused(_))), "{resolved:?}");
+		assert!(matches!(resolved, Err(Failure::Refused(_))), "{resolved:?}");
 		assert_eq!(Sandbox::read(&folder, "0"), "there\n");
 		sandbox.undoes(&folder);
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -2530,7 +2530,7 @@ mod tests {
 		let left = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		let (refusal, copy) = undone.expect_err("an edit since").with_copy();
-		assert_eq!(refusal, GitError::UndoStale(String::from("Resolve 0")));
+		assert_eq!(refusal, Failure::UndoStale(String::from("Resolve 0")));
 		assert_eq!(copy, disk);
 		assert_eq!(sandbox.snapshot(&folder), left);
 	}
@@ -2544,7 +2544,7 @@ mod tests {
 		fs::write(folder.join("0"), "new\n").expect("written");
 		let left = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		let in_the_way = GitError::StandsThereAgain(PathBuf::from("0"));
+		let in_the_way = Failure::StandsThereAgain(PathBuf::from("0"));
 		assert_eq!(undone, Err(in_the_way));
 		assert_eq!(sandbox.snapshot(&folder), left);
 		// and once it is out of the way, all comes back
@@ -2573,7 +2573,7 @@ mod tests {
 			fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
-			let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+			let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 			assert_eq!(undone, Err(denied), "{pick:?}");
 			assert_eq!(sandbox.snapshot(&folder), solved, "{pick:?}");
 			sandbox.undoes(&folder);
@@ -2594,7 +2594,7 @@ mod tests {
 		fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
-		let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+		let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 		assert_eq!(undone, Err(denied));
 		assert_eq!(sandbox.snapshot(&folder), solved);
 		sandbox.undoes(&folder);
@@ -2622,7 +2622,7 @@ mod tests {
 		fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
-		let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+		let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 		assert_eq!(undone, Err(denied));
 		// the file in conflict is one more than fits into one command
 		assert_eq!(fs::read_to_string(&looks).expect("readable"), "\n\n");
@@ -2670,7 +2670,7 @@ mod tests {
 			let left = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			let refusal = undone.expect_err("it is over");
-			let stale = GitError::UndoStale(String::from("Resolve 0"));
+			let stale = Failure::UndoStale(String::from("Resolve 0"));
 			assert_eq!(*refusal.cause(), stale, "{ends:?}");
 			assert_eq!(sandbox.snapshot(&folder), left, "{ends:?}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{ends:?}");
@@ -2826,7 +2826,7 @@ mod tests {
 			let (sandbox, folder) = Sandbox::merging_with("if [ -e ../full ]; then echo 'no room' >&2; exit 1; fi");
 			fs::write(sandbox.root().join("full"), "").expect("written");
 			let resolved = sandbox.apply(&folder, sandbox.picked(&folder, &[pick]));
-			assert!(matches!(resolved, Err(GitError::Refused(_))), "{resolved:?}");
+			assert!(matches!(resolved, Err(Failure::Refused(_))), "{resolved:?}");
 			sandbox.git(&folder, &["add", "0"]);
 			let left = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -2852,7 +2852,7 @@ mod tests {
 			sandbox.git(&folder, &["merge", "--abort"]);
 			sandbox.stops(&folder, stops);
 			let resolved = sandbox.apply(&folder, sandbox.picked(&folder, &[Pick::Here]));
-			assert!(matches!(resolved, Err(GitError::Refused(_))), "{resolved:?}");
+			assert!(matches!(resolved, Err(Failure::Refused(_))), "{resolved:?}");
 			sandbox.git(&folder, ends);
 			let left = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -2912,7 +2912,7 @@ mod tests {
 		fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
 		let resolved = sandbox.apply(&folder, action);
 		fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
-		let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+		let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 		assert_eq!(resolved, Err(denied));
 		assert_eq!(Sandbox::read(&folder, "0"), "mine\n", "the test needs a save");
 		for file in ["armed", "listed"] {
@@ -2978,7 +2978,7 @@ mod tests {
 		assert_eq!(sandbox.snapshot(&folder), first, "the test needs twins");
 		for action in actions {
 			let resolved = sandbox.apply(&folder, action);
-			assert_eq!(resolved, Err(GitError::ChangedSince));
+			assert_eq!(resolved, Err(Failure::ChangedSince));
 			assert_eq!(sandbox.snapshot(&folder), first);
 		}
 	}
@@ -3574,7 +3574,7 @@ mod tests {
 		let refuses = |said: &str| {
 			let left = sandbox.snapshot(&folder);
 			let reopened = sandbox.apply(&folder, sandbox.reopening(&folder, "0"));
-			let refusal = GitError::StandsInThePlace(PathBuf::from("0"));
+			let refusal = Failure::StandsInThePlace(PathBuf::from("0"));
 			assert_eq!(reopened, Err(refusal), "{said}");
 			assert_eq!(sandbox.snapshot(&folder), left, "{said}");
 		};
@@ -3608,7 +3608,7 @@ mod tests {
 			let left = sandbox.snapshot(&folder);
 			let undoable = sandbox.undoable(&folder);
 			let reopened = sandbox.apply(&folder, shown.clone());
-			assert_eq!(reopened, Err(GitError::ChangedSince), "{said}");
+			assert_eq!(reopened, Err(Failure::ChangedSince), "{said}");
 			assert_eq!(sandbox.snapshot(&folder), left, "{said}");
 			assert_eq!(sandbox.undoable(&folder), undoable, "{said}");
 		};
@@ -3628,7 +3628,7 @@ mod tests {
 		let (sandbox, folder, _) = Sandbox::reopening_with("printf 'mine\\n' > 0");
 		let solved = sandbox.snapshot(&folder);
 		let reopened = sandbox.apply(&folder, sandbox.reopening(&folder, "0"));
-		assert_eq!(reopened, Err(GitError::ChangedSince));
+		assert_eq!(reopened, Err(Failure::ChangedSince));
 		assert_eq!(Sandbox::read(&folder, "0"), "mine\n");
 		assert_eq!(sandbox.snapshot(&folder).index, solved.index);
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Resolve 0"))));
@@ -3645,7 +3645,7 @@ mod tests {
 			fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read-only");
 			let reopened = sandbox.apply(&folder, sandbox.reopening(&folder, "0"));
 			fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable");
-			let denied = GitError::FileUnwritable(ErrorKind::PermissionDenied);
+			let denied = Failure::FileUnwritable(ErrorKind::PermissionDenied);
 			assert_eq!(reopened, Err(denied));
 			assert_eq!(sandbox.snapshot(&folder), solved);
 			sandbox.undoes(&folder);
@@ -3661,7 +3661,7 @@ mod tests {
 		assert_eq!(sandbox.snapshot(&folder).index, start.index);
 		assert_eq!(Sandbox::read(&folder, "0"), "nowhere else\n");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		let interrupted = GitError::UndoInterrupted(String::from("Reopen conflict in 0"));
+		let interrupted = Failure::UndoInterrupted(String::from("Reopen conflict in 0"));
 		assert_eq!(undone, Err(interrupted));
 		assert_eq!(Sandbox::read(&folder, "0"), "nowhere else\n");
 		// and it can be solved again
@@ -3685,7 +3685,7 @@ mod tests {
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		let (refusal, copy) = undone.expect_err("nobody knows").with_copy();
-		let interrupted = GitError::UndoInterrupted(String::from("Reopen conflict in 0"));
+		let interrupted = Failure::UndoInterrupted(String::from("Reopen conflict in 0"));
 		assert_eq!(refusal, interrupted);
 		assert_eq!(copy, b"nowhere else\n");
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -3716,7 +3716,7 @@ mod tests {
 		fs::write(folder.join(".git/info/attributes"), attributes).expect("written");
 		let solved = sandbox.snapshot(&folder);
 		let reopened = sandbox.apply(&folder, shown);
-		assert!(matches!(reopened, Err(GitError::NamesPrograms(_))), "{reopened:?}");
+		assert!(matches!(reopened, Err(Failure::NamesPrograms(_))), "{reopened:?}");
 		assert!(!ran.exists(), "the program ran");
 		assert_eq!(sandbox.snapshot(&folder), solved);
 	}
@@ -3821,7 +3821,7 @@ mod tests {
 			let left = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			let refusal = undone.expect_err("it is over");
-			let stale = GitError::UndoStale(String::from("Reopen conflict in 0"));
+			let stale = Failure::UndoStale(String::from("Reopen conflict in 0"));
 			assert_eq!(*refusal.cause(), stale);
 			assert_eq!(sandbox.snapshot(&folder), left);
 		}

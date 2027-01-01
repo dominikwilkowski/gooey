@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Signing},
+	super::{Failure, Signing},
 	crate::command::{Invocation, ShellWord},
 	std::{
 		fmt::{self, Display, Formatter},
@@ -77,19 +77,19 @@ impl Signing {
 
 	/// has a terminal run the command that makes a key
 	/// openssh itself asks before it writes over a file, and one that is there already never gets this far
-	pub async fn create_key(&self, key: &NewKey) -> Result<(), GitError> {
+	pub async fn create_key(&self, key: &NewKey) -> Result<(), Failure> {
 		let (key, script) = (key.clone(), self.folder.join(Self::SCRIPT));
 		let write = move || match key.is_taken() {
 			true => Err(io::Error::from(ErrorKind::AlreadyExists)),
 			false => Self::write_script(&script, &key).map(|()| script),
 		};
 		let script = smol::unblock(write).await;
-		let script = script.map_err(GitError::unwritable)?;
+		let script = script.map_err(Failure::unwritable)?;
 		let open = Invocation::script_in_terminal(&script);
-		let opened = self.runner.run(open).await.map_err(GitError::Run)?;
+		let opened = self.runner.run(open).await.map_err(Failure::Run)?;
 		match opened.succeeded() {
 			true => Ok(()),
-			false => Err(GitError::Refused(opened)),
+			false => Err(Failure::Refused(opened)),
 		}
 	}
 
@@ -108,7 +108,7 @@ impl Signing {
 mod tests {
 	use {
 		super::NewKey,
-		crate::{git::GitError, sandbox::Sandbox},
+		crate::{git::Failure, sandbox::Sandbox},
 		std::{
 			fs,
 			io::ErrorKind,
@@ -150,7 +150,7 @@ mod tests {
 		// and now that it is there, the same name never reaches a terminal again
 		let before = fs::read(&key.file).expect("a private key");
 		let runs = sandbox.entries().len();
-		let refused = GitError::FileUnwritable(ErrorKind::AlreadyExists);
+		let refused = Failure::FileUnwritable(ErrorKind::AlreadyExists);
 		assert_eq!(smol::block_on(signing.create_key(&key)), Err(refused));
 		assert_eq!(fs::read(&key.file).expect("a private key"), before);
 		assert_eq!(sandbox.entries().len(), runs);

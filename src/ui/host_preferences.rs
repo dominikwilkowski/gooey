@@ -9,7 +9,10 @@ use {
 		setting_changes::AtHome,
 		signing_keys::{Choice, SigningKeys},
 	},
-	crate::git::{GitError, HostKey, HostKeys, HostLogin, HostName, HostSigning, LoginKey, Signing, SigningKey},
+	crate::{
+		git::{HostKey, HostKeys, HostLogin, HostName, HostSigning, LoginKey, Signing, SigningKey},
+		vcs::Failure,
+	},
 	gpui::{
 		App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, SharedString, Styled, Task, Window,
 		div, prelude::*, px,
@@ -131,7 +134,7 @@ impl HostPreferences {
 			let rows = asked.host_keys(hosts).await;
 			// a host that was only typed, or whose key was removed outside the app, has its row until the tab closes
 			let kept = Kept { rows: rows.iter().take(with_key).cloned().collect(), logs_in_itself: programs.logs_in };
-			Ok::<_, GitError>((rows, kept))
+			Ok::<_, Failure>((rows, kept))
 		});
 		self.reading = Some(cx.spawn(async move |this, cx| {
 			let found = found.await;
@@ -182,7 +185,7 @@ impl HostPreferences {
 	fn pick(
 		&self,
 		host: HostName,
-		key: impl FnOnce() -> Result<HostKey, GitError> + Send + 'static,
+		key: impl FnOnce() -> Result<HostKey, Failure> + Send + 'static,
 		words: (SharedString, SharedString),
 		window: &mut Window,
 		cx: &mut App,
@@ -437,9 +440,10 @@ mod tests {
 	use {
 		super::HostPreferences,
 		crate::{
-			git::{GitError, HostKey, HostKeys, HostLogin, HostName, HostSigning, LoginKey, SigningKey},
+			git::{HostKey, HostKeys, HostLogin, HostName, HostSigning, LoginKey, SigningKey},
 			sandbox::Sandbox,
 			ui::{openssh_choice::OpenSshChoice, own_settings::OwnSettingsChanged, preferences::Preferences},
+			vcs::Failure,
 		},
 		gpui::{Entity, TestAppContext, VisualTestContext},
 		std::{
@@ -661,7 +665,7 @@ mod tests {
 		assert_eq!((shown, note, is_wrong), (private, Some((gone, true)), true));
 		// where openssh gave no answer nothing is ticked, so that any key can be picked to take the app's own away
 		let unknown =
-			HostKeys { host: HostName::named("github.com"), login: Err(GitError::NotAHost), signing: Ok(HostSigning::Usual) };
+			HostKeys { host: HostName::named("github.com"), login: Err(Failure::NotAHost), signing: Ok(HostSigning::Usual) };
 		let ticked = tab.read_with(&cx, |tab, _| {
 			let choices = tab.login(&unknown).choices;
 			choices.iter().filter(|(_, is_chosen, _)| *is_chosen).count()

@@ -1,7 +1,6 @@
 use {
 	super::{
-		Done, Field, GitError, IndexEntry, IndexPath, Repository, StagedPath, Unreadable, Upto, Warnings,
-		discarding::Glance,
+		Done, Failure, Field, IndexEntry, IndexPath, Repository, StagedPath, Unreadable, Upto, Warnings, discarding::Glance,
 	},
 	crate::{
 		command::{Effect, Invocation},
@@ -77,14 +76,14 @@ impl Stash {
 
 impl Repository {
 	/// what was put aside in this repository, the newest first
-	pub async fn stashes(&self) -> Result<Vec<Stash>, GitError> {
+	pub async fn stashes(&self) -> Result<Vec<Stash>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, &Stash::LIST);
 		let output = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
-		Stash::parse(&output).ok_or(GitError::Unreadable(Unreadable::Stashes))
+		Stash::parse(&output).ok_or(Failure::Unreadable(Unreadable::Stashes))
 	}
 
 	/// the stashes in the form the undo journal compares
-	pub(super) async fn stash_list(&self) -> Result<Vec<ListedStash>, GitError> {
+	pub(super) async fn stash_list(&self) -> Result<Vec<ListedStash>, Failure> {
 		let stashes = self.stashes().await?;
 		let listed = stashes.into_iter().map(|stash| ListedStash { commit: stash.commit, words: stash.message.into_vec() });
 		Ok(listed.collect())
@@ -93,7 +92,7 @@ impl Repository {
 	/// puts every change aside as a stash, or the changes of some files, and leaves those as the commit has them
 	/// a stash holds a file the way git keeps it, so the bytes of every file that git clears away are kept for the
 	/// undo before it runs
-	pub(super) async fn save_stash(&self, message: &str, untracked: bool, paths: &[PathBuf]) -> Result<Done, GitError> {
+	pub(super) async fn save_stash(&self, message: &str, untracked: bool, paths: &[PathBuf]) -> Result<Done, Failure> {
 		let picked = self.picked(paths).await?;
 		if !paths.is_empty() && picked.tracked.is_empty() && picked.untracked.is_empty() {
 			return Ok(Done::NothingStashed);
@@ -121,7 +120,7 @@ impl Repository {
 			above.any(|above| cleared.contains(above))
 		};
 		if let Some(path) = in_the_way.iter().find(in_its_place) {
-			return Err(GitError::UntrackedInTheWay(path.clone()));
+			return Err(Failure::UntrackedInTheWay(path.clone()));
 		}
 		self.can_all_be_copied(&in_the_way)?;
 		// a file that is only changed in the index is written anew as well
@@ -168,7 +167,7 @@ impl Repository {
 			// a file that was written since holds bytes that are in no copy, which the stash would take along, and
 			// an undo would give the file the older ones
 			if self.written_since(watched.iter().copied(), &glanced).is_some() {
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			match paths {
 				[] => self.stash_all(message, untracked).await,
@@ -180,7 +179,7 @@ impl Repository {
 	}
 
 	/// puts every change aside with git's own command
-	async fn stash_all(&self, message: &str, untracked: bool) -> Result<(), GitError> {
+	async fn stash_all(&self, message: &str, untracked: bool) -> Result<(), Failure> {
 		// git names every file to itself with a sign that means the top folder, which it must not take by the
 		// letter
 		let options = [
@@ -196,7 +195,7 @@ impl Repository {
 	}
 
 	/// sorts the names of some files by what git has to be told about each when they are put aside
-	async fn picked(&self, paths: &[PathBuf]) -> Result<Picked, GitError> {
+	async fn picked(&self, paths: &[PathBuf]) -> Result<Picked, Failure> {
 		let mut picked = Picked::default();
 		if paths.is_empty() {
 			return Ok(picked);
@@ -255,7 +254,7 @@ impl Repository {
 			!chosen.contains(path.as_path()) && above.any(|above| gone.contains(above))
 		};
 		if let Some(path) = listed.keys().find(is_cleared) {
-			return Err(GitError::UntrackedInTheWay(path.clone()));
+			return Err(Failure::UntrackedInTheWay(path.clone()));
 		}
 		// and a file or a link that took the place of the folder of a picked name goes for that folder
 		let above = picked.tracked.iter().flat_map(|path| path.ancestors().skip(1));
@@ -265,7 +264,7 @@ impl Repository {
 			!chosen.contains(path) && on_disk.is_ok_and(|file| !file.is_dir())
 		};
 		if let Some(path) = above.into_iter().find(took_the_place) {
-			return Err(GitError::UntrackedInTheWay(path.to_path_buf()));
+			return Err(Failure::UntrackedInTheWay(path.to_path_buf()));
 		}
 		// no index holds a file and a folder of one name, so taking back what is staged as gone below a picked file
 		// would push that file out of it, and git puts the folder aside with the name anyway
@@ -293,7 +292,7 @@ impl Repository {
 	/// puts the changes of some files aside with git's own command
 	/// that one takes along what is staged of every other file as well, and stops at a name that is staged as gone, as
 	/// the old one of a rename, so it goes by an index of the app's own in which nothing else is staged
-	async fn stash_some(&self, message: &str, picked: &Picked) -> Result<(), GitError> {
+	async fn stash_some(&self, message: &str, picked: &Picked) -> Result<(), Failure> {
 		let own = self.with_own_index()?;
 		let own = &own.repository;
 		if !picked.others.is_empty() {
@@ -334,7 +333,7 @@ impl Repository {
 
 	/// runs a command that writes files, one of which can be a file that the settings of the repository read in,
 	/// and git compares content from there on
-	async fn written_by_git(&self, command: Invocation) -> Result<(), GitError> {
+	async fn written_by_git(&self, command: Invocation) -> Result<(), Failure> {
 		let written = self.succeed(command).await;
 		self.check_programs().await?;
 		written.map(drop)
@@ -342,7 +341,7 @@ impl Repository {
 
 	/// what git keeps of a merge, a pick or a revert that waits for its commit
 	/// clearing the files ends it, and so does staging again what a stash had staged
-	async fn waits_for_a_commit(&self) -> Result<Vec<(String, Vec<u8>)>, GitError> {
+	async fn waits_for_a_commit(&self) -> Result<Vec<(String, Vec<u8>)>, Failure> {
 		let mut waiting = Vec::new();
 		for pick in State::PICKS {
 			if self.waits(pick).await?
@@ -355,7 +354,7 @@ impl Repository {
 			match fs::read(self.git_directory.join(name)) {
 				Ok(content) => waiting.push((String::from(name), content)),
 				Err(error) if error.kind() == ErrorKind::NotFound => {}
-				Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+				Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 			}
 		}
 		Ok(waiting)
@@ -363,7 +362,7 @@ impl Repository {
 
 	/// has a merge, a pick or a revert wait for its commit again
 	/// each of its files is there whole or not at all, so one that stopped halfway shows as a part of what waited
-	async fn wait_again(&self, waiting: &[(String, Vec<u8>)]) -> Result<(), GitError> {
+	async fn wait_again(&self, waiting: &[(String, Vec<u8>)]) -> Result<(), Failure> {
 		for (name, content) in waiting {
 			if State::PICKS.contains(&name.as_str()) {
 				// git keeps these two where it keeps its references, which is not always a file
@@ -381,14 +380,14 @@ impl Repository {
 
 	/// makes the index go from one tree to another without a look at the files, where it may be at either for each
 	/// name that differs, and what is staged under any other name stays
-	pub(super) async fn step_index(&self, from: &str, to: &str) -> Result<(), GitError> {
+	pub(super) async fn step_index(&self, from: &str, to: &str) -> Result<(), Failure> {
 		let step = Invocation::git(Effect::Writes, &self.folder, &["read-tree", "-i", "-m"]);
 		self.succeed(step.operand(from)?.operand(to)?).await.map(drop)
 	}
 
 	/// gives the files that came back from a stash the bytes that they had on disk when they were put aside,
 	/// where git keeps other bytes of them
-	async fn give_bytes_back(&self, id: u64, stash: &str, copies: &[FileCopy]) -> Result<(), GitError> {
+	async fn give_bytes_back(&self, id: u64, stash: &str, copies: &[FileCopy]) -> Result<(), Failure> {
 		// every copy is of a file that the stash wrote, and each goes with its place in the list
 		let wanted = copies.iter().enumerate().collect::<Vec<_>>();
 		// a file that git didn't track is in a commit of its own behind the stash
@@ -402,7 +401,7 @@ impl Repository {
 	/// the stash is back
 	/// git leaves out a file that a sparse checkout doesn't show, also one that i had on disk and worked on all
 	/// the same, and what such a file held would be in the stash alone, which then leaves the list
-	async fn write_left_out(&self, stash: &str, copies: &[FileCopy]) -> Result<(), GitError> {
+	async fn write_left_out(&self, stash: &str, copies: &[FileCopy]) -> Result<(), Failure> {
 		let gone = copies.iter().map(|copy| Self::path(&copy.path));
 		let gone = gone.filter(|path| self.folder.join(path).symlink_metadata().is_err());
 		let gone = gone.collect::<Vec<_>>();
@@ -413,7 +412,7 @@ impl Repository {
 	}
 
 	/// has git write files as a tree has them, also ones that a sparse checkout doesn't show
-	async fn write_from(&self, tree: &str, files: &[PathBuf]) -> Result<(), GitError> {
+	async fn write_from(&self, tree: &str, files: &[PathBuf]) -> Result<(), Failure> {
 		let options =
 			[&["restore", "--quiet", "--worktree", "--ignore-skip-worktree-bits"][..], &Self::NAMES_ON_THE_INPUT].concat();
 		let write = Invocation::git(Effect::Writes, &self.folder, &options).option("--source", tree);
@@ -422,7 +421,7 @@ impl Repository {
 
 	/// brings the changes of a stash back into the files, and what was staged into the index where that is asked
 	/// for, and deletes the stash afterwards where that is asked for and everything fit
-	pub(super) async fn apply_stash(&self, stash: &str, staged: bool, delete: bool) -> Result<Done, GitError> {
+	pub(super) async fn apply_stash(&self, stash: &str, staged: bool, delete: bool) -> Result<Done, Failure> {
 		let listed = self.in_the_list(stash).await?;
 		let title = String::from("Apply stash");
 		self.bring_in(listed, staged, delete, title).await
@@ -430,21 +429,21 @@ impl Repository {
 
 	/// brings the changes of one file of a stash back into the files, and leaves the stash in the list
 	/// git only applies a whole stash, so it gets one that holds nothing but this file
-	pub(super) async fn apply_stashed_file(&self, stash: &str, file: &StashedFile) -> Result<Done, GitError> {
+	pub(super) async fn apply_stashed_file(&self, stash: &str, file: &StashedFile) -> Result<Done, Failure> {
 		let listed = self.in_the_list(stash).await?;
 		let title = format!("Apply stashed changes in {}", file.path.display());
 		let alone = ListedStash { commit: self.one_of_stash(stash, file).await?, ..listed };
 		self.bring_in(alone, false, false, title).await
 	}
 
-	async fn in_the_list(&self, stash: &str) -> Result<ListedStash, GitError> {
+	async fn in_the_list(&self, stash: &str) -> Result<ListedStash, Failure> {
 		let mut listed = self.stash_list().await?.into_iter();
 		let listed = listed.find(|listed| listed.commit == stash);
-		listed.ok_or(GitError::NoSuchStash)
+		listed.ok_or(Failure::NoSuchStash)
 	}
 
 	/// makes a stash of one file of another stash, which is on no list and goes with the undo entry that keeps it
-	async fn one_of_stash(&self, stash: &str, file: &StashedFile) -> Result<String, GitError> {
+	async fn one_of_stash(&self, stash: &str, file: &StashedFile) -> Result<String, Failure> {
 		let saved_on = self.resolved(OsStr::new(&format!("{stash}^1"))).await?;
 		let own = self.with_own_index()?;
 		let own = &own.repository;
@@ -461,7 +460,7 @@ impl Repository {
 		let names = file.renamed_from.iter().chain([&file.path]).cloned();
 		own.succeed(take.input(Self::names(&names.collect::<Vec<_>>()))).await?;
 		let changed = own.index_tree().await?;
-		let changed = changed.ok_or(GitError::Unreadable(Unreadable::Index))?;
+		let changed = changed.ok_or(Failure::Unreadable(Unreadable::Index))?;
 		// a stash stands on the commit that it was made on and on one with what was staged, which is nothing here
 		let unchanged = self.tree_of(&saved_on).await?;
 		let staged = self.keeper(&unchanged, &[&saved_on]).await?;
@@ -475,7 +474,7 @@ impl Repository {
 	}
 
 	/// what the index and the files held is saved first, as for a discard
-	async fn bring_in(&self, listed: ListedStash, staged: bool, delete: bool, title: String) -> Result<Done, GitError> {
+	async fn bring_in(&self, listed: ListedStash, staged: bool, delete: bool, title: String) -> Result<Done, Failure> {
 		let stash = &listed.commit.clone();
 		let [tracked, beside] = self.written_by_stash(stash).await?;
 		let mut tracked = self.moved_along(stash, tracked).await?;
@@ -529,14 +528,14 @@ impl Repository {
 			};
 			// what was saved since is in no copy, and an undo would write the older content over it
 			if self.written_since(&named, &glanced).is_some() {
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			let applied = self.succeed(apply).await.map(drop);
 			// the look at the index takes its time, and an editor can save a file meanwhile
 			ended.get_or_init(SystemTime::now);
 			// git says no where a change did not fit, and has merged the files that it tracks all the same, while it
 			// may have left out ones that it doesn't track
-			conflicted = !in_conflict && matches!(applied, Err(GitError::Refused(_))) && self.index_tree().await?.is_none();
+			conflicted = !in_conflict && matches!(applied, Err(Failure::Refused(_))) && self.index_tree().await?.is_none();
 			if conflicted { Ok(()) } else { applied }
 		};
 		// kept off the stack like every change
@@ -554,7 +553,7 @@ impl Repository {
 	}
 
 	/// everything that applying a stash changes, with the files as an index of the app's own counts them
-	async fn applied(&self, stash: ListedStash, files: State, in_the_way: Vec<Vec<u8>>) -> Result<State, GitError> {
+	async fn applied(&self, stash: ListedStash, files: State, in_the_way: Vec<Vec<u8>>) -> Result<State, Failure> {
 		Ok(State::Applied {
 			files: Box::new(files),
 			index: self.index_tree().await?,
@@ -567,7 +566,7 @@ impl Repository {
 	}
 
 	/// a name for everything that the index lists, a conflict included
-	async fn name_of_entries(&self) -> Result<String, GitError> {
+	async fn name_of_entries(&self) -> Result<String, Failure> {
 		let entries = Invocation::git(Effect::Reads, &self.folder, &IndexPath::LIST);
 		let entries = Self::read(&self.runner, entries, Warnings::SpoilTheAnswer).await?;
 		let name = Invocation::git(Effect::Reads, &self.folder, &["hash-object", "--stdin"]);
@@ -582,7 +581,7 @@ impl Repository {
 	}
 
 	/// the files among some that still hold what their copies hold
-	pub(super) async fn as_copied(&self, names: &[Vec<u8>], copies: &[FileCopy]) -> Result<Vec<Vec<u8>>, GitError> {
+	pub(super) async fn as_copied(&self, names: &[Vec<u8>], copies: &[FileCopy]) -> Result<Vec<Vec<u8>>, Failure> {
 		if names.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -599,7 +598,7 @@ impl Repository {
 	/// were in conflict before they were resolved, and that don't hold on disk what their copies hold
 	/// a save is asked about also where the list of stashes is as it was, because git gives a file back the way it
 	/// keeps it
-	pub(super) async fn not_as_copied(&self, before: &State) -> Result<BTreeSet<PathBuf>, GitError> {
+	pub(super) async fn not_as_copied(&self, before: &State) -> Result<BTreeSet<PathBuf>, Failure> {
 		let copies = match before {
 			State::Stashes { .. } | State::Applied { .. } | State::WorkingCopy(_) | State::Index { .. } => before.copies(),
 			_ => return Ok(BTreeSet::new()),
@@ -614,25 +613,25 @@ impl Repository {
 
 	/// the files that git wrote over or cleared away without a word and that are still to be written again, once
 	/// it is sure that they can be
-	async fn to_write_again(&self, entry: &Entry, after: &State, now: &State) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn to_write_again(&self, entry: &Entry, after: &State, now: &State) -> Result<BTreeSet<PathBuf>, Failure> {
 		let taken = entry.before.written_over_in(after);
 		let mut missing = entry.before.written_over_in(now);
 		missing.retain(|path| taken.contains(path));
 		let copies = entry.before.copies().iter().enumerate();
 		let copies = copies.filter(|(_, copy)| missing.contains(&Self::path(&copy.path)));
 		if !self.holds_copies(entry.id, &copies.collect::<Vec<_>>()).await? {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let names = Self::names(&missing);
 		match self.untracked_at(names).await?.into_iter().next() {
-			Some(path) => Err(GitError::UntrackedInTheWay(path)),
+			Some(path) => Err(Failure::UntrackedInTheWay(path)),
 			None => Ok(missing),
 		}
 	}
 
 	/// writes files again from their copies, once nothing of git stands in their place anymore, and what
 	/// somebody put there since stays
-	async fn write_again(&self, entry: &Entry, missing: &BTreeSet<PathBuf>) -> Result<(), GitError> {
+	async fn write_again(&self, entry: &Entry, missing: &BTreeSet<PathBuf>) -> Result<(), Failure> {
 		for (number, copy) in entry.before.copies().iter().enumerate() {
 			let path = Self::path(&copy.path);
 			if missing.contains(&path) {
@@ -650,9 +649,9 @@ impl Repository {
 		stash: &ListedStash,
 		files: &State,
 		in_the_way: &[Vec<u8>],
-	) -> Result<State, GitError> {
+	) -> Result<State, Failure> {
 		let State::WorkingCopy(recorded) = files else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let in_the_way = self.as_copied(in_the_way, &recorded.copies).await?;
 		// a file that git tracks by now is the one that the stash brought, also where it holds what mine held
@@ -684,7 +683,7 @@ impl Repository {
 	}
 
 	/// this repository with an index of the app's own, a copy of the one that it goes by
-	pub(super) fn with_own_index(&self) -> Result<OwnIndex, GitError> {
+	pub(super) fn with_own_index(&self) -> Result<OwnIndex, Failure> {
 		let mine = || self.git_directory.join("index");
 		let index = self.runner.index().map_or_else(mine, Path::to_path_buf);
 		let index = self.journal().copied_index(&index)?;
@@ -696,7 +695,7 @@ impl Repository {
 	/// my index can hold neither, and what it can't hold is in no tree that an undo could go by
 	/// a file of mine that stood where the stash has one of those is left out: git doesn't write over it, and to
 	/// count it, git would keep what it holds among its objects, which an ignored file is ignored to prevent
-	async fn counting(&self, stash: &str, mine: &BTreeSet<PathBuf>) -> Result<OwnIndex, GitError> {
+	async fn counting(&self, stash: &str, mine: &BTreeSet<PathBuf>) -> Result<OwnIndex, Failure> {
 		let counting = self.with_own_index()?;
 		let conflicts = ["diff", "--name-only", "--diff-filter=U", "-z"];
 		let conflicts = Invocation::git(Effect::Reads, &self.folder, &conflicts);
@@ -726,15 +725,15 @@ impl Repository {
 	}
 
 	/// takes back an action that applied a stash
-	pub(super) async fn take_stash_out(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn take_stash_out(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (
 			State::Applied { files, index: Some(index), stash, is_listed, waiting, .. },
 			State::Applied { files: files_left, entries: entries_left, is_listed: is_left, waiting: waiting_left, .. },
 			State::Applied { files: files_now, index: index_now, entries, is_listed: is_there, waiting: waiting_now, .. },
 		) = (&entry.before, after, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// the index comes back as a whole and after the files, so it is as git left it, or back already where only
 		// the rest was still to be done
@@ -803,9 +802,9 @@ impl Repository {
 	/// has for them
 	/// every file that the stash changes and that was on disk has a copy, so one without a copy was not there, also
 	/// where the saved files have it, and holds nothing of mine
-	async fn take_back_left_out(&self, stash: &str, before: &State, left: &State) -> Result<(), GitError> {
+	async fn take_back_left_out(&self, stash: &str, before: &State, left: &State) -> Result<(), Failure> {
 		let (State::WorkingCopy(saved), State::WorkingCopy(left)) = (before, left) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let [changed, _] = self.written_by_stash(stash).await?;
 		let on_disk = Self::copied(before);
@@ -824,7 +823,7 @@ impl Repository {
 
 	/// the files that a stash changed: the files that git tracks, and the files that it didn't track and that the
 	/// stash took along
-	pub(super) async fn written_by_stash(&self, stash: &str) -> Result<[BTreeSet<PathBuf>; 2], GitError> {
+	pub(super) async fn written_by_stash(&self, stash: &str) -> Result<[BTreeSet<PathBuf>; 2], Failure> {
 		// what a submodule holds is in a repository of its own, where a stash changes nothing
 		let only = ["--ignore-submodules=all"];
 		let tracked = self.differing_in(format!("{stash}^1"), stash, &only).await?;
@@ -832,7 +831,7 @@ impl Repository {
 	}
 
 	/// the files that git didn't track and that a stash took along
-	async fn taken_along(&self, stash: &str) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn taken_along(&self, stash: &str) -> Result<BTreeSet<PathBuf>, Failure> {
 		// a stash has a third commit behind it only where it took such files along
 		let beside = format!("{stash}^3");
 		if self.commit_of(beside.as_bytes()).await?.is_none() {
@@ -854,7 +853,7 @@ impl Repository {
 	/// the files that a stash changed, and every other name that git could bring those changes to
 	/// it follows a file that was renamed since the stash was made, or in it, and moves a new file along with the
 	/// folder that it is in
-	async fn moved_along(&self, stash: &str, tracked: BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn moved_along(&self, stash: &str, tracked: BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>, Failure> {
 		let Some(index) = self.index_tree().await? else {
 			return Ok(tracked);
 		};
@@ -900,7 +899,7 @@ impl Repository {
 	/// the files that git tracks and takes away for some paths, because they stand where one of those needs a folder,
 	/// or in a folder where one of those is a file
 	/// only the disk knows them all, as it can have one name for `notes` and for the folder of `Notes/file`
-	async fn tracked_in_the_way(&self, written: impl Iterator<Item = &PathBuf>) -> Result<Vec<PathBuf>, GitError> {
+	async fn tracked_in_the_way(&self, written: impl Iterator<Item = &PathBuf>) -> Result<Vec<PathBuf>, Failure> {
 		let is_folder = |path: &Path| {
 			let on_disk = self.folder.join(path).symlink_metadata();
 			on_disk.ok().map(|on_disk| on_disk.is_dir())
@@ -925,7 +924,7 @@ impl Repository {
 	}
 
 	/// the files that git doesn't track, ignored or not, where some paths are written, and that no tree holds
-	pub(super) async fn untracked_under(&self, written: &[PathBuf]) -> Result<Vec<PathBuf>, GitError> {
+	pub(super) async fn untracked_under(&self, written: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
 		let untracked = self.untracked_at(Self::names(written)).await?;
 		let on_disk = |path: &Path| self.folder.join(path).symlink_metadata().ok();
 		// a file with a second name of its own (a hard link) is known by each of its names
@@ -955,7 +954,7 @@ impl Repository {
 	}
 
 	/// deletes a stash, whose commit is kept for as long as the undo entry lives
-	pub(super) async fn delete_stash(&self, stash: &str) -> Result<Done, GitError> {
+	pub(super) async fn delete_stash(&self, stash: &str) -> Result<Done, Failure> {
 		let before = State::Stashes {
 			list: self.stash_list().await?,
 			copies: Vec::new(),
@@ -972,7 +971,7 @@ impl Repository {
 	/// takes a stash off the list
 	/// git deletes a stash by its place in the list, which is looked up at the last moment, after everything
 	/// that is needed to bring the stash back is written down
-	async fn drop_stash(&self, stash: &str) -> Result<(), GitError> {
+	async fn drop_stash(&self, stash: &str) -> Result<(), Failure> {
 		let place = self.listed_stash(stash).await?;
 		let delete = Invocation::git(Effect::Writes, &self.folder, &["stash", "drop", "--quiet"]);
 		self.succeed(delete.operand(format!("stash@{{{place}}}"))?).await.map(drop)
@@ -981,21 +980,21 @@ impl Repository {
 	/// the place of a stash in the list, so that a word which is no stash never reaches git as one
 	/// git itself says the place, because it shows no entry of the list that holds anything but a commit, such as
 	/// a tag that a terminal stored, and such an entry has a place all the same
-	async fn listed_stash(&self, stash: &str) -> Result<usize, GitError> {
+	async fn listed_stash(&self, stash: &str) -> Result<usize, Failure> {
 		let places = ["stash", "list", "--format=%H %gd", "--no-show-signature"];
 		let places = Invocation::git(Effect::Reads, &self.folder, &places);
 		let places = Self::read(&self.runner, places, Warnings::SpoilTheAnswer).await?;
 		let mut places =
 			places.split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(stash.as_bytes())?.strip_prefix(b" "));
-		let place = places.next().ok_or(GitError::NoSuchStash)?;
+		let place = places.next().ok_or(Failure::NoSuchStash)?;
 		let number = place.strip_prefix(b"stash@{");
 		let number = number.and_then(|number| number.strip_suffix(b"}"));
-		number.and_then(Field::number).ok_or(GitError::Unreadable(Unreadable::Stashes))
+		number.and_then(Field::number).ok_or(Failure::Unreadable(Unreadable::Stashes))
 	}
 
 	/// puts a stash on top of the list, which is the one place where git puts one, with the words that the list
 	/// had for it, which are not always those of its commit
-	async fn store_stash(&self, stash: &ListedStash) -> Result<(), GitError> {
+	async fn store_stash(&self, stash: &ListedStash) -> Result<(), Failure> {
 		let store = Invocation::git(Effect::Writes, &self.folder, &["stash", "store", "--quiet"])
 			.option("--message", OsStr::from_bytes(&stash.words));
 		// this command counts the word that ends the options as its commit, so the hash goes in as it is
@@ -1003,12 +1002,12 @@ impl Repository {
 	}
 
 	/// takes back an action that saved or deleted a stash
-	pub(super) async fn put_stashes_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_stashes_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::Stashes { list: before, .. }, State::Stashes { list: left, .. }, State::Stashes { list: listed, .. }) =
 			(&entry.before, after, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// an undo before this one put its stash on top of the list, which is the one place where git puts a
 		// stash, so the list must hold what the action left, in whatever order
@@ -1054,7 +1053,7 @@ impl Repository {
 
 	/// whether everything that a save put aside is in the files and the index again, given the list that it left
 	/// the list alone doesn't say so, because the stash can have been dropped in a terminal
-	pub(super) async fn is_brought_back(&self, before: &State, left: &[ListedStash]) -> Result<bool, GitError> {
+	pub(super) async fn is_brought_back(&self, before: &State, left: &[ListedStash]) -> Result<bool, Failure> {
 		let (State::Stashes { gone, waiting, .. }, Some(made)) = (before, left.first()) else {
 			return Ok(false);
 		};
@@ -1078,7 +1077,7 @@ impl Repository {
 		let WorkingCopy { index, files, .. } = self.working_copy().await?;
 		let differs = async |now: String, saved: &str| {
 			let differing = self.differing_in(now, saved, &[]).await?;
-			Ok::<_, GitError>(Self::paths_in(&differing))
+			Ok::<_, Failure>(Self::paths_in(&differing))
 		};
 		// the stash has the files that were staged as new and gone from disk, which come back as gone
 		let gone = gone.iter().map(|path| Self::path(path));
@@ -1097,10 +1096,10 @@ impl Repository {
 		made: &str,
 		left: &[ListedStash],
 		missing: &BTreeSet<PathBuf>,
-	) -> Result<(), GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	) -> Result<(), Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let State::Stashes { copies, gone, waiting, .. } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let (saved_on, staged) = (format!("{made}^1"), format!("{made}^2"));
 		// the stash holds a file only as git keeps it, so it stays in the list where a copy of the exact bytes is
@@ -1115,7 +1114,7 @@ impl Repository {
 		let waits_again = if waiting.is_empty() { &waits } else { waiting };
 		// a part of what waited is what an undo left that stopped between two of its files
 		if waits.iter().any(|part| !waits_again.contains(part)) {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		if !waiting.is_empty() && self.commit_of(saved_on.as_bytes()).await? != self.commit_id().await? {
 			return Err(stale());
@@ -1144,7 +1143,7 @@ impl Repository {
 		let others = written.iter().filter(|path| !is_known(path)).cloned();
 		let in_the_way = self.untracked_under(&others.collect::<Vec<_>>()).await?;
 		if let Some(path) = in_the_way.into_iter().next() {
-			return Err(GitError::UntrackedInTheWay(path));
+			return Err(Failure::UntrackedInTheWay(path));
 		}
 		// and they come back into files that are as the save left them, where git would mix them into what was
 		// committed or staged since
@@ -1197,7 +1196,7 @@ impl Repository {
 				.setting("apply.whitespace", "nowarn")
 				.operand(made)?;
 			let applied = self.written_by_git(apply).await;
-			if let Err(program @ GitError::NamesPrograms(_)) = applied {
+			if let Err(program @ Failure::NamesPrograms(_)) = applied {
 				return Err(program);
 			}
 			match applied {
@@ -1214,7 +1213,7 @@ impl Repository {
 			// git's own command refuses to write over a file that was written since it was judged, and so does this
 			// way, which goes on from that last look
 			if let Some(path) = self.written_since(&written, &glanced) {
-				return Err(GitError::WrittenMeanwhile(path.clone()));
+				return Err(Failure::WrittenMeanwhile(path.clone()));
 			}
 			let tracked = tracked.difference(&standing).cloned().collect();
 			self.restore_files(made, &[made], &kept, &written, &tracked, &seen).await?;
@@ -1258,7 +1257,7 @@ impl Repository {
 		made: &str,
 		copies: &[FileCopy],
 		beside: &BTreeSet<PathBuf>,
-	) -> Result<[BTreeSet<PathBuf>; 2], GitError> {
+	) -> Result<[BTreeSet<PathBuf>; 2], Failure> {
 		let (saved_on, untracked) = (format!("{made}^1"), format!("{made}^3"));
 		let only = ["--diff-filter=a", "--ignore-submodules=all"];
 		let cleared = self.differing_in(saved_on.as_str(), made, &only).await?;
@@ -1290,7 +1289,7 @@ impl Repository {
 			if is_back && self.is_listed(path) {
 				standing.insert(path.clone());
 			} else if now.is_some() && cleared.contains(path) {
-				return Err(GitError::UndoStale(entry.title.clone()));
+				return Err(Failure::UndoStale(entry.title.clone()));
 			}
 		}
 		Ok([standing, as_committed])
@@ -1330,7 +1329,7 @@ mod tests {
 		super::{Stash, StashedFile},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Allowed, Done, GitError, Hooks, Lands, NewPattern, PatternFile, Repository, SignOff},
+			git::{Action, Allowed, Done, Failure, Hooks, Lands, NewPattern, PatternFile, Repository, SignOff},
 			sandbox::{Random, Sandbox, Snapshot},
 			undo::State,
 		},
@@ -1409,7 +1408,7 @@ mod tests {
 		let hidden = sandbox.with_work("hidden");
 		sandbox.git(&hidden, &["update-index", "--assume-unchanged", "other"]);
 		let start = sandbox.snapshot(&hidden);
-		assert_eq!(sandbox.apply(&hidden, Sandbox::save("", false)), Err(GitError::CanNotBeSaved(PathBuf::from("other"))));
+		assert_eq!(sandbox.apply(&hidden, Sandbox::save("", false)), Err(Failure::CanNotBeSaved(PathBuf::from("other"))));
 		assert_eq!(sandbox.snapshot(&hidden), start);
 		assert_eq!(sandbox.stashes(&hidden), []);
 		// a stash that was made in a terminal since is not the one to take back
@@ -1418,7 +1417,7 @@ mod tests {
 		fs::write(since.join("other"), b"later\n").expect("written");
 		sandbox.git(&since, &["stash", "push", "--quiet", "--message=in a terminal"]);
 		let start = sandbox.snapshot(&since);
-		assert_eq!(sandbox.apply(&since, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
+		assert_eq!(sandbox.apply(&since, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&since), start);
 		assert_eq!(sandbox.stashes(&since).len(), 2);
 	}
@@ -1552,7 +1551,7 @@ mod tests {
 		let start = sandbox.everything(&folder);
 		for (name, untracked) in [("changed", false), ("sub/new", true)] {
 			let applied = sandbox.apply(&folder, alone(&stash, name, untracked));
-			assert!(matches!(applied, Err(GitError::Refused(_))), "{name}: {applied:?}");
+			assert!(matches!(applied, Err(Failure::Refused(_))), "{name}: {applied:?}");
 			assert_eq!(sandbox.everything(&folder), start, "{name}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{name}");
 		}
@@ -1576,7 +1575,7 @@ mod tests {
 			fs::write(folder.join(name), b"mine\n").expect("written");
 			let start = sandbox.everything(&folder);
 			let applied = sandbox.apply(&folder, alone(&stash, name, false));
-			assert!(matches!(applied, Err(GitError::Refused(_))), "{name}: {applied:?}");
+			assert!(matches!(applied, Err(Failure::Refused(_))), "{name}: {applied:?}");
 			assert_eq!(sandbox.everything(&folder), start, "{name}");
 			assert_eq!(sandbox.undoable(&folder), undoable, "{name}");
 		}
@@ -1689,7 +1688,7 @@ mod tests {
 			fs::write(folder.join(mine), b"mine\n").expect("written");
 			let start = sandbox.everything(&folder);
 			let applied = sandbox.apply(&folder, Sandbox::applying(sandbox.newest_stash(&folder)));
-			assert!(matches!(applied, Err(GitError::Refused(_))), "{case}: {applied:?}");
+			assert!(matches!(applied, Err(Failure::Refused(_))), "{case}: {applied:?}");
 			assert_eq!(sandbox.everything(&folder), start, "{case}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{case}");
 		}
@@ -1732,7 +1731,7 @@ mod tests {
 		let start = sandbox.everything(&folder);
 		for word in ["HEAD", "stash@{0}", "--index", ""] {
 			let applied = sandbox.apply(&folder, alone(word, "changed", false));
-			assert_eq!(applied, Err(GitError::NoSuchStash), "{word}");
+			assert_eq!(applied, Err(Failure::NoSuchStash), "{word}");
 		}
 		for (name, untracked) in [("nothing", false), ("changed", true)] {
 			let applied = sandbox.apply(&folder, alone(&stash, name, untracked));
@@ -1806,13 +1805,13 @@ mod tests {
 		sandbox.git(&hidden, &["update-index", "--assume-unchanged", "file"]);
 		fs::write(hidden.join("file"), b"nowhere else\n").expect("written");
 		let stash = sandbox.newest_stash(&hidden);
-		assert_eq!(sandbox.apply(&hidden, Sandbox::applying(stash)), Err(GitError::CanNotBeSaved(PathBuf::from("file"))));
+		assert_eq!(sandbox.apply(&hidden, Sandbox::applying(stash)), Err(Failure::CanNotBeSaved(PathBuf::from("file"))));
 		assert_eq!(fs::read(hidden.join("file")).expect("readable"), b"nowhere else\n");
 		// a commit that is no stash, and words that git would read as one
 		let head = sandbox.text(&hidden, &["rev-parse", "HEAD"]);
 		for word in [head.as_str(), "stash@{0}", "HEAD", "--index", ""] {
 			for action in [Sandbox::applying(String::from(word)), Action::DeleteStash(String::from(word))] {
-				assert_eq!(sandbox.apply(&hidden, action), Err(GitError::NoSuchStash), "{word:?}");
+				assert_eq!(sandbox.apply(&hidden, action), Err(Failure::NoSuchStash), "{word:?}");
 			}
 		}
 		assert_eq!(sandbox.stashes(&hidden).len(), 1);
@@ -1887,7 +1886,7 @@ mod tests {
 		fs::write(folder.join("cache/deep"), b"since\n").expect("written");
 		let since = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(undone, Err(GitError::UntrackedInTheWay(PathBuf::from("cache/deep"))));
+		assert_eq!(undone, Err(Failure::UntrackedInTheWay(PathBuf::from("cache/deep"))));
 		assert_eq!(sandbox.snapshot(&folder), since);
 		fs::remove_dir_all(folder.join("cache")).expect("removed");
 		fs::rename(folder.join("kept"), folder.join("cache")).expect("moved");
@@ -1907,7 +1906,7 @@ mod tests {
 		sandbox.committed("repository in the way/inner", &[("mine", b"1\n")]);
 		let stash = sandbox.newest_stash(&folder);
 		let applied = sandbox.apply(&folder, Sandbox::applying(stash));
-		assert!(matches!(applied, Err(GitError::UntrackedInTheWay(_))), "{applied:?}");
+		assert!(matches!(applied, Err(Failure::UntrackedInTheWay(_))), "{applied:?}");
 		assert_eq!(sandbox.text(&folder.join("inner"), &["status", "--porcelain"]), "");
 	}
 
@@ -1928,7 +1927,7 @@ mod tests {
 		fs::write(folder.join("other"), b"2\n").expect("written");
 		let stash = sandbox.newest_stash(&folder);
 		let applied = sandbox.apply(&folder, Sandbox::applying(stash));
-		assert!(matches!(applied, Err(GitError::NamesPrograms(_))), "{applied:?}");
+		assert!(matches!(applied, Err(Failure::NamesPrograms(_))), "{applied:?}");
 		assert!(!ran.exists(), "the program ran");
 	}
 
@@ -1971,7 +1970,7 @@ mod tests {
 		let newest = sandbox.newest_stash(&folder);
 		assert!(matches!(sandbox.apply(&folder, Action::DeleteStash(newest)), Ok(Done::Deleted(_))));
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Drop stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Drop stash"))));
 		assert_eq!(sandbox.stashes(&folder), []);
 	}
 
@@ -2084,7 +2083,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::save("", untracked)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from("file/x"))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from("file/x"))),
 				"untracked {untracked}, ignored {ignored}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start);
@@ -2105,11 +2104,7 @@ mod tests {
 				sandbox.git(&folder, &["commit", "--quiet", "--message=since"]);
 			}
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(
-				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Stash"))),
-				"{since}"
-			);
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))), "{since}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{since}");
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{since}");
 		}
@@ -2143,7 +2138,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from(name))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from(name))),
 				"{name}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{name}");
@@ -2204,7 +2199,7 @@ mod tests {
 			assert!(matches!(sandbox.apply(&folder, Sandbox::save("", false)), Ok(Done::Stashed(_))));
 			fs::write(folder.join("file"), unseen).expect("written");
 			assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "", "{how}");
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))), "{how}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))), "{how}");
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), unseen, "{how}");
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{how}");
 		}
@@ -2633,7 +2628,7 @@ mod tests {
 		assert!(matches!(sandbox.apply(&folder, Sandbox::save("", false)), Ok(Done::Stashed(_))));
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
 	}
@@ -2813,7 +2808,7 @@ mod tests {
 		assert!(applied.is_err(), "{applied:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let deleted = sandbox.apply(&folder, Action::DeleteStash(before[0].commit.clone()));
-		assert!(matches!(deleted, Err(GitError::Refused(_))), "{deleted:?}");
+		assert!(matches!(deleted, Err(Failure::Refused(_))), "{deleted:?}");
 		assert_eq!(sandbox.stashes(&folder), before);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -2895,7 +2890,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let stash = sandbox.newest_stash(&folder);
 		let applied = sandbox.apply(&folder, Sandbox::applying(stash));
-		assert!(matches!(applied, Err(GitError::Refused(_))), "{applied:?}");
+		assert!(matches!(applied, Err(Failure::Refused(_))), "{applied:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -3085,7 +3080,7 @@ mod tests {
 		assert_eq!(listed.len(), 2, "{listed:?}");
 		// nobody can tell which of the two the save made, so it is not taken back, and what was done before it
 		// still is
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))));
 		assert_eq!(sandbox.stashes(&folder), listed);
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Stage file"))));
 	}
@@ -3221,7 +3216,7 @@ mod tests {
 		sandbox.git(&folder, &["config", "include.path", "../shared"]);
 		// the save is made while the program is allowed, and the undo comes when it no longer is
 		let open = |allowed: &[Allowed]| smol::block_on(Repository::open(&folder, Arc::clone(sandbox.runner()), allowed));
-		let Err(GitError::NamesPrograms(allowed)) = open(&[]) else {
+		let Err(Failure::NamesPrograms(allowed)) = open(&[]) else {
 			panic!("the settings name no program");
 		};
 		fs::write(folder.join("other"), b"2\n").expect("written");
@@ -3230,7 +3225,7 @@ mod tests {
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		fs::remove_file(&ran).ok();
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		assert!(!ran.exists(), "the program ran");
 	}
 
@@ -3254,7 +3249,7 @@ mod tests {
 			let stash = sandbox.newest_stash(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::applying(stash)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from("readme"))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from("readme"))),
 				"{case}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}");
@@ -3276,7 +3271,7 @@ mod tests {
 		let stash = sandbox.newest_stash(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Sandbox::applying(stash)),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("readme")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("readme")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -3298,7 +3293,7 @@ mod tests {
 		// to write it again
 		sandbox.git(&folder, &["mv", "README", "readme"]);
 		let saved = sandbox.apply(&folder, Sandbox::save("", false));
-		assert!(matches!(saved, Err(GitError::NamesPrograms(_))), "{saved:?}");
+		assert!(matches!(saved, Err(Failure::NamesPrograms(_))), "{saved:?}");
 		assert!(!ran.exists(), "the program ran");
 		// what the save cleared away is in the stash
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
@@ -3396,7 +3391,7 @@ mod tests {
 			let saved = sandbox.apply(&folder, Sandbox::save("", false));
 			assert!(matches!(saved, Ok(Done::Stashed(_))), "{case}: {saved:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::Refused(_))), "{case}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::Refused(_))), "{case}: {undone:?}");
 			// the stash holds the file as git keeps it, so the bytes that only the app kept are not left behind
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), on_disk, "{case}: {undone:?}");
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{case}");
@@ -3425,7 +3420,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}: {undone:?}");
-			assert_eq!(undone, Err(GitError::UndoStale(String::from("Stash"))), "{case}");
+			assert_eq!(undone, Err(Failure::UndoStale(String::from("Stash"))), "{case}");
 			// the stash is the one place left that holds the work
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{case}");
 		}
@@ -3564,7 +3559,7 @@ mod tests {
 			"if [ \"$1\" = committed ] && grep -q refs/gooey/undo; then echo late > other; fi",
 		);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::Refused(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::Refused(_))), "{undone:?}");
 		// git wrote none of the files, so the app writes none of them either
 		left.files.insert(PathBuf::from("other"), b"late\n mode 100644".to_vec());
 		assert_eq!(sandbox.snapshot(&folder), left, "{undone:?}");
@@ -3739,7 +3734,7 @@ mod tests {
 		assert!(matches!(applied, Ok(Done::AppliedWithConflicts { .. })));
 		let start = sandbox.everything(&folder);
 		let again = sandbox.apply(&folder, Sandbox::applying(stash));
-		assert!(matches!(again, Err(GitError::Refused(_))), "{again:?}");
+		assert!(matches!(again, Err(Failure::Refused(_))), "{again:?}");
 		assert_eq!(sandbox.everything(&folder), start);
 	}
 
@@ -3783,7 +3778,7 @@ mod tests {
 			let left = sandbox.everything(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Apply stash"))),
+				Err(Failure::UndoStale(String::from("Apply stash"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.everything(&folder), left, "{since}");
@@ -3855,7 +3850,7 @@ mod tests {
 			let start = sandbox.everything(&folder);
 			let action = Action::ApplyStash { stash: sandbox.newest_stash(&folder), staged: false, delete: true };
 			let applied = sandbox.apply(&folder, action);
-			assert!(matches!(applied, Err(GitError::Refused(_))), "{case}: {applied:?}");
+			assert!(matches!(applied, Err(Failure::Refused(_))), "{case}: {applied:?}");
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), b"put aside\n");
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Apply stash"))), "{case}");
 			assert_eq!(sandbox.everything(&folder), start, "{case}");
@@ -3872,7 +3867,7 @@ mod tests {
 		assert!(matches!(applied, Ok(Done::Applied(_))), "{applied:?}");
 		fs::write(folder.join("new"), b"nowhere else\n").expect("written");
 		let left = sandbox.everything(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Apply stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Apply stash"))));
 		assert_eq!(sandbox.everything(&folder), left);
 	}
 
@@ -4018,7 +4013,7 @@ mod tests {
 			let folder = sandbox.with_work("halfway");
 			Sandbox::with_a_folder_that_can_not_be_cleared(&folder);
 			let saved = sandbox.apply(&folder, Sandbox::save("", true));
-			assert!(matches!(saved, Err(GitError::Refused(_))), "{saved:?}");
+			assert!(matches!(saved, Err(Failure::Refused(_))), "{saved:?}");
 			Sandbox::unlock(&folder);
 			fs::write(folder.join(edited), b"since\n").expect("written");
 			let left = sandbox.everything(&folder);
@@ -4398,14 +4393,14 @@ mod tests {
 			let runner = Arc::clone(sandbox.runner());
 			smol::block_on(Repository::open(&folder, runner, allowed))
 		};
-		let Err(GitError::NamesPrograms(allowed)) = open(&[]) else {
+		let Err(Failure::NamesPrograms(allowed)) = open(&[]) else {
 			panic!("the settings name no program");
 		};
 		let allowing = open(&[allowed]).expect("a repository");
 		let saved = smol::block_on(allowing.apply(Sandbox::save("", false)));
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		let asked = sandbox.apply(&folder, Action::Undo(None));
-		let Err(GitError::NamesPrograms(allowed)) = asked else {
+		let Err(Failure::NamesPrograms(allowed)) = asked else {
 			panic!("the undo doesn't ask: {asked:?}");
 		};
 		let allowing = open(&[allowed]).expect("a repository");
@@ -4569,8 +4564,8 @@ mod tests {
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
 			undone,
-			Err(GitError::CopiesKept {
-				refusal: Box::new(GitError::UndoInterrupted(String::from("Stash"))),
+			Err(Failure::CopiesKept {
+				refusal: Box::new(Failure::UndoInterrupted(String::from("Stash"))),
 				files: vec![PathBuf::from("page.txt")],
 				copies: vec![PathBuf::from("0")],
 				folder: copies.clone(),
@@ -4622,7 +4617,7 @@ mod tests {
 		fs::write(sandbox.root().join("armed"), b"").expect("written");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(!sandbox.root().join("armed").exists());
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Apply stash"))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Apply stash"))));
 		assert_eq!(sandbox.staged(&folder, "file"), b"solved\n");
 	}
 
@@ -4665,7 +4660,7 @@ mod tests {
 			// what git wrote over is in a copy alone by then, and git names another file alone, so the answer says
 			// which file that is and where its copy is
 			let kept = match &undone {
-				Err(GitError::CopiesKept { refusal, files, copies: names, folder }) if in_the_way => {
+				Err(Failure::CopiesKept { refusal, files, copies: names, folder }) if in_the_way => {
 					assert_eq!(*files, [PathBuf::from("local.env")]);
 					assert_eq!(*folder, copies);
 					let copy = fs::read(folder.join(&names[0])).ok();
@@ -4679,7 +4674,7 @@ mod tests {
 				Err(refusal) if !in_the_way => refusal,
 				_ => panic!("{undone:?}"),
 			};
-			assert!(matches!(kept, GitError::Refused(_)), "{undone:?}");
+			assert!(matches!(kept, Failure::Refused(_)), "{undone:?}");
 			assert_eq!(sandbox.staged(&folder, "file"), b"staged meanwhile\n");
 			// the changes are out of the files by then, and the stash is the one place that holds them
 			assert_eq!(fs::read(folder.join("file")).ok(), Some(b"1\n".to_vec()));
@@ -4689,9 +4684,9 @@ mod tests {
 			// neither the files nor what is staged are as the action left them by now, so it can never be undone, and
 			// the last word about it names the copy once more
 			let again = sandbox.apply(&folder, Action::Undo(None));
-			let stale = GitError::UndoStale(String::from("Apply stash"));
+			let stale = Failure::UndoStale(String::from("Apply stash"));
 			let expected = match in_the_way {
-				true => GitError::CopiesKept {
+				true => Failure::CopiesKept {
 					refusal: Box::new(stale),
 					files: vec![PathBuf::from("local.env")],
 					copies: vec![PathBuf::from("1")],
@@ -4732,8 +4727,8 @@ mod tests {
 			// the file is in a copy alone by then, and the refusal says where
 			let is_named = matches!(
 				&refused,
-				Err(GitError::CopiesKept { refusal, files, folder, .. })
-					if matches!(**refusal, GitError::Refused(_))
+				Err(Failure::CopiesKept { refusal, files, folder, .. })
+					if matches!(**refusal, Failure::Refused(_))
 						&& *files == [PathBuf::from("local.env")]
 						&& *folder == copies
 			);
@@ -4781,7 +4776,7 @@ mod tests {
 		);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(fs::read(folder.join("other")).ok(), Some(b"late\n".to_vec()), "{undone:?}");
-		assert_eq!(undone, Err(GitError::WrittenMeanwhile(PathBuf::from("other"))));
+		assert_eq!(undone, Err(Failure::WrittenMeanwhile(PathBuf::from("other"))));
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Stash"))));
 	}
@@ -4836,7 +4831,7 @@ mod tests {
 			let message = folder.join(".git/MERGE_MSG");
 			symlink("nowhere/at all", &message).expect("the merge is over, and a link is made");
 			let stopped = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(stopped, Err(GitError::FileUnwritable(_))), "{action}: {stopped:?}");
+			assert!(matches!(stopped, Err(Failure::FileUnwritable(_))), "{action}: {stopped:?}");
 			assert!(folder.join(".git/MERGE_HEAD").exists(), "{action}");
 			// the changes are in the files, or out of them, by then, and the stash is listed either way
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{action}: {stopped:?}");
@@ -4864,7 +4859,7 @@ mod tests {
 		let undone = saved.is_ok().then(|| sandbox.apply(&folder, Action::Undo(None)));
 		assert_eq!(fs::read(folder.join("other")).ok(), Some(b"late\n".to_vec()), "{saved:?}, then {undone:?}");
 		// nothing was put aside, so there is nothing to take back
-		assert_eq!(saved, Err(GitError::ChangedSince));
+		assert_eq!(saved, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.stashes(&folder), []);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -4881,7 +4876,7 @@ mod tests {
 		let undone = saved.is_ok().then(|| sandbox.apply(&folder, Action::Undo(None)));
 		assert_eq!(fs::read(folder.join("other")).ok(), Some(b"late\n".to_vec()), "{saved:?}, then {undone:?}");
 		// nothing was put aside, so there is nothing to take back
-		assert_eq!(saved, Err(GitError::ChangedSince));
+		assert_eq!(saved, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.stashes(&folder), []);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		assert_eq!(fs::read(folder.join("new")).ok(), Some(b"not known to git\n".to_vec()));
@@ -4958,7 +4953,7 @@ mod tests {
 		fs::write(folder.join("local.env"), b"nowhere else\n").expect("written");
 		let start = sandbox.everything(&folder);
 		let applied = sandbox.apply(&folder, Sandbox::applying(sandbox.newest_stash(&folder)));
-		assert!(matches!(applied, Err(GitError::Refused(_))), "{applied:?}");
+		assert!(matches!(applied, Err(Failure::Refused(_))), "{applied:?}");
 		let secret = Invocation::git(Effect::Reads, &folder, &["hash-object", "--stdin"]);
 		let secret = sandbox.run(secret.input(b"nowhere else\n".to_vec())).output;
 		let secret = String::from_utf8_lossy(secret.trim_ascii_end()).into_owned();
@@ -5138,8 +5133,8 @@ mod tests {
 				Ok(_) => assert_eq!((&now, stashes), (&start, 0), "{count}"),
 				// how far it came is not written down, so the stash that has the files is mine to apply, and the
 				// refusal names the exact copies where there are some
-				Err(GitError::UndoInterrupted(_)) => assert_eq!(stashes, 1, "{count}"),
-				Err(GitError::CopiesKept { refusal, .. }) if matches!(*refusal, GitError::UndoInterrupted(_)) => {
+				Err(Failure::UndoInterrupted(_)) => assert_eq!(stashes, 1, "{count}"),
+				Err(Failure::CopiesKept { refusal, .. }) if matches!(*refusal, Failure::UndoInterrupted(_)) => {
 					assert_eq!(stashes, 1, "{count}")
 				}
 				refused => panic!("{count}: {refused:?}"),
@@ -5230,7 +5225,7 @@ mod tests {
 		fs::write(folder.join("mine"), "2\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::putting_aside(&["mine"]));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.stashes(&folder), []);
 		fs::write(folder.join("file"), "solved\n").expect("written");
@@ -5265,7 +5260,7 @@ mod tests {
 		assert!(matches!(saved, Ok(Done::Stashed(_))), "{saved:?}");
 		fs::write(folder.join("both"), "mine since\n").expect("written");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(fs::read(folder.join("both")).ok(), Some(b"mine since\n".to_vec()));
 		assert_eq!(sandbox.stashes(&folder).len(), 1);
 	}
@@ -5425,7 +5420,7 @@ mod tests {
 			assert_eq!(sandbox.changes(&folder), [" M other", status]);
 			// git has made its stash by the time it finds no change to take out of the files, and says no then
 			let refused = sandbox.apply(&folder, Sandbox::putting_aside(&[name]));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{name}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{name}: {refused:?}");
 			assert_eq!(sandbox.stashes(&folder).len(), 1, "{name}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{name}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -5631,7 +5626,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::putting_aside(&["name"]));
-			assert_eq!(refused, Err(GitError::UntrackedInTheWay(PathBuf::from("name/two"))), "{on_disk}");
+			assert_eq!(refused, Err(Failure::UntrackedInTheWay(PathBuf::from("name/two"))), "{on_disk}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{on_disk}");
 			assert_eq!(sandbox.stashes(&folder), [], "{on_disk}");
 			assert_eq!(sandbox.text(&folder, &["show", ":name/two"]), "mine");
@@ -5703,14 +5698,14 @@ mod tests {
 		sandbox.apply(&folder, save).expect("a stash");
 		assert!(folder.join("link").symlink_metadata().is_err());
 		sandbox.git(&folder, &["stash", "drop", "--quiet"]);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Stash"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Stash"))));
 	}
 
 	#[test]
 	fn undo_test_save_of_a_new_link_counts_as_undone_only_with_the_link_that_was_saved() {
 		for (leads_to, expected) in [
 			("nowhere", Ok(Done::Undone(String::from("Stash")))),
-			("elsewhere", Err(GitError::UndoStale(String::from("Stash")))),
+			("elsewhere", Err(Failure::UndoStale(String::from("Stash")))),
 		] {
 			let sandbox = Sandbox::new();
 			let folder = sandbox.committed("link", &[("file", b"1\n")]);
@@ -5784,7 +5779,7 @@ mod tests {
 		let left = sandbox.snapshot(&folder);
 		// `x/e/l` leads to the link that is committed now, which is no other spelling of it
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(undone, Err(GitError::UntrackedInTheWay(PathBuf::from("x"))));
+		assert_eq!(undone, Err(Failure::UntrackedInTheWay(PathBuf::from("x"))));
 		// the stash is the only place that says where my own link led
 		assert_eq!(sandbox.snapshot(&folder), left);
 	}
@@ -5805,7 +5800,7 @@ mod tests {
 			Action::ApplyStash { stash: sandbox.text(&folder, &["rev-parse", "refs/stash"]), staged: true, delete: false };
 		// git stages the removal and then stops at the file itself, which has the committed content again
 		let applied = sandbox.apply(&folder, apply);
-		assert!(matches!(applied, Err(GitError::Refused(_))), "{applied:?}");
+		assert!(matches!(applied, Err(Failure::Refused(_))), "{applied:?}");
 		assert_ne!(sandbox.snapshot(&folder), start);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(undone, Ok(Done::Undone(String::from("Apply stash"))));
@@ -5826,7 +5821,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::putting_aside(&["name/deep/one"]));
-			assert_eq!(refused, Err(GitError::UntrackedInTheWay(PathBuf::from("name"))), "{is_staged}");
+			assert_eq!(refused, Err(Failure::UntrackedInTheWay(PathBuf::from("name"))), "{is_staged}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{is_staged}");
 			assert_eq!(sandbox.stashes(&folder), [], "{is_staged}");
 		}
@@ -5858,7 +5853,7 @@ mod tests {
 			assert!(sandbox.apply(&folder, Sandbox::save("", true)).is_ok());
 			sandbox.commit(&folder, "page.txt", "since\n");
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			let Err(GitError::CopiesKept { files, copies, folder: kept, .. }) = &refused else {
+			let Err(Failure::CopiesKept { files, copies, folder: kept, .. }) = &refused else {
 				assert!(!is_named, "{refused:?}");
 				continue;
 			};
@@ -5919,7 +5914,7 @@ mod tests {
 			fs::write(sandbox.root().join("armed"), "").expect("armed");
 			let applied = sandbox.apply(&folder, Action::ApplyStash { stash, staged: name == "indexed", delete: false });
 			assert_eq!(Sandbox::read(&folder, name), "typed\n", "{label}");
-			let expected = (!is_changed).then_some(&GitError::ChangedSince);
+			let expected = (!is_changed).then_some(&Failure::ChangedSince);
 			assert_eq!(applied.as_ref().err(), expected, "{label}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(Sandbox::read(&folder, name), "typed\n", "{label}: {applied:?} {undone:?}");

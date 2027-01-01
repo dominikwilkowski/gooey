@@ -4,8 +4,9 @@ mod verified;
 use {
 	crate::{
 		command::{BinaryError, Invocation, Outcome, RunError, Runner},
-		git::{GitError, Repository, Unreadable, Warnings},
+		git::{Repository, Warnings},
 		query::Query,
+		vcs::{Failure, Unreadable},
 	},
 	serde::{Deserialize, Serialize, de::DeserializeOwned},
 	std::{
@@ -35,7 +36,7 @@ pub enum Unanswered {
 	Restricted,
 	/// more was asked in a minute than github allows
 	TooMany,
-	Failed(GitError),
+	Failed(Failure),
 }
 
 impl Unanswered {
@@ -63,11 +64,11 @@ impl Unanswered {
 	}
 }
 
-impl From<GitError> for Unanswered {
-	fn from(error: GitError) -> Self {
+impl From<Failure> for Unanswered {
+	fn from(error: Failure) -> Self {
 		let outcome = match error {
-			GitError::Run(RunError::Start(ErrorKind::NotFound)) => return Self::Missing,
-			GitError::Refused(outcome) => outcome,
+			Failure::Run(RunError::Start(ErrorKind::NotFound)) => return Self::Missing,
+			Failure::Refused(outcome) => outcome,
 			error => return Self::Failed(error),
 		};
 		let words = String::from_utf8_lossy(&outcome.errors).into_owned();
@@ -82,7 +83,7 @@ impl From<GitError> for Unanswered {
 		} else if words.contains("rate limit") {
 			Self::TooMany
 		} else {
-			Self::Failed(GitError::Refused(outcome))
+			Self::Failed(Failure::Refused(outcome))
 		}
 	}
 }
@@ -369,8 +370,8 @@ impl GitHub {
 	pub async fn check(&self) -> Option<Result<(), Unanswered>> {
 		let failure = match self.runner.answer_in_time(Self::account_question()).await {
 			Ok(outcome) if outcome.succeeded() => return Some(Ok(())),
-			Ok(outcome) => GitError::Refused(outcome),
-			Err(BinaryError::Run(error)) => GitError::Run(error),
+			Ok(outcome) => Failure::Refused(outcome),
+			Err(BinaryError::Run(error)) => Failure::Run(error),
 			Err(_) => return None,
 		};
 		Some(Err(Unanswered::from(failure)))
@@ -415,7 +416,7 @@ impl GitHub {
 	}
 
 	fn unreadable() -> Unanswered {
-		Unanswered::Failed(GitError::Unreadable(Unreadable::Repositories))
+		Unanswered::Failed(Failure::Unreadable(Unreadable::Repositories))
 	}
 
 	async fn ask(&self, asked: Invocation) -> Result<Vec<u8>, Unanswered> {
@@ -429,9 +430,9 @@ mod tests {
 		super::{Account, GitHub, HostedOrder, HostedRepository, Owner, Read, Unanswered},
 		crate::{
 			command::{Effect, RunError},
-			git::GitError,
 			query::Query,
 			sandbox::{Random, Sandbox},
+			vcs::Failure,
 		},
 		std::{
 			fs::{self, Permissions},
@@ -530,7 +531,7 @@ mod tests {
 			"Get \"https://api.github.com/orgs/SAML/repos\": connection refused",
 		] {
 			let failure = Sandbox::new().refused(words);
-			assert!(matches!(failure, Unanswered::Failed(GitError::Refused(_))), "{failure:?}");
+			assert!(matches!(failure, Unanswered::Failed(Failure::Refused(_))), "{failure:?}");
 			assert_eq!(failure.to_string(), words);
 		}
 	}
@@ -566,9 +567,9 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let github = sandbox.github(Some("kill -9 $$"));
 		let killed = smol::block_on(github.repositories(&Owner::Me, HostedOrder::Name, 1));
-		let Err(Unanswered::Failed(GitError::Refused(outcome))) = killed else { panic!("{killed:?}") };
+		let Err(Unanswered::Failed(Failure::Refused(outcome))) = killed else { panic!("{killed:?}") };
 		assert_eq!(outcome.exit, None);
-		assert_eq!(GitError::Refused(outcome).to_string(), "The command was killed before it finished");
+		assert_eq!(Failure::Refused(outcome).to_string(), "The command was killed before it finished");
 
 		let sandbox = Sandbox::new();
 		let github = sandbox.github(Some("true"));
@@ -576,7 +577,7 @@ mod tests {
 		fs::set_permissions(gh, Permissions::from_mode(0o600)).expect("no program anymore");
 		assert_eq!(
 			smol::block_on(github.repositories(&Owner::Me, HostedOrder::Name, 1)),
-			Err(Unanswered::Failed(GitError::Run(RunError::Start(ErrorKind::PermissionDenied))))
+			Err(Unanswered::Failed(Failure::Run(RunError::Start(ErrorKind::PermissionDenied))))
 		);
 	}
 
@@ -676,7 +677,7 @@ mod tests {
 		let unknown = "gh: No commit found for SHA: abc (HTTP 422)";
 		let github = sandbox.github(Some(&format!("echo '{unknown}' >&2; exit 1")));
 		let said = smol::block_on(github.verification("owner/name", "abc"));
-		let Err(Unanswered::Failed(GitError::Refused(outcome))) = said else { panic!("{said:?}") };
+		let Err(Unanswered::Failed(Failure::Refused(outcome))) = said else { panic!("{said:?}") };
 		assert_eq!(outcome.errors, format!("{unknown}\n").into_bytes());
 	}
 
@@ -873,7 +874,7 @@ mod tests {
 		let github = sandbox.github(Some("rm -f log/*; chmod 500 log; echo '[]'"));
 		let unlogged = smol::block_on(github.repositories(&Owner::Me, HostedOrder::Name, 1));
 		fs::set_permissions(sandbox.root().join("log"), Permissions::from_mode(0o700)).expect("writable again for cleanup");
-		assert!(matches!(unlogged, Err(Unanswered::Failed(GitError::Unlogged(_)))), "{unlogged:?}");
+		assert!(matches!(unlogged, Err(Unanswered::Failed(Failure::Unlogged(_)))), "{unlogged:?}");
 	}
 
 	#[test]

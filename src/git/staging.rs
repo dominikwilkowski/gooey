@@ -1,6 +1,6 @@
 use {
 	super::{
-		Applied, Body, Done, Field, FileDiff, GitError, Hunk, IndexEntry, IndexPath, LineId, Repository, Side, StagedPath,
+		Applied, Body, Done, Failure, Field, FileDiff, Hunk, IndexEntry, IndexPath, LineId, Repository, Side, StagedPath,
 		Take, Warnings,
 	},
 	crate::{
@@ -72,12 +72,12 @@ pub struct LastCommit {
 
 impl Repository {
 	/// puts whole files into the index as they are in the working tree, deletions included
-	pub(super) async fn stage(&self, paths: &[impl AsRef<Path>]) -> Result<(), GitError> {
+	pub(super) async fn stage(&self, paths: &[impl AsRef<Path>]) -> Result<(), Failure> {
 		self.change_files("Stage", &Self::STAGE, paths, async { Ok(()) }).await
 	}
 
 	/// stages the whole of a file that git doesn't track, exactly as it was shown, or nothing at all
-	pub(super) async fn stage_untracked(&self, path: &Path, shown: &FileDiff) -> Result<(), GitError> {
+	pub(super) async fn stage_untracked(&self, path: &Path, shown: &FileDiff) -> Result<(), Failure> {
 		let unchanged = self.still_untracked(path, shown);
 		self.change_files("Stage", &Self::STAGE, &[path], unchanged).await
 	}
@@ -86,7 +86,7 @@ impl Repository {
 	pub(super) const STAGE: [&'static str; 4] = ["add", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"];
 
 	/// puts the index entries of whole files back to what the last commit holds
-	pub(super) async fn unstage(&self, paths: &[impl AsRef<Path>]) -> Result<(), GitError> {
+	pub(super) async fn unstage(&self, paths: &[impl AsRef<Path>]) -> Result<(), Failure> {
 		let options = ["reset", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"];
 		self.change_files("Unstage", &options, paths, async { Ok(()) }).await
 	}
@@ -97,8 +97,8 @@ impl Repository {
 		verb: &str,
 		options: &[&'static str],
 		paths: &[impl AsRef<Path>],
-		unchanged: impl Future<Output = Result<(), GitError>>,
-	) -> Result<(), GitError> {
+		unchanged: impl Future<Output = Result<(), Failure>>,
+	) -> Result<(), Failure> {
 		// git takes no paths at all for every path there is, which nobody asked for
 		if paths.is_empty() {
 			return Ok(());
@@ -121,10 +121,10 @@ impl Repository {
 	}
 
 	/// stages only the picked lines of an unstaged diff, exactly as the diff showed them, or nothing at all
-	pub(super) async fn stage_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<Done, GitError> {
+	pub(super) async fn stage_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<Done, Failure> {
 		let (path, hunks) = Self::lines_of(diff)?;
 		self.still_shows(Side::Unstaged, diff).await?;
-		let blobs = diff.blobs.as_ref().ok_or(GitError::OnlyAsAWhole)?;
+		let blobs = diff.blobs.as_ref().ok_or(Failure::OnlyAsAWhole)?;
 		if Self::picks_everything(hunks, picked) {
 			let title = format!("Stage {}", path.display());
 			return match blobs.new {
@@ -139,10 +139,10 @@ impl Repository {
 		}
 		// lines of a file that git doesn't know yet, of a link or of a submodule have no index content to go into
 		let (Some(old), Some(mode)) = (&blobs.old, diff.mode(Side::Unstaged)) else {
-			return Err(GitError::OnlyAsAWhole);
+			return Err(Failure::OnlyAsAWhole);
 		};
 		if mode == IndexEntry::LINK || mode == IndexEntry::SUBMODULE {
-			return Err(GitError::OnlyAsAWhole);
+			return Err(Failure::OnlyAsAWhole);
 		}
 		let applied = Applied::new(hunks, &self.blob(old).await?, picked, Take::Picked)?;
 		let blob = self.store(&applied.content).await?;
@@ -152,7 +152,7 @@ impl Repository {
 	}
 
 	/// takes only the picked lines of a staged diff out of the index again
-	pub(super) async fn unstage_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<(), GitError> {
+	pub(super) async fn unstage_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<(), Failure> {
 		let (path, hunks) = Self::lines_of(diff)?;
 		self.still_shows(Side::Staged, diff).await?;
 		// a file that left the index can't come back on its own, with some of its lines or with all of them, where
@@ -163,16 +163,16 @@ impl Repository {
 			let taken = taken.filter(|other| !other.entries.is_empty());
 			let taken = taken.map(|other| &other.path[..]).collect::<BTreeSet<_>>();
 			if Self::is_in_the_way(path.as_os_str().as_bytes(), &taken) {
-				return Err(GitError::OnlyAsAWhole);
+				return Err(Failure::OnlyAsAWhole);
 			}
 		}
-		let blobs = diff.blobs.as_ref().ok_or(GitError::OnlyAsAWhole)?;
+		let blobs = diff.blobs.as_ref().ok_or(Failure::OnlyAsAWhole)?;
 		if Self::picks_everything(hunks, picked) {
 			return self.unstage(&diff.staged_names()).await;
 		}
-		let mode = diff.mode(Side::Staged).ok_or(GitError::OnlyAsAWhole)?;
+		let mode = diff.mode(Side::Staged).ok_or(Failure::OnlyAsAWhole)?;
 		if mode == IndexEntry::LINK || mode == IndexEntry::SUBMODULE {
-			return Err(GitError::OnlyAsAWhole);
+			return Err(Failure::OnlyAsAWhole);
 		}
 		let content = match &blobs.old {
 			Some(old) => self.blob(old).await?,
@@ -194,7 +194,7 @@ impl Repository {
 	}
 
 	/// records a commit of what is staged, with the message as it was typed
-	pub(super) async fn commit(&self, message: &str, sign_off: SignOff, hooks: Hooks) -> Result<Done, GitError> {
+	pub(super) async fn commit(&self, message: &str, sign_off: SignOff, hooks: Hooks) -> Result<Done, Failure> {
 		// no line of the message is a comment, whatever my own settings say about lines that start with a hash
 		let options = ["commit", "--cleanup=verbatim", "--file=-"];
 		let options = [&options[..], sign_off.options(), hooks.options()].concat();
@@ -222,15 +222,15 @@ impl Repository {
 		sign_off: SignOff,
 		hooks: Hooks,
 		asked: &LastCommit,
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		// a merge or a pick that waits for its end has no last commit of its own to replace yet
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// an amend waits for its turn behind a push or a pull, and a question about it stays open for as long as
 		// i like, so by now another commit can be the last one, or a remote can hold the one that was mine alone
 		if self.last_commit().await?.as_ref() != Some(asked) {
-			return Err(GitError::AmendsAnother);
+			return Err(Failure::AmendsAnother);
 		}
 		let is_edited = message != asked.message;
 		// a message that was not edited stays with git, which has its bytes where the app only has them as text
@@ -252,7 +252,7 @@ impl Repository {
 
 	/// the commit that is checked out, as an amend would replace it: its message, and who else has it already
 	/// nothing before the first commit
-	pub async fn last_commit(&self) -> Result<Option<LastCommit>, GitError> {
+	pub async fn last_commit(&self) -> Result<Option<LastCommit>, Failure> {
 		let State::Head { branch, commit: Some(hash), .. } = self.head().await? else {
 			return Ok(None);
 		};
@@ -265,7 +265,7 @@ impl Repository {
 	}
 
 	/// whose history an amend of a commit rewrites, with the branch that is checked out, named in full
-	async fn rewrite_of(&self, branch: Option<&[u8]>, hash: &str) -> Result<Rewrite, GitError> {
+	async fn rewrite_of(&self, branch: Option<&[u8]>, hash: &str) -> Result<Rewrite, Failure> {
 		// every remote branch that holds the commit, and behind a zero byte what it points at where it is only
 		// the name for the branch that its remote starts from
 		let options = ["for-each-ref", "--format=%(refname)%00%(symref)"];
@@ -308,7 +308,7 @@ impl Repository {
 	}
 
 	/// gives one path exactly this index entry, or none
-	async fn write_entry(&self, title: String, path: &Path, entry: Option<IndexEntry>) -> Result<(), GitError> {
+	async fn write_entry(&self, title: String, path: &Path, entry: Option<IndexEntry>) -> Result<(), Failure> {
 		let path = path.as_os_str().as_bytes();
 		let before = self.staged().await?;
 		// git makes room for an entry by dropping what is staged below its name or in place of one of its folders,
@@ -316,7 +316,7 @@ impl Repository {
 		let others = before.staged().iter().filter(|other| !other.entries.is_empty() && other.path != path);
 		let others = others.map(|other| &other.path[..]).collect::<BTreeSet<_>>();
 		if entry.is_some() && Self::is_in_the_way(path, &others) {
-			return Err(GitError::OnlyAsAWhole);
+			return Err(Failure::OnlyAsAWhole);
 		}
 		let wanted = [IndexPath { path: path.to_vec(), entries: Vec::from_iter(entry) }];
 		self.change(Kind::Staged, title, before, self.write_index(&wanted)).await.map(drop)
@@ -324,31 +324,31 @@ impl Repository {
 
 	/// makes sure that a diff is still what git says about the file, so that nothing is built on a diff that
 	/// the index, the commit or the working file has moved away from
-	pub(super) async fn still_shows(&self, side: Side, diff: &FileDiff) -> Result<(), GitError> {
+	pub(super) async fn still_shows(&self, side: Side, diff: &FileDiff) -> Result<(), Failure> {
 		// asked under every name the diff has, so that git finds a rename or a copy again
 		let names = [&diff.old_path, &diff.new_path].into_iter().flatten();
 		let names = names.map(PathBuf::as_path).collect::<BTreeSet<_>>();
 		let now = self.diff(side, &Vec::from_iter(names)).await?;
-		if now.contains(diff) { Ok(()) } else { Err(GitError::ChangedSince) }
+		if now.contains(diff) { Ok(()) } else { Err(Failure::ChangedSince) }
 	}
 
 	/// makes sure that git still doesn't track a file and that the file still holds what was shown of it
-	async fn still_untracked(&self, path: &Path, shown: &FileDiff) -> Result<(), GitError> {
+	async fn still_untracked(&self, path: &Path, shown: &FileDiff) -> Result<(), Failure> {
 		let tracked = Invocation::git(Effect::Reads, &self.folder, &["ls-files", "-z"]);
 		let tracked = Self::read(&self.runner, tracked.paths([path]), Warnings::SpoilTheAnswer).await?;
 		// a path also stands for everything in a folder of that name
 		let mut tracked = tracked.split(|byte| *byte == 0);
 		let is_tracked = tracked.any(|name| name == path.as_os_str().as_bytes());
-		if !is_tracked && self.untracked_diff(path).await? == *shown { Ok(()) } else { Err(GitError::ChangedSince) }
+		if !is_tracked && self.untracked_diff(path).await? == *shown { Ok(()) } else { Err(Failure::ChangedSince) }
 	}
 
-	pub(super) async fn blob(&self, hash: &str) -> Result<Vec<u8>, GitError> {
+	pub(super) async fn blob(&self, hash: &str) -> Result<Vec<u8>, Failure> {
 		let show = Invocation::git(Effect::Reads, &self.folder, &["cat-file", "blob"]).operand(hash)?;
 		Self::read(&self.runner, show, Warnings::SpoilTheAnswer).await
 	}
 
 	/// writes content into the object store exactly as it is, without the filters a working file would go through
-	pub(super) async fn store(&self, content: &[u8]) -> Result<String, GitError> {
+	pub(super) async fn store(&self, content: &[u8]) -> Result<String, Failure> {
 		let options = ["hash-object", "-w", "--no-filters", "--stdin"];
 		let write = Invocation::git(Effect::Writes, &self.folder, &options).input(content.to_vec());
 		let hash = self.succeed(write).await?.output;
@@ -356,7 +356,7 @@ impl Repository {
 	}
 
 	/// whether a pick or a revert waits, by the name of the mark that git makes for it
-	pub(super) async fn waits(&self, pick: &str) -> Result<bool, GitError> {
+	pub(super) async fn waits(&self, pick: &str) -> Result<bool, Failure> {
 		// git keeps these two where it keeps its references, which is not always a file
 		// asked for by its full name, each is itself and not a branch or a tag that somebody gave its name
 		let options = ["rev-parse", "--verify", "--quiet", "--symbolic-full-name"];
@@ -366,7 +366,7 @@ impl Repository {
 	}
 
 	/// whether the next commit ends a merge, a pick, a revert or a step of a rebase
-	pub(super) async fn concludes_something(&self) -> Result<bool, GitError> {
+	pub(super) async fn concludes_something(&self) -> Result<bool, Failure> {
 		for pick in State::PICKS {
 			if self.waits(pick).await? {
 				return Ok(true);
@@ -381,11 +381,11 @@ impl Repository {
 		Ok(!self.index_paths(&StagedPath::CONFLICTS).await?.is_empty())
 	}
 
-	pub(super) fn lines_of(diff: &FileDiff) -> Result<(&Path, &[Hunk]), GitError> {
+	pub(super) fn lines_of(diff: &FileDiff) -> Result<(&Path, &[Hunk]), Failure> {
 		let path = diff.new_path.as_ref().or(diff.old_path.as_ref());
 		match (path, &diff.body) {
 			(Some(path), Body::Text(hunks)) => Ok((path, hunks)),
-			_ => Err(GitError::OnlyAsAWhole),
+			_ => Err(Failure::OnlyAsAWhole),
 		}
 	}
 
@@ -428,7 +428,7 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, Change, Done, FileDiff, FileState, GitError, Hooks, LastCommit, MergeCommit, PullFrom, Repository,
+				Action, Change, Done, Failure, FileDiff, FileState, Hooks, LastCommit, MergeCommit, PullFrom, Repository,
 				Rewrite, Side, SignOff,
 			},
 			sandbox::{Random, Sandbox},
@@ -667,7 +667,7 @@ mod tests {
 			let some = diff.lines(&[(LineKind::Added, b"2")]);
 			let all = diff.changes();
 			for picked in [some, all] {
-				assert_eq!(smol::block_on(repository.stage_lines(&diff, &picked)), Err(GitError::ChangedSince), "{case}");
+				assert_eq!(smol::block_on(repository.stage_lines(&diff, &picked)), Err(Failure::ChangedSince), "{case}");
 				assert_eq!(sandbox.snapshot(&folder), start, "{case}");
 			}
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{case}");
@@ -701,13 +701,13 @@ mod tests {
 		let repository = sandbox.open(&folder);
 		let start = sandbox.snapshot(&folder);
 		let binary = Sandbox::shown(&repository, Side::Unstaged, "binary");
-		assert_eq!(smol::block_on(repository.stage_lines(&binary, &BTreeSet::new())), Err(GitError::OnlyAsAWhole));
+		assert_eq!(smol::block_on(repository.stage_lines(&binary, &BTreeSet::new())), Err(Failure::OnlyAsAWhole));
 		let link = Sandbox::shown(&repository, Side::Unstaged, "link");
 		let half = link.lines(&[(LineKind::Added, b"elsewhere")]);
-		assert_eq!(smol::block_on(repository.stage_lines(&link, &half)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(smol::block_on(repository.stage_lines(&link, &half)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(
 			smol::block_on(repository.stage_lines(&FileDiff::too_large(), &BTreeSet::new())),
-			Err(GitError::OnlyAsAWhole)
+			Err(Failure::OnlyAsAWhole)
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// both lines of a link are the whole link, and that can be staged
@@ -834,7 +834,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "--all"]);
 		let start = sandbox.snapshot(&folder);
 		for picked in [diff.lines(&[(LineKind::Added, b"2")]), diff.changes()] {
-			assert_eq!(smol::block_on(repository.unstage_lines(&diff, &picked)), Err(GitError::ChangedSince));
+			assert_eq!(smol::block_on(repository.unstage_lines(&diff, &picked)), Err(Failure::ChangedSince));
 		}
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -925,7 +925,7 @@ mod tests {
 		let answer = smol::block_on(repository.commit("Made", SignOff::No, Hooks::Run));
 		let undo = folder.join(".git/gooey/undo");
 		fs::set_permissions(&undo, fs::Permissions::from_mode(0o700)).expect("writable again for cleanup");
-		assert!(matches!(answer, Err(GitError::NotRecorded(_))), "{answer:?}");
+		assert!(matches!(answer, Err(Failure::NotRecorded(_))), "{answer:?}");
 		assert_eq!(sandbox.text(&folder, &["log", "-1", "--format=%s"]), "Made");
 		let shown = answer.expect_err("an error").to_string();
 		assert!(shown.starts_with("The change was made"), "{shown}");
@@ -941,13 +941,13 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		for message in ["", " \n\t\n"] {
 			let refused = smol::block_on(repository.commit(message, SignOff::No, Hooks::Run));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{message:?}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{message:?}: {refused:?}");
 		}
 		// a hook that says no is never skipped
 		let hook = folder.join(".git/hooks/pre-commit");
 		fs::write(&hook, "#!/bin/sh\necho 'no commits today' >&2\nexit 1\n").expect("the hook is written");
 		Sandbox::make_executable(&hook);
-		let Err(GitError::Refused(outcome)) = smol::block_on(repository.commit("Message", SignOff::No, Hooks::Run)) else {
+		let Err(Failure::Refused(outcome)) = smol::block_on(repository.commit("Message", SignOff::No, Hooks::Run)) else {
 			panic!("the hook said no")
 		};
 		assert!(String::from_utf8_lossy(&outcome.errors).contains("no commits today"));
@@ -1021,7 +1021,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&repository, Side::Unstaged, "inner");
 		let half = diff.changes().into_iter().take(1).collect();
-		assert_eq!(smol::block_on(repository.stage_lines(&diff, &half)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(smol::block_on(repository.stage_lines(&diff, &half)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let whole = diff.changes();
 		assert_eq!(smol::block_on(repository.stage_lines(&diff, &whole)), Ok(Done::Quietly));
@@ -1062,7 +1062,7 @@ mod tests {
 		let staged = smol::block_on(repository.diff(Side::Staged, &[Path::new("name")])).expect("a diff");
 		let deletion = staged.iter().find(|file| file.new_path.is_none()).expect("the deleted file");
 		let half = deletion.lines(&[(LineKind::Removed, b"two")]);
-		assert_eq!(smol::block_on(repository.unstage_lines(deletion, &half)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(smol::block_on(repository.unstage_lines(deletion, &half)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// unstaging the name unstages what is below it too, and undo brings all of it back
 		smol::block_on(repository.unstage(&[Path::new("name")])).expect("unstaged");
@@ -1152,7 +1152,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&repository, Side::Unstaged, "file");
 		let picked = diff.lines(&[(LineKind::Added, b"Y")]);
-		assert_eq!(smol::block_on(repository.stage_lines(&diff, &picked)), Err(GitError::Inseparable));
+		assert_eq!(smol::block_on(repository.stage_lines(&diff, &picked)), Err(Failure::Inseparable));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -1197,7 +1197,7 @@ mod tests {
 		let none = LastCommit { hash: String::new(), message: String::new(), rewrite: Rewrite::Local };
 		assert_eq!(
 			sandbox.apply(&unborn, Action::Amend(String::from("first"), SignOff::No, Hooks::Run, none)),
-			Err(GitError::AmendsAnother)
+			Err(Failure::AmendsAnother)
 		);
 		assert_eq!(sandbox.snapshot(&unborn), start);
 		// in the middle of a merge
@@ -1207,20 +1207,20 @@ mod tests {
 			sandbox.apply(&folder, Action::Merge(OsString::from("refs/heads/other"), MergeCommit::WhenNeeded)).is_err()
 		);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.amend(&folder, "amended", SignOff::No), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.amend(&folder, "amended", SignOff::No), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert!(folder.join(".git/MERGE_HEAD").exists());
 		// a hook that turns the commit down
 		let hooked = sandbox.committed("hooked", &[("file", b"1\n")]);
 		Sandbox::with_hook(&hooked, "pre-commit", "exit 1");
 		let start = sandbox.snapshot(&hooked);
-		assert!(matches!(sandbox.amend(&hooked, "amended", SignOff::No), Err(GitError::Refused(_))));
+		assert!(matches!(sandbox.amend(&hooked, "amended", SignOff::No), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&hooked), start);
 		assert_eq!(sandbox.undoable(&hooked), Ok(None));
 		// and an empty message, which git takes for a change of mind
 		let empty = sandbox.committed("empty message", &[("file", b"1\n")]);
 		let start = sandbox.snapshot(&empty);
-		assert!(matches!(sandbox.amend(&empty, "  \n", SignOff::No), Err(GitError::Refused(_))));
+		assert!(matches!(sandbox.amend(&empty, "  \n", SignOff::No), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&empty), start);
 	}
 
@@ -1245,7 +1245,7 @@ mod tests {
 		journal.finish(entry, head(&last)).expect("written");
 		let start = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -1264,7 +1264,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{since}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{since}: {undone:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{since}");
 		}
 	}
@@ -1280,7 +1280,7 @@ mod tests {
 		let lock = folder.join(".git/refs/heads/main.lock");
 		fs::write(&lock, b"").expect("the lock is written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&lock).expect("the lock is removed");
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Amend \u{201c}amended\u{201d}"))));
 		sandbox.git(&folder, &["reflog", "expire", "--expire=now", "--all"]);
@@ -1310,7 +1310,7 @@ mod tests {
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		let start = sandbox.snapshot(&folder);
 		let stale = sandbox.apply(&folder, Action::Undo(None));
-		assert_eq!(stale, Err(GitError::UndoStale(String::from("Amend \u{201c}amended\u{201d}"))));
+		assert_eq!(stale, Err(Failure::UndoStale(String::from("Amend \u{201c}amended\u{201d}"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// the amend is said once to be beyond undoing, and the action before it is next
 		assert_eq!(
@@ -1420,7 +1420,7 @@ mod tests {
 		let refused = sandbox.committed("message refused", &[("file", b"1\n")]);
 		Sandbox::with_hook(&refused, "commit-msg", "exit 1");
 		let start = sandbox.snapshot(&refused);
-		assert!(matches!(sandbox.amend(&refused, "amended", SignOff::No), Err(GitError::Refused(_))));
+		assert!(matches!(sandbox.amend(&refused, "amended", SignOff::No), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&refused), start);
 		assert_eq!(sandbox.undoable(&refused), Ok(None));
 		for (hook, script) in
@@ -1451,7 +1451,7 @@ mod tests {
 		fs::write(folder.join("file"), b"2\n").expect("the file is written");
 		let mut starts = vec![sandbox.snapshot(&folder)];
 		// each amend names the commit that is the last one when its turn comes
-		let steps: [&dyn Fn() -> Result<Done, GitError>; 4] = [
+		let steps: [&dyn Fn() -> Result<Done, Failure>; 4] = [
 			&|| sandbox.apply(&folder, Action::StageAll),
 			&|| sandbox.apply(&folder, Action::Commit(String::from("made"), SignOff::No, Hooks::Run)),
 			&|| sandbox.amend(&folder, "once", SignOff::No),
@@ -1494,7 +1494,7 @@ mod tests {
 		fs::write(folder.join("file"), b"1\n").expect("the file is written");
 		sandbox.git(&folder, &["add", "file"]);
 		let start = sandbox.snapshot(&folder);
-		assert!(matches!(sandbox.amend(&folder, "amended", SignOff::No), Err(GitError::Refused(_))));
+		assert!(matches!(sandbox.amend(&folder, "amended", SignOff::No), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1574,7 +1574,7 @@ mod tests {
 		for picked in [diff.lines(&[(LineKind::Added, b"2")]), diff.changes()] {
 			let answer = smol::block_on(repository.stage_lines(&diff, &picked));
 			assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-			assert_eq!(answer, Err(GitError::ChangedSince));
+			assert_eq!(answer, Err(Failure::ChangedSince));
 		}
 	}
 
@@ -1594,7 +1594,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let answer = smol::block_on(repository.stage_lines(&diff, &diff.changes()));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::ChangedSince));
+		assert_eq!(answer, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -1626,7 +1626,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"three")]);
 		let answer = smol::block_on(repository.unstage_lines(&diff, &picked));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::ChangedSince));
+		assert_eq!(answer, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -1695,7 +1695,7 @@ mod tests {
 		let repository = sandbox.open(&folder);
 		let diff = Sandbox::shown(&repository, Side::Unstaged, "file");
 		let answer = smol::block_on(repository.stage_lines(&diff, &diff.changes()));
-		assert_eq!(answer, Err(GitError::ChangedSince));
+		assert_eq!(answer, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.staged(&folder, "file"), b"one\n");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1712,10 +1712,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "--all"]);
 		fs::write(folder.join("new"), b"seen\n").expect("written");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(
-			sandbox.apply(&folder, Action::StageUntracked(PathBuf::from("new"), shown)),
-			Err(GitError::ChangedSince)
-		);
+		assert_eq!(sandbox.apply(&folder, Action::StageUntracked(PathBuf::from("new"), shown)), Err(Failure::ChangedSince));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.staged(&folder, "new"), b"staged and nowhere else\n");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1735,7 +1732,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let result = sandbox.apply(&folder, Action::StageUntracked(PathBuf::from("new"), shown));
 		assert_eq!(sandbox.snapshot(&folder), start, "{result:?}");
-		assert_eq!(result, Err(GitError::ChangedSince));
+		assert_eq!(result, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -1750,7 +1747,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let result = sandbox.apply(&folder, Action::StageUntracked(PathBuf::from("new"), shown));
 		assert_eq!(sandbox.snapshot(&folder), start, "{result:?}");
-		assert_eq!(result, Err(GitError::ChangedSince));
+		assert_eq!(result, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -1839,7 +1836,7 @@ mod tests {
 		let half = deletion.lines(&[(LineKind::Removed, b"two")]);
 		let answer = sandbox.apply(&folder, Action::UnstageLines(deletion, half));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+		assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 	}
 
 	#[test]
@@ -1868,7 +1865,7 @@ mod tests {
 		let every = deletion.changes();
 		let answer = sandbox.apply(&folder, Action::UnstageLines(deletion, every));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+		assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 	}
 
 	#[test]
@@ -1908,7 +1905,7 @@ mod tests {
 		let every = deletion.changes();
 		let answer = sandbox.apply(&folder, Action::UnstageLines(deletion, every));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+		assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 	}
 
 	#[test]
@@ -1926,7 +1923,7 @@ mod tests {
 		let every = deletion.changes();
 		let answer = sandbox.apply(&folder, Action::UnstageLines(deletion, every));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+		assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 	}
 
 	#[test]
@@ -1947,7 +1944,7 @@ mod tests {
 		let every = deletion.changes();
 		let answer = sandbox.apply(&folder, Action::UnstageLines(deletion, every));
 		assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-		assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+		assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 	}
 
 	impl Sandbox {
@@ -1966,7 +1963,7 @@ mod tests {
 		}
 
 		/// an amend of the commit that is the last one now, named as the commit area names it after its look
-		fn amend(&self, folder: &Path, message: &str, sign_off: SignOff) -> Result<Done, GitError> {
+		fn amend(&self, folder: &Path, message: &str, sign_off: SignOff) -> Result<Done, Failure> {
 			let last = self.last_commit(folder).expect("a commit to amend");
 			self.apply(folder, Action::Amend(String::from(message), sign_off, Hooks::Run, last))
 		}
@@ -2020,7 +2017,7 @@ mod tests {
 			unverified.collect::<Vec<_>>()
 		};
 		let refused = sandbox.apply(&folder, commit(Hooks::Run));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let committed = sandbox.apply(&folder, commit(Hooks::Skipped));
 		assert!(matches!(committed, Ok(Done::Committed(_))), "{committed:?}");
@@ -2039,7 +2036,7 @@ mod tests {
 			Action::Amend(String::from("Amended past them"), SignOff::No, hooks, last)
 		};
 		let refused = sandbox.apply(&folder, amend(Hooks::Run));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD"]), old);
 		let amended = sandbox.apply(&folder, amend(Hooks::Skipped));
 		assert!(matches!(amended, Ok(Done::Amended(_))), "{amended:?}");
@@ -2049,7 +2046,7 @@ mod tests {
 		fs::write(folder.join("file"), "3\n").expect("the file is written");
 		sandbox.git(&folder, &["add", "file"]);
 		let refused = sandbox.apply(&folder, commit(Hooks::Run));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.last_message(&folder), "Amended past them");
 	}
 
@@ -2088,7 +2085,7 @@ mod tests {
 			sandbox.apply(&folder, amend)
 		};
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(amend(asked.clone()), Err(GitError::AmendsAnother));
+		assert_eq!(amend(asked.clone()), Err(Failure::AmendsAnother));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD", "origin/main"]), format!("{0}\n{0}", asked.hash));
 		// asked about anew it is a commit of a main branch, and named as that it is replaced
@@ -2113,7 +2110,7 @@ mod tests {
 		assert_eq!(parents.split(' ').count(), 2, "a merge of both");
 		let start = sandbox.snapshot(&folder);
 		let amend = Action::Amend(String::from("mine, reworded"), SignOff::No, Hooks::Run, asked);
-		assert_eq!(sandbox.apply(&folder, amend), Err(GitError::AmendsAnother));
+		assert_eq!(sandbox.apply(&folder, amend), Err(Failure::AmendsAnother));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.text(&folder, &["log", "-1", "--format=%P"]), parents);
 		// the pull is still the newest thing to take back
@@ -2131,7 +2128,7 @@ mod tests {
 		sandbox.git(&folder, &["add", "file"]);
 		let start = sandbox.snapshot(&folder);
 		let amend = Action::Amend(String::from("reworded"), SignOff::No, Hooks::Run, asked);
-		assert_eq!(sandbox.apply(&folder, amend), Err(GitError::AmendsAnother));
+		assert_eq!(sandbox.apply(&folder, amend), Err(Failure::AmendsAnother));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}

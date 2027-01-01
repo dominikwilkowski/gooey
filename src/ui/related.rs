@@ -6,8 +6,8 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::{Action, GitError, Repository, Submodule, SubmoduleState, Worktree},
-		vcs::Commit,
+		git::{Action, Repository, Submodule, SubmoduleState, Worktree},
+		vcs::{Commit, Failure},
 	},
 	gpui::{AppContext, Context, Entity, WeakEntity},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -107,7 +107,7 @@ impl RelatedRow {
 						}
 						(IconName::Pencil, inside)
 					}
-					SubmoduleState::CanNotBeRead(GitError::NamesPrograms(_)) => (
+					SubmoduleState::CanNotBeRead(Failure::NamesPrograms(_)) => (
 						IconName::TriangleAlert,
 						words("Its Git settings name programs for Git to run, and you haven't allowed them yet. Open it to decide"),
 					),
@@ -147,7 +147,7 @@ impl RelatedRow {
 				SubmoduleState::NotInitialized
 					| SubmoduleState::MissingFromDisk
 					| SubmoduleState::InConflict { is_cloned: false }
-					| SubmoduleState::CanNotBeRead(GitError::WorkingTreeElsewhere)
+					| SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere)
 			),
 		}
 	}
@@ -248,7 +248,7 @@ pub struct Related {
 	session: Entity<Session>,
 	rows: Vec<RelatedRow>,
 	/// why they could not be read, which must not look like a repository without any
-	pub failure: Option<GitError>,
+	pub failure: Option<Failure>,
 	/// the row that has the keys of the sidebar, by its folder
 	pub picked: Option<PathBuf>,
 	/// the changes that were asked for from a row, by their numbers, with the folder of the row

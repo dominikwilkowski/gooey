@@ -1,9 +1,6 @@
 use {
 	super::{open_menu::OpenMenu, own_settings::OwnSettingsChanged},
-	crate::{
-		git::GitError,
-		vcs::{Repository, Signature},
-	},
+	crate::vcs::{Failure, Repository, Signature},
 	gpui::{
 		App, AppContext, Context, Entity, Hsla, IntoElement, ParentElement, Role, SharedString, Styled, Task, div,
 		prelude::*,
@@ -21,7 +18,7 @@ struct Reason {
 }
 
 /// what git said about the commits that it was asked about, each by its hash
-type Checked = Result<Vec<(String, Signature)>, GitError>;
+type Checked = Result<Vec<(String, Signature)>, Failure>;
 
 /// what the signatures of the commits in one repository are worth, until the allowed signers change
 /// each open repository has its own, because another one can have other words under the same hash

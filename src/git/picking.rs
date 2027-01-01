@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Done, GitError, Repository},
+	super::{Commit, Done, Failure, Repository},
 	crate::{
 		command::{Effect, Invocation},
 		undo::{JournalError, Kind, Own, State},
@@ -26,7 +26,7 @@ pub(super) enum Replay {
 
 impl Repository {
 	/// applies the changes of some commits on top of what is checked out, in the order given
-	pub(super) async fn cherry_pick(&self, commits: &[OsString], lands: Lands) -> Result<Done, GitError> {
+	pub(super) async fn cherry_pick(&self, commits: &[OsString], lands: Lands) -> Result<Done, Failure> {
 		let title = match commits {
 			[_] => String::from("Cherry-pick 1 commit"),
 			_ => format!("Cherry-pick {} commits", commits.len()),
@@ -36,7 +36,7 @@ impl Repository {
 	}
 
 	/// takes the changes of a commit back with changes that do the opposite
-	pub(super) async fn revert(&self, commit: &OsStr, lands: Lands) -> Result<Done, GitError> {
+	pub(super) async fn revert(&self, commit: &OsStr, lands: Lands) -> Result<Done, Failure> {
 		// git shortens hashes for people, and a part of what it was given is enough to tell the entries apart
 		let title = format!("Revert {}", Commit::short(&commit.to_string_lossy()));
 		let had_a_list = self.has("sequencer")?;
@@ -70,10 +70,10 @@ impl Repository {
 		title: String,
 		commits: &[OsString],
 		lands: Lands,
-	) -> Result<Option<u64>, GitError> {
+	) -> Result<Option<u64>, Failure> {
 		// a merge or a pick that waits for its end would get these changes mixed into it, or lose its place
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		let options: &[&'static str] = match way {
 			// a commit whose change is here already is left out, and one that never held a change is taken as it
@@ -92,7 +92,7 @@ impl Repository {
 			hashes.push(self.resolved(commit).await?);
 		}
 		let State::Head { commit, index, .. } = self.checked_out().await? else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// before the first commit, what is checked out is the tree without files
 		let head = match &commit {
@@ -108,7 +108,7 @@ impl Repository {
 		// way back that keeps what was staged
 		let (trees, stops) = self.trial_replay(way, &hashes, &start).await?;
 		if stops && start != head {
-			return Err(GitError::ConflictWithStaged);
+			return Err(Failure::ConflictWithStaged);
 		}
 		let trees = trees.iter().map(String::as_str).collect::<Vec<_>>();
 		let mut replay = Invocation::git(Effect::Writes, &self.folder, &[options, without_commit].concat());
@@ -150,7 +150,7 @@ impl Repository {
 		way: Replay,
 		hashes: &[String],
 		start: &str,
-	) -> Result<(Vec<String>, bool), GitError> {
+	) -> Result<(Vec<String>, bool), Failure> {
 		let empty = self.empty_tree().await?;
 		let mut trees = Vec::<String>::with_capacity(hashes.len());
 		let mut stops = false;
@@ -182,7 +182,7 @@ mod tests {
 		super::Lands,
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, Hooks, SignOff, Undoable},
+			git::{Action, Done, Failure, Hooks, SignOff, Undoable},
 			sandbox::Sandbox,
 		},
 		std::{
@@ -278,7 +278,7 @@ mod tests {
 		let two = vec![commits[0].clone(), commits[3].clone()];
 		assert!(sandbox.apply(&folder, Action::CherryPick(two, Lands::Committed)).is_err());
 		assert_eq!(sandbox.messages(&folder), "add first\ncommit\nstart");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.messages(&folder), "add first\ncommit\nstart");
 		// aborted in a terminal, everything is as before, which counts as undone, and nothing is left that an undo
 		// could take back wrongly
@@ -323,7 +323,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let both = vec![commits[3].clone(), commits[1].clone()];
 		let picked = sandbox.apply(&folder, Action::CherryPick(both, Lands::Committed));
-		assert!(matches!(picked, Err(GitError::Refused(_))), "{picked:?}");
+		assert!(matches!(picked, Err(Failure::Refused(_))), "{picked:?}");
 		sandbox.git(&folder, &abort);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
@@ -439,7 +439,7 @@ mod tests {
 		fs::remove_file(&words).expect("the words of the pick are there");
 		fs::create_dir(&words).expect("a new folder");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::FileUnwritable(_))), "{done:?} {undone:?}");
+		assert!(matches!(undone, Err(Failure::FileUnwritable(_))), "{done:?} {undone:?}");
 		// everything else is back by now, as after a kill right before the end, and only the words are left
 		fs::remove_dir(&words).expect("removed");
 		fs::write(&words, "add first\n").expect("written");
@@ -518,11 +518,11 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		for lands in [Lands::Committed, Lands::Staged] {
 			let refused = sandbox.apply(&folder, Action::CherryPick(vec![merge.clone()], lands));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start);
 			assert!(!folder.join(".git/CHERRY_PICK_HEAD").exists());
 			let refused = sandbox.apply(&folder, Action::Revert(merge.clone(), lands));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start);
 			assert!(!folder.join(".git/REVERT_HEAD").exists());
 		}
@@ -585,9 +585,9 @@ mod tests {
 			let stopped = marks();
 			for lands in [Lands::Committed, Lands::Staged] {
 				let reverted = sandbox.apply(&folder, Action::Revert(mine.clone(), lands));
-				assert_eq!(reverted, Err(GitError::OperationInProgress), "{waiting} {lands:?}");
+				assert_eq!(reverted, Err(Failure::OperationInProgress), "{waiting} {lands:?}");
 				let picked = sandbox.apply(&folder, Action::CherryPick(vec![commits[0].clone()], lands));
-				assert_eq!(picked, Err(GitError::OperationInProgress), "{waiting} {lands:?}");
+				assert_eq!(picked, Err(Failure::OperationInProgress), "{waiting} {lands:?}");
 				assert_eq!(marks(), stopped, "{waiting} {lands:?}");
 			}
 		}
@@ -647,7 +647,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let picked = sandbox.apply(&folder, Action::CherryPick(commits.clone(), Lands::Committed));
 		// git's own word about why not, but never a quiet part of them called done
-		assert!(matches!(picked, Err(GitError::Refused(_))), "{picked:?}");
+		assert!(matches!(picked, Err(Failure::Refused(_))), "{picked:?}");
 		// git stops where it can't write the file, which is after the commit before it, and waits there
 		assert_eq!(sandbox.messages(&folder), "add first\nstart");
 		let stopped = sandbox.snapshot(&folder);
@@ -671,7 +671,7 @@ mod tests {
 		let merge = OsString::from(sandbox.text(&folder, &["rev-parse", "HEAD"]));
 		sandbox.git(&folder, &["checkout", "--quiet", "-b", "elsewhere", "HEAD~1"]);
 		let refused = sandbox.apply(&folder, Action::Revert(merge, Lands::Staged));
-		let Err(GitError::Refused(refusal)) = &refused else { panic!("git reverts no merge: {refused:?}") };
+		let Err(Failure::Refused(refusal)) = &refused else { panic!("git reverts no merge: {refused:?}") };
 		let said = String::from_utf8_lossy(&refusal.errors);
 		assert!(said.contains("is a merge"), "{said}");
 		assert!(!said.contains("fatal: no"), "{said}");
@@ -746,7 +746,7 @@ mod tests {
 		sandbox.commit(&folder, "file", "3\n");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Revert(second, Lands::Staged));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(folder.join(".git/REVERT_HEAD").exists());
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		sandbox.git(&folder, &["revert", "--abort"]);
@@ -778,7 +778,7 @@ mod tests {
 				_ => Action::Revert(OsString::from("HEAD"), Lands::Staged),
 			};
 			// it is seen before anything moves, because git has no way back from there that keeps what was staged
-			assert_eq!(sandbox.apply(&folder, action), Err(GitError::ConflictWithStaged), "{way}");
+			assert_eq!(sandbox.apply(&folder, action), Err(Failure::ConflictWithStaged), "{way}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{way}");
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo), "{way}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{way}");
@@ -879,7 +879,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let (folder, theirs) = sandbox.with_a_conflict_to_pick();
 		let stopped = sandbox.apply(&folder, Action::CherryPick(vec![theirs], Lands::Staged));
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		// the conflict is in the file for me to solve, and nothing of it can be undone
 		let file = fs::read(folder.join("file")).expect("readable");
 		assert!(file.starts_with(b"<<<<<<<"), "{:?}", String::from_utf8_lossy(&file));
@@ -985,7 +985,7 @@ mod tests {
 		for lands in [Lands::Committed, Lands::Staged] {
 			assert_eq!(
 				sandbox.apply(&folder, Action::CherryPick(vec![other.clone()], lands)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from("inner/.git"))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from("inner/.git"))),
 				"{lands:?}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{lands:?}");
@@ -1000,7 +1000,7 @@ mod tests {
 		for lands in [Lands::Committed, Lands::Staged] {
 			assert_eq!(
 				sandbox.apply(&folder, Action::Revert(OsString::from("HEAD"), lands)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from("inner/.git"))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from("inner/.git"))),
 				"{lands:?}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{lands:?}");
@@ -1020,7 +1020,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::HiddenInTheWay(PathBuf::from("file"))),
+				Err(Failure::HiddenInTheWay(PathBuf::from("file"))),
 				"{lands:?}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{lands:?}");
@@ -1051,7 +1051,7 @@ mod tests {
 				"{lands:?}: {picked:?}"
 			);
 			// and nothing is picked, with git's own words for the reason
-			let Err(GitError::Refused(refusal)) = &picked else {
+			let Err(Failure::Refused(refusal)) = &picked else {
 				panic!("{lands:?}: nobody knows what the pick writes: {picked:?}")
 			};
 			assert_eq!(String::from_utf8_lossy(&refusal.errors), "fatal: no\n", "{lands:?}");
@@ -1134,7 +1134,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let pick = Action::CherryPick(vec![OsString::from("other")], Lands::Staged);
 		let stopped = sandbox.apply(&folder, pick);
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_eq!(sandbox.staged(&folder, "file"), b"both\n");
 		let title = String::from("Cherry-pick 1 commit");
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(title.clone())));
@@ -1156,7 +1156,7 @@ mod tests {
 		);
 		let pick = Action::CherryPick(vec![OsString::from("other")], Lands::Staged);
 		let stopped = sandbox.apply(&folder, pick);
-		assert!(matches!(stopped, Err(GitError::Refused(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::Refused(_))), "{stopped:?}");
 		assert_eq!(sandbox.staged(&folder, "mine"), b"nowhere else\n");
 		let title = String::from("Cherry-pick 1 commit");
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(title.clone())));
@@ -1206,7 +1206,7 @@ mod tests {
 		Sandbox::with_hook(&folder, "post-index-change", "git diff --cached --quiet && exit 0\nrm \"$0\"\ngit add --all");
 		let pick = Action::CherryPick(vec![commits[0].clone()], Lands::Staged);
 		let failed = sandbox.apply(&folder, pick);
-		assert!(matches!(failed, Err(GitError::Refused(_))), "{failed:?}");
+		assert!(matches!(failed, Err(Failure::Refused(_))), "{failed:?}");
 		assert_eq!(sandbox.staged(&folder, "mine"), b"nowhere else\n");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Cherry-pick 1 commit"))));
 		assert_eq!(sandbox.snapshot(&folder).files, start.files);
@@ -1226,7 +1226,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let commits = ["refs/tags/one", "refs/heads/other"].map(OsString::from);
 		let picked = sandbox.apply(&folder, Action::CherryPick(commits.to_vec(), Lands::Staged));
-		assert!(matches!(picked, Err(GitError::Refused(_))), "{picked:?}");
+		assert!(matches!(picked, Err(Failure::Refused(_))), "{picked:?}");
 		assert_eq!(sandbox.staged(&folder, "file"), b"2\n");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");

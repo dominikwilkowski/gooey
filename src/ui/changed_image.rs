@@ -6,10 +6,7 @@ use {
 		message_images::{MessageImages, Undrawn},
 		open_menu::ContextMenu,
 	},
-	crate::{
-		git::GitError,
-		vcs::{Body, FileDiff, Repository, Version, VersionContent, Versions},
-	},
+	crate::vcs::{Body, Failure, FileDiff, Repository, Version, VersionContent, Versions},
 	gpui::{
 		AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Image, ImageFormat, ParentElement, Pixels, RenderImage,
 		SharedString, Stateful, Styled, SvgRenderer, Window, checkerboard, div, img, prelude::*, px,
@@ -62,7 +59,7 @@ enum Unseen {
 	Undrawn(Undrawn),
 	/// larger than any file that is read, so nobody knows what it holds
 	Unread,
-	Failed(GitError),
+	Failed(Failure),
 }
 
 impl From<&Unseen> for SharedString {
@@ -159,7 +156,7 @@ impl Side {
 	const WIDTH: Pixels = px(180.);
 
 	async fn of(
-		content: Result<VersionContent, GitError>,
+		content: Result<VersionContent, Failure>,
 		is_named: bool,
 		repository: &Repository,
 		renderer: SvgRenderer,

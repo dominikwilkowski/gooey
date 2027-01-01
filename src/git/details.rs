@@ -1,5 +1,5 @@
 use {
-	super::{Details, Field, FileDiff, GitError, Person, Repository, Unreadable, Warnings},
+	super::{Details, Failure, Field, FileDiff, Person, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
 	std::{
 		ffi::{OsStr, OsString},
@@ -45,17 +45,17 @@ impl Details {
 }
 
 impl Repository {
-	pub async fn details(&self, commit: &OsStr) -> Result<Details, GitError> {
+	pub async fn details(&self, commit: &OsStr) -> Result<Details, Failure> {
 		// asked for by its hash, so that a tag is shown as the commit it points at and a word which stands for
 		// several commits shows none of them
 		let commit = self.resolved(commit).await?;
 		let show = Invocation::git(Effect::Reads, &self.folder, &Details::SHOW).operand(commit)?;
 		let output = Self::read(&self.runner, show, Warnings::SpoilTheAnswer).await?;
-		Details::parse(&output).ok_or(GitError::Unreadable(Unreadable::Commit))
+		Details::parse(&output).ok_or(Failure::Unreadable(Unreadable::Commit))
 	}
 
 	/// what a commit changed in the given files, or in every file when none is given
-	pub async fn changes_of(&self, commit: &OsStr, paths: &[&Path]) -> Result<Vec<FileDiff>, GitError> {
+	pub async fn changes_of(&self, commit: &OsStr, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
 		// a diff is where git runs content filters
 		self.check_programs().await?;
 		let options = [&Details::CHANGES[..], &FileDiff::OPTIONS[1..]].concat();
@@ -74,7 +74,7 @@ mod tests {
 		super::Details,
 		crate::{
 			command::{Effect, Invocation},
-			git::{Body, GitError},
+			git::{Body, Failure},
 			sandbox::{Random, Sandbox},
 		},
 		std::{
@@ -86,7 +86,7 @@ mod tests {
 	};
 
 	impl Sandbox {
-		fn details(&self, folder: &Path, commit: &str) -> Result<Details, GitError> {
+		fn details(&self, folder: &Path, commit: &str) -> Result<Details, Failure> {
 			smol::block_on(self.open(folder).details(&OsString::from(commit)))
 		}
 

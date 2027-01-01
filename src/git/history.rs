@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Field, GitError, Repository, Search, Unreadable, Waiting, Warnings},
+	super::{Commit, Failure, Field, Repository, Search, Unreadable, Waiting, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
@@ -84,19 +84,19 @@ impl Repository {
 
 	/// a part of the history, newest first and children before their parents
 	/// the list is read in parts, because a long history is large and most of it is never looked at
-	pub async fn history(&self, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	pub async fn history(&self, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		self.leading_to(Commit::EVERYTHING, skip, count).await
 	}
 
 	/// a part of the history that leads to some branches or tags alone, each named in full, where a name that is
 	/// gone leads nowhere
-	pub async fn history_of(&self, names: &[&OsStr], skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	pub async fn history_of(&self, names: &[&OsStr], skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let named = names.iter().map(|name| name.as_bytes());
 		let named = named.collect::<Vec<_>>().join(&b'\n');
 		self.leading_to(&named, skip, count).await
 	}
 
-	async fn leading_to(&self, named: &[u8], skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn leading_to(&self, named: &[u8], skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let log = Invocation::git(Effect::Reads, &self.folder, &Commit::LIST)
 			.option("--skip", skip.to_string())
 			.option("--max-count", count.to_string());
@@ -107,7 +107,7 @@ impl Repository {
 	/// they are looked up for the first part of a list, and every part after it starts from the same ones: a
 	/// commit that is made between two parts would otherwise push the rows down and show one twice, and a branch
 	/// that is deleted would take rows away
-	async fn starts(&self, named: &[u8], skip: usize) -> Result<Vec<u8>, GitError> {
+	async fn starts(&self, named: &[u8], skip: usize) -> Result<Vec<u8>, Failure> {
 		// a lock that another thread died with still holds what that thread wrote last
 		let known = || self.starts.lock().unwrap_or_else(PoisonError::into_inner);
 		if skip > 0 {
@@ -125,7 +125,7 @@ impl Repository {
 	}
 
 	/// the commits that a log lists from where a list starts
-	async fn listed_from(&self, named: &[u8], skip: usize, log: Invocation) -> Result<Vec<Commit>, GitError> {
+	async fn listed_from(&self, named: &[u8], skip: usize, log: Invocation) -> Result<Vec<Commit>, Failure> {
 		let starts = self.starts(named, skip).await?;
 		// without a commit to start from, git would start from what is checked out
 		if starts.is_empty() {
@@ -136,7 +136,7 @@ impl Repository {
 
 	/// a part of the commits whose hash begins with these digits, in the order of the history
 	/// they are looked for among all that the repository holds, also where no branch leads to them anymore
-	pub async fn beginning_with(&self, digits: &str, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	pub async fn beginning_with(&self, digits: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let can_begin_a_hash =
 			(Commit::FEWEST_DIGITS..=Commit::MOST_DIGITS).contains(&digits.len()) && Field::hash(digits.as_bytes()).is_some();
 		if !can_begin_a_hash {
@@ -163,7 +163,7 @@ impl Repository {
 	}
 
 	/// a part of the commits that a search finds, in the order of the history
-	pub async fn search(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	pub async fn search(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match search {
 			Search::File(path) => self.followed(path, skip, count).await,
 			Search::Path(words) => self.changing(words, skip, count).await,
@@ -173,14 +173,14 @@ impl Repository {
 
 	/// a part of the commits that come near a search, for one that finds nothing: the longer words may have a typo, and
 	/// a file also counts with the letters in their order
-	pub async fn similar(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	pub async fn similar(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match search {
 			Search::File(_) => Ok(Vec::new()),
 			Search::Path(words) => self.changing_similar(words, skip, count).await,
 			Search::Message(_) | Search::Author(_) | Search::Committer(_) => {
 				match self.saying(search, true, skip, count).await {
 					// a git that was built without perl patterns refuses them, and the search itself was answered before
-					Err(GitError::Refused(_)) if skip == 0 => Ok(Vec::new()),
+					Err(Failure::Refused(_)) if skip == 0 => Ok(Vec::new()),
 					found => found,
 				}
 			}
@@ -188,7 +188,7 @@ impl Repository {
 	}
 
 	/// a part of the commits with some words in the message or in the name of a person
-	async fn saying(&self, search: &Search, forgives: bool, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn saying(&self, search: &Search, forgives: bool, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let (option, words) = match search {
 			Search::Message(words) => ("--grep", words),
 			Search::Author(words) => ("--author", words),
@@ -223,7 +223,7 @@ impl Repository {
 
 	/// a part of the commits that changed a file with some words in its path
 	/// a merge is one of them where it has such a file unlike one of its sides
-	async fn changing(&self, words: &str, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn changing(&self, words: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		// asked in a way that is no failure in the activity log where the words are no file, which is most of the time
 		// and asked for every part, because a list keeps nothing about its search: a file of exactly this name
 		// that comes or goes between two parts mixes the two lists, until the refresh that such a change brings
@@ -261,7 +261,7 @@ impl Repository {
 
 	/// a part of the commits that changed one of the files whose paths come near some words
 	/// only the files that git tracks now are known by name, so one that is gone is found by a part of its path alone
-	async fn changing_similar(&self, words: &str, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn changing_similar(&self, words: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let files = self.files_of(None).await?;
 		let names = files.iter().map(|file| file.to_string_lossy());
 		let names = names.collect::<Vec<_>>();
@@ -282,7 +282,7 @@ impl Repository {
 	/// a part of the commits of what is checked out that changed one file
 	/// a merge is asked for what it changed beyond joining its sides, which git finds by merging them again, with
 	/// the programs that the repository names for merging
-	async fn followed(&self, path: &Path, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn followed(&self, path: &Path, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		self.check_programs().await?;
 		let checked_out = self.starts(Commit::CHECKED_OUT, skip).await?;
 		// a branch without a commit has no history, and git would refuse to list one
@@ -301,7 +301,7 @@ impl Repository {
 		let mut changed = None::<HashSet<String>>;
 		let commits = loop {
 			let mut output = read("--diff-merges=remerge", asked).await;
-			if matches!(output, Err(GitError::Refused(_) | GitError::Warned(_))) {
+			if matches!(output, Err(Failure::Refused(_) | Failure::Warned(_))) {
 				// git counts a merge it could not do again, and stops at one whose files are missing, so only
 				// whole lists are the same for every part that is cut out of them
 				asked = Self::EVERY_COMMIT;
@@ -311,7 +311,7 @@ impl Repository {
 				// merging again writes into the repository and reads every version of the file, which a disk that
 				// can't be written or a clone without all files doesn't allow, and then the history is shown
 				// without the merges that git didn't get to instead of not at all
-				Err(GitError::Refused(outcome) | GitError::Warned(outcome)) => {
+				Err(Failure::Refused(outcome) | Failure::Warned(outcome)) => {
 					let mut listed = Self::listed_in(&outcome.output)?;
 					let known = listed.iter().map(|commit| commit.hash.clone());
 					let known = known.collect::<HashSet<_>>();
@@ -349,13 +349,13 @@ impl Repository {
 	/// rename, where following loses the other commits too
 	/// listed by mistake can be one that changed another file of this name, when a merge of two sides gave the file
 	/// its name of today
-	async fn changed_by_merges(&self, path: &Path, checked_out: &[u8]) -> Result<HashSet<String>, GitError> {
+	async fn changed_by_merges(&self, path: &Path, checked_out: &[u8]) -> Result<HashSet<String>, Failure> {
 		let merges = ["--diff-merges=combined", "--name-only", "--format=%x00%H"];
 		let merges = self.follow(path, &merges, checked_out);
 		let mut found = match Self::read(&self.runner, merges, Warnings::SpoilTheAnswer).await {
 			// this can need a file that a clone without all files doesn't have
-			Err(GitError::Refused(_) | GitError::Warned(_)) => HashSet::new(),
-			output => Commit::with_names(&output?).ok_or(GitError::Unreadable(Unreadable::History))?,
+			Err(Failure::Refused(_) | Failure::Warned(_)) => HashSet::new(),
+			output => Commit::with_names(&output?).ok_or(Failure::Unreadable(Unreadable::History))?,
 		};
 		let under_this_name = |options: &[&'static str], commits: Vec<u8>| {
 			let merges = ["--min-parents=3", "--no-follow"];
@@ -369,7 +369,7 @@ impl Repository {
 			let renames = ["--diff-merges=off", "--no-patch", "--diff-filter=RC", "--max-count=1"];
 			let renamed = match self.listed_by(self.follow(path, &renames, checked_out)).await {
 				// git stops at the same missing file when it lists the history, so no merge below it is asked for
-				Err(GitError::Refused(_) | GitError::Warned(_)) => Vec::new(),
+				Err(Failure::Refused(_) | Failure::Warned(_)) => Vec::new(),
 				renamed => renamed?,
 			};
 			if let Some(commit) = renamed.first() {
@@ -394,17 +394,17 @@ impl Repository {
 			.input(checked_out.to_vec())
 	}
 
-	pub(super) async fn listed_by(&self, log: Invocation) -> Result<Vec<Commit>, GitError> {
+	pub(super) async fn listed_by(&self, log: Invocation) -> Result<Vec<Commit>, Failure> {
 		let output = Self::read(&self.runner, log, Warnings::SpoilTheAnswer).await?;
 		Self::listed_in(&output)
 	}
 
-	fn listed_in(output: &[u8]) -> Result<Vec<Commit>, GitError> {
-		Commit::parse(output).ok_or(GitError::Unreadable(Unreadable::History))
+	fn listed_in(output: &[u8]) -> Result<Vec<Commit>, Failure> {
+		Commit::parse(output).ok_or(Failure::Unreadable(Unreadable::History))
 	}
 
 	/// every commit that waits to be pushed or to be pulled, which git refuses to say where no branch is followed
-	pub async fn waiting(&self) -> Result<HashMap<String, Waiting>, GitError> {
+	pub async fn waiting(&self) -> Result<HashMap<String, Waiting>, Failure> {
 		let list = ["rev-list", "--left-right", "--stdin"];
 		let list = Invocation::git(Effect::Reads, &self.folder, &list).input(b"HEAD...@{upstream}\n".to_vec());
 		let listed = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
@@ -415,12 +415,12 @@ impl Repository {
 			_ => None,
 		});
 		let waiting = waiting.collect::<Option<_>>();
-		waiting.ok_or(GitError::Unreadable(Unreadable::History))
+		waiting.ok_or(Failure::Unreadable(Unreadable::History))
 	}
 
 	/// the commits that only this branch holds, named in full as in `refs/heads/topic`
 	/// they are what nothing shows anymore once the branch is deleted
-	pub async fn only_on(&self, branch: &[u8]) -> Result<Vec<Commit>, GitError> {
+	pub async fn only_on(&self, branch: &[u8]) -> Result<Vec<Commit>, Failure> {
 		// a name starts with `refs/`, so no line of the input can be taken for an option that i didn't write
 		let revisions = [branch, b"\n--not\n--exclude=", Self::short(branch), b"\n", Commit::EVERYTHING].concat();
 		let log = Invocation::git(Effect::Reads, &self.folder, &Commit::LIST).input(revisions);
@@ -429,10 +429,10 @@ impl Repository {
 
 	/// the commits that a commit holds, named by its hash, and that no branch, remote branch or tag holds
 	/// they are what nothing shows anymore once a working tree goes that has the commit checked out by itself
-	pub(super) async fn on_no_branch(&self, commit: &str) -> Result<Vec<Commit>, GitError> {
+	pub(super) async fn on_no_branch(&self, commit: &str) -> Result<Vec<Commit>, Failure> {
 		// a hash has nothing but digits, so no line of the input can be taken for an option that i didn't write
 		if Field::hash(commit.as_bytes()).is_none() {
-			return Err(GitError::NoSuchCommit);
+			return Err(Failure::NoSuchCommit);
 		}
 		let revisions = format!("{commit}\n--not\n--branches\n--remotes\n--tags\n");
 		let log = Invocation::git(Effect::Reads, &self.folder, &Commit::LIST).input(revisions.into_bytes());
@@ -442,7 +442,7 @@ impl Repository {
 	/// the commits that no branch, remote branch or tag holds and that go with this working tree: checked out
 	/// there, under a reference of its own, or changes that a merge or a rebase put aside until it ends
 	/// a rebase keeps the hash of such changes in a file, which is given here
-	pub(super) async fn only_in_this_tree(&self, put_aside: Option<String>) -> Result<Vec<Commit>, GitError> {
+	pub(super) async fn only_in_this_tree(&self, put_aside: Option<String>) -> Result<Vec<Commit>, Failure> {
 		// an empty line would end the input before the part that leaves commits out
 		let put_aside = put_aside.map_or_else(String::new, |hash| format!("{hash}\n"));
 		let revisions =
@@ -458,7 +458,7 @@ mod tests {
 		super::{Commit, Search, Waiting},
 		crate::{
 			command::{Effect, Invocation},
-			git::{GitError, Unreadable},
+			git::{Failure, Unreadable},
 			query::Query,
 			sandbox::{Random, Sandbox},
 			vcs::Graph,
@@ -534,7 +534,7 @@ mod tests {
 		for alone in [&["checkout", "--quiet", "side"][..], &["checkout", "--quiet", "--detach"]] {
 			sandbox.git(&folder, alone);
 			let refused = smol::block_on(sandbox.open(&folder).waiting());
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{alone:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{alone:?}");
 		}
 	}
 
@@ -543,7 +543,7 @@ mod tests {
 		for answer in ["abc123", "<", ">nothex", "=abc123", "<abc123\nabc124"] {
 			let sandbox = Sandbox::with_program(&format!("printf '{answer}\n'"));
 			let refused = smol::block_on(sandbox.open(sandbox.root()).waiting());
-			let unreadable = GitError::Unreadable(Unreadable::History);
+			let unreadable = Failure::Unreadable(Unreadable::History);
 			assert_eq!(refused, Err(unreadable), "{answer:?}");
 		}
 	}
@@ -752,7 +752,7 @@ mod tests {
 		let first = smol::block_on(repository.similar(&search, 0, 10));
 		assert_eq!(first, Ok(Vec::new()));
 		let second = smol::block_on(repository.similar(&search, 10, 10));
-		assert!(matches!(second, Err(GitError::Refused(_))), "{second:?}");
+		assert!(matches!(second, Err(Failure::Refused(_))), "{second:?}");
 	}
 
 	#[test]
@@ -989,7 +989,7 @@ mod tests {
 		// every commit of the repository would be listed if one of these were read as an option
 		for word in ["--all", "HEAD", "", "--branches\n--all", "abc --all"] {
 			let listed = smol::block_on(sandbox.open(&folder).on_no_branch(word));
-			assert_eq!(listed, Err(GitError::NoSuchCommit), "{word:?}");
+			assert_eq!(listed, Err(Failure::NoSuchCommit), "{word:?}");
 		}
 	}
 
@@ -1520,7 +1520,7 @@ mod tests {
 		assert!(sandbox.run(named).succeeded());
 		let found = found();
 		assert!(!ran.exists(), "the program ran before anybody was asked");
-		assert!(matches!(found, Err(GitError::NamesPrograms(_))), "{found:?}");
+		assert!(matches!(found, Err(Failure::NamesPrograms(_))), "{found:?}");
 	}
 
 	#[test]
@@ -2058,7 +2058,7 @@ mod tests {
 		sandbox.changed_as(&folder, "file", "side 2");
 		sandbox.git(&folder, &["checkout", "--quiet", "main"]);
 		let repository = sandbox.open(&folder);
-		let subjects = |commits: Result<Vec<Commit>, GitError>| {
+		let subjects = |commits: Result<Vec<Commit>, Failure>| {
 			let commits = commits.expect("a list").into_iter();
 			commits.map(|commit| commit.subject.to_string_lossy().into_owned()).collect::<Vec<_>>()
 		};
@@ -2407,7 +2407,7 @@ mod tests {
 		// to look for an earlier name git reads the other file as it was then, which the clone doesn't have
 		let whole = Search::File(PathBuf::from("file"));
 		let whole = smol::block_on(sandbox.open(&partial).search(&whole, 0, 4));
-		assert!(matches!(whole, Err(GitError::Refused(_))), "{whole:?}");
+		assert!(matches!(whole, Err(Failure::Refused(_))), "{whole:?}");
 		let mine = sandbox.text(&partial, &["rev-parse", "HEAD"]);
 		change(&partial, "side\n2\nthree sides\n4\nmain\n", "three sides");
 		let tree = sandbox.text(&partial, &["rev-parse", "HEAD^{tree}"]);

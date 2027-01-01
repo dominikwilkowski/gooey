@@ -12,8 +12,8 @@ use {
 		stashes::Listed,
 	},
 	crate::{
-		git::{Action, GitError, InProgress, Operation, Rebase, Replayed, Repository, Stopped, TerminalCommand},
-		vcs::{Commit, Conflict, FileStatus, Head, References},
+		git::{Action, InProgress, Operation, Rebase, Replayed, Repository, Stopped, TerminalCommand},
+		vcs::{Commit, Conflict, Failure, FileStatus, Head, References},
 	},
 	gpui::{
 		App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Text, WeakEntity, Window, div,
@@ -759,7 +759,7 @@ impl Session {
 			repository.check_programs().await?;
 			let now = repository.in_progress(&repository.status().await?).await?;
 			let now = now.filter(|now| now.operation == shown);
-			let now = now.ok_or(GitError::NoLongerInProgress)?;
+			let now = now.ok_or(Failure::NoLongerInProgress)?;
 			let made = repository.lost_commits(&now).await?;
 			Ok((now, made))
 		};

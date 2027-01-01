@@ -1,5 +1,5 @@
 use {
-	super::{GitError, Repository, Setting, Setup, Signing, host_keys::HostFiles, signing::ConfigFile},
+	super::{Failure, Repository, Setting, Setup, Signing, host_keys::HostFiles, signing::ConfigFile},
 	crate::command::{Effect, Invocation, Runner, ShellWord},
 	std::{
 		ffi::OsStr,
@@ -23,10 +23,10 @@ impl LoginKey {
 	pub(super) const TAG: &'static str = "gooey-repository";
 
 	/// the key behind a public one, and the public one itself where only the agent has the other half
-	pub fn beside(public: &Path) -> Result<Self, GitError> {
+	pub fn beside(public: &Path) -> Result<Self, Failure> {
 		let private = public.with_extension("");
 		let file = if private.is_file() { &private } else { public };
-		Self::in_file(file).ok_or(GitError::FileUnreadable(ErrorKind::InvalidFilename))
+		Self::in_file(file).ok_or(Failure::FileUnreadable(ErrorKind::InvalidFilename))
 	}
 
 	/// openssh reads a percent sign and a dollar with a brace in the name of a file as a part that it fills in
@@ -78,7 +78,7 @@ impl Login {
 		runner: &Runner,
 		folder: &Path,
 		apart: &[&'static str],
-	) -> Result<Option<Vec<u8>>, GitError> {
+	) -> Result<Option<Vec<u8>>, Failure> {
 		let asked = Invocation::git(Effect::Reads, folder, &[apart, &Self::ASKED].concat())
 			.operand(Setting::pattern(&[Setting::LogIn]))?;
 		let listed = Repository::answer(runner, asked).await?.unwrap_or_default();
@@ -103,7 +103,7 @@ impl Login {
 
 impl Repository {
 	/// what the config of this repository says about logging in, with the files that it includes
-	pub async fn login(&self) -> Result<Login, GitError> {
+	pub async fn login(&self) -> Result<Login, Failure> {
 		let scope = Login::scope(&self.runner, &self.folder, &[]).await?;
 		if !matches!(scope.as_deref(), Some(b"local" | b"worktree")) {
 			return Ok(Login::Default);
@@ -118,7 +118,7 @@ impl Repository {
 	}
 
 	/// what logging in with a key, or as every other repository does, would write into the config of this one
-	pub async fn login_setup(&self, key: Option<&LoginKey>) -> Result<Setup, GitError> {
+	pub async fn login_setup(&self, key: Option<&LoginKey>) -> Result<Setup, Failure> {
 		let title = match key {
 			Some(key) => {
 				let name = key.file().file_name().unwrap_or(OsStr::new("a key"));
@@ -137,7 +137,7 @@ mod tests {
 	use {
 		super::{Login, LoginKey},
 		crate::{
-			git::{Action, Done, GitError, NamedProgram, Repository},
+			git::{Action, Done, Failure, NamedProgram, Repository},
 			sandbox::{Random, Sandbox},
 		},
 		std::{
@@ -149,7 +149,7 @@ mod tests {
 
 	impl Sandbox {
 		/// makes a repository log in with a key the way the screen does
-		pub(crate) fn log_in_with(&self, folder: &Path, public: &Path) -> Result<Done, GitError> {
+		pub(crate) fn log_in_with(&self, folder: &Path, public: &Path) -> Result<Done, Failure> {
 			let key = LoginKey::beside(public)?;
 			let setup = smol::block_on(self.open(folder).login_setup(Some(&key)))?;
 			self.apply(folder, Action::Configure(setup))
@@ -292,7 +292,7 @@ mod tests {
 		let evil = "ssh -i /k/id -o IdentitiesOnly=yes -o ProxyCommand=evil";
 		sandbox.set(&folder, "core.sshCommand", evil);
 		let open = || smol::block_on(Repository::open(&folder, sandbox.runner().clone(), &[]));
-		let Err(GitError::NamesPrograms(asked)) = open() else {
+		let Err(Failure::NamesPrograms(asked)) = open() else {
 			panic!("nobody was asked");
 		};
 		let allowed = [asked];
@@ -306,7 +306,7 @@ mod tests {
 		smol::block_on(repository.apply(Action::Undo(None))).expect("undone");
 		assert_eq!(smol::block_on(repository.login()), Ok(Login::Other(String::from(evil))));
 		// what an undo brings back is asked about like anything else
-		assert!(matches!(open(), Err(GitError::NamesPrograms(_))));
+		assert!(matches!(open(), Err(Failure::NamesPrograms(_))));
 	}
 
 	#[test]
@@ -322,7 +322,7 @@ mod tests {
 			sandbox.set(&folder, "core.sshCommand", command);
 			sandbox.empty_the_log();
 			let open = |allowed: &[_]| smol::block_on(Repository::open(&folder, sandbox.runner().clone(), allowed));
-			let Err(GitError::NamesPrograms(asked)) = open(&[]) else {
+			let Err(Failure::NamesPrograms(asked)) = open(&[]) else {
 				panic!("nobody was asked");
 			};
 			let repository = open(&[asked]).expect("allowed");

@@ -1,6 +1,6 @@
 use {
 	super::{
-		Committer, Done, Field, GitError, LoginFailure, LoginKey, OfferedKey, Origin, Repository, Setting, Signing,
+		Committer, Done, Failure, Field, LoginFailure, LoginKey, OfferedKey, Origin, Repository, Setting, Signing,
 		SigningKey, SignsWith, Unreadable,
 		signing::ConfigFile,
 		whole_file::{Draft, WholeFile},
@@ -38,14 +38,14 @@ impl HostName {
 }
 
 impl TryFrom<String> for HostName {
-	type Error = GitError;
+	type Error = Failure;
 
-	fn try_from(name: String) -> Result<Self, GitError> {
+	fn try_from(name: String) -> Result<Self, Failure> {
 		let name = name.to_ascii_lowercase();
 		let is_sign = |byte: u8| byte.is_ascii_alphanumeric() || b".-_".contains(&byte);
 		let first = name.bytes().next();
 		let is_host = first.is_some_and(|first| first.is_ascii_alphanumeric()) && name.bytes().all(is_sign);
-		is_host.then_some(Self(name)).ok_or(GitError::NotAHost)
+		is_host.then_some(Self(name)).ok_or(Failure::NotAHost)
 	}
 }
 
@@ -85,7 +85,7 @@ impl HostKey {
 	}
 
 	/// the whole small file that gives a host this key, and none where the host is to have no file
-	fn content(&self, host: &HostName) -> Result<Option<Vec<u8>>, GitError> {
+	fn content(&self, host: &HostName) -> Result<Option<Vec<u8>>, Failure> {
 		let content = match self {
 			Self::LogsIn(None) | Self::Signs(None) => return Ok(None),
 			Self::LogsIn(Some(key)) => {
@@ -133,9 +133,9 @@ impl HostFiles {
 	/// a host that is none, to ask openssh what it says about every other one
 	const NOWHERE: &'static str = "gooey.invalid";
 
-	pub(super) fn new(runner: &Runner) -> Result<Self, GitError> {
+	pub(super) fn new(runner: &Runner) -> Result<Self, Failure> {
 		let home = runner.home().map(Path::to_path_buf);
-		let home = home.ok_or(GitError::FileUnreadable(ErrorKind::NotFound))?;
+		let home = home.ok_or(Failure::FileUnreadable(ErrorKind::NotFound))?;
 		Ok(Self { home })
 	}
 
@@ -165,38 +165,38 @@ impl HostFiles {
 	}
 
 	/// the hosts that a folder has a small file for
-	fn hosts_in(folder: &Path) -> Result<BTreeSet<HostName>, GitError> {
+	fn hosts_in(folder: &Path) -> Result<BTreeSet<HostName>, Failure> {
 		let entries = match fs::read_dir(folder) {
 			Ok(entries) => entries,
 			Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 		};
 		let hosts = entries.filter_map(|entry| match entry {
 			Ok(entry) => HostName::of_file(&entry.path()).map(Ok),
-			Err(error) => Some(Err(GitError::FileUnreadable(error.kind()))),
+			Err(error) => Some(Err(Failure::FileUnreadable(error.kind()))),
 		});
 		hosts.collect()
 	}
 
 	/// a value between quotes, as the config of openssh and the one of git both read it back whole
-	fn quoted(value: &[u8]) -> Result<String, GitError> {
+	fn quoted(value: &[u8]) -> Result<String, Failure> {
 		let value = str::from_utf8(value).ok();
 		// a line feed would start a line of its own
 		let value = value.filter(|value| !value.contains(char::is_control));
-		let value = value.ok_or(GitError::FileUnreadable(ErrorKind::InvalidFilename))?;
+		let value = value.ok_or(Failure::FileUnreadable(ErrorKind::InvalidFilename))?;
 		Ok(format!("\"{}\"", value.replace('\\', r"\\").replace('"', "\\\"")))
 	}
 
 	/// the line of my config of openssh that reads the small files, with the whole path, because openssh looks for
 	/// any other one in the home of the account, whatever the app calls my home
-	fn include(&self) -> Result<String, GitError> {
+	fn include(&self) -> Result<String, Failure> {
 		let pattern = self.login_folder().join(format!("*{}", Self::ENDING));
 		Ok(format!("Include {}", Self::quoted(pattern.as_os_str().as_bytes())?))
 	}
 
 	/// what stands at the top of my config of openssh once
 	/// the include holds for every host whatever i write above it later, and never reaches into what follows
-	fn ssh_lines(&self) -> Result<String, GitError> {
+	fn ssh_lines(&self) -> Result<String, Failure> {
 		Ok(format!(
 			"# Gooey: a key for each host, chosen in its preferences\n{}\n{}\n\n",
 			Self::EVERY_HOST,
@@ -207,7 +207,7 @@ impl HostFiles {
 	/// whether a config of openssh reads the small files already for every host, which is where that very line
 	/// stands right behind the one that opens it to all of them, because in a block of mine it holds for the
 	/// hosts of that block alone
-	fn reads_hosts(&self, config: &[u8]) -> Result<bool, GitError> {
+	fn reads_hosts(&self, config: &[u8]) -> Result<bool, Failure> {
 		let include = self.include()?;
 		let lines = config.split(|byte| *byte == b'\n').collect::<Vec<_>>();
 		let ours = [Self::EVERY_HOST.as_bytes(), include.as_bytes()];
@@ -238,7 +238,7 @@ impl HostFiles {
 
 	/// whether the lead stands behind everything that my own git config says itself about the key that signs,
 	/// and nothing where it has no lead
-	async fn lead_is_last(runner: &Runner, folder: &Path) -> Result<Option<bool>, GitError> {
+	async fn lead_is_last(runner: &Runner, folder: &Path) -> Result<Option<bool>, Failure> {
 		let options = ["config", "--global", "--null", "--get-regexp"];
 		let asked = Invocation::git(Effect::Reads, folder, &options).operand(Self::ORDER)?;
 		let listed = Repository::answer(runner, asked).await?.unwrap_or_default();
@@ -250,11 +250,11 @@ impl HostFiles {
 
 	/// has my own git config read the conditions of the hosts behind everything it says itself about the key
 	/// that signs, because a key or a format that stands behind the lead wins over every host
-	pub(super) async fn lead_last(runner: &Runner, folder: &Path, missing: Lead) -> Result<(), GitError> {
+	pub(super) async fn lead_last(runner: &Runner, folder: &Path, missing: Lead) -> Result<(), Failure> {
 		let is_last = Self::lead_is_last(runner, folder).await?;
 		let git = |mode: &[&'static str]| {
 			let write = Invocation::git(Effect::Writes, folder, mode).operand(Self::LEAD)?;
-			Ok::<_, GitError>(write.value(Self::CONDITIONS))
+			Ok::<_, Failure>(write.value(Self::CONDITIONS))
 		};
 		let mut commands = Vec::new();
 		if is_last == Some(false) {
@@ -271,7 +271,7 @@ impl HostFiles {
 		// git puts the line back into a section of this name that is still there, which a comment or a path of
 		// mine keeps in its place
 		match is_moved && Self::lead_is_last(runner, folder).await? != Some(true) {
-			true => Err(GitError::LeadNotLast),
+			true => Err(Failure::LeadNotLast),
 			false => Ok(()),
 		}
 	}
@@ -339,8 +339,8 @@ pub enum HostSigning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostKeys {
 	pub host: HostName,
-	pub login: Result<HostLogin, GitError>,
-	pub signing: Result<HostSigning, GitError>,
+	pub login: Result<HostLogin, Failure>,
+	pub signing: Result<HostSigning, Failure>,
 }
 
 /// a change of the key of one host, as it is shown before it is made
@@ -399,7 +399,7 @@ impl HostChange {
 impl Signing {
 	/// the hosts that have a key of their own: those that git knows in its order, which decides between two of them,
 	/// then the others by name
-	pub async fn hosts(&self) -> Result<Vec<HostName>, GitError> {
+	pub async fn hosts(&self) -> Result<Vec<HostName>, Failure> {
 		let files = HostFiles::new(&self.runner)?;
 		let known = self.conditions(&files).await?;
 		let folders = [files.signing_folder(), files.login_folder()];
@@ -417,7 +417,7 @@ impl Signing {
 	}
 
 	/// whether a host signs with a key of its own
-	pub(super) async fn has_signing_hosts(&self) -> Result<bool, GitError> {
+	pub(super) async fn has_signing_hosts(&self) -> Result<bool, Failure> {
 		let folder = HostFiles::new(&self.runner)?.signing_folder();
 		let hosts = smol::unblock(move || HostFiles::hosts_in(&folder)).await?;
 		Ok(!hosts.is_empty())
@@ -443,7 +443,7 @@ impl Signing {
 	}
 
 	/// what an openssh says about logging in to a host, by my own config, or by one file alone
-	async fn ssh_says(&self, program: Program, config: Option<&Path>, host: &str) -> Result<Outcome, GitError> {
+	async fn ssh_says(&self, program: Program, config: Option<&Path>, host: &str) -> Result<Outcome, Failure> {
 		let asked = Invocation::tool(program, Effect::Reads, &self.folder, &["-G"]);
 		let asked = match config {
 			Some(config) => asked.option("-F", config),
@@ -452,15 +452,15 @@ impl Signing {
 		self.ssh_answers(asked, host).await
 	}
 
-	async fn ssh_answers(&self, asked: Invocation, host: &str) -> Result<Outcome, GitError> {
+	async fn ssh_answers(&self, asked: Invocation, host: &str) -> Result<Outcome, Failure> {
 		// the name of a host holds nothing that could be an option
 		let asked = asked.option("--", format!("git@{host}"));
 		let answer = self.runner.answer_in_time(asked).await;
-		let answer = answer.map_err(GitError::OpenSsh)?;
+		let answer = answer.map_err(Failure::OpenSsh)?;
 		if answer.succeeded() {
 			return Ok(answer);
 		}
-		let refused = GitError::Refused(answer);
+		let refused = Failure::Refused(answer);
 		Err(LoginFailure::explain(refused, &[], async { None }, &self.folder, &self.runner).await)
 	}
 
@@ -480,12 +480,12 @@ impl Signing {
 	}
 
 	/// the keys that the chosen openssh would try for a host
-	async fn keys_for(&self, host: &HostName, config: Option<&Path>) -> Result<Identities, GitError> {
+	async fn keys_for(&self, host: &HostName, config: Option<&Path>) -> Result<Identities, Failure> {
 		let said = self.ssh_says(Program::Ssh, config, &host.0).await?;
 		Ok(Identities::parse(&said.output))
 	}
 
-	async fn host_login(&self, host: &HostName, files: &HostFiles) -> Result<HostLogin, GitError> {
+	async fn host_login(&self, host: &HostName, files: &HostFiles) -> Result<HostLogin, Failure> {
 		let now = self.keys_for(host, None).await?;
 		// without any config openssh names the keys that it looks for by itself
 		let usual = self.keys_for(host, Some(Path::new("/dev/null"))).await?;
@@ -510,7 +510,7 @@ impl Signing {
 		})
 	}
 
-	async fn host_signing(&self, host: &HostName, usual: &Committer) -> Result<HostSigning, GitError> {
+	async fn host_signing(&self, host: &HostName, usual: &Committer) -> Result<HostSigning, Failure> {
 		let there = self.host_committer(host).await?;
 		let settings = Setting::OF_A_HOST;
 		let from_host = Some(&Origin::Host(host.clone()));
@@ -544,7 +544,7 @@ impl Signing {
 
 	/// what giving a host a key, or none, would write, to show before it is written
 	/// a key to log in with is refused here already where openssh would not use it alone
-	pub async fn host_change(&self, host: &HostName, key: HostKey) -> Result<HostChange, GitError> {
+	pub async fn host_change(&self, host: &HostName, key: HostKey) -> Result<HostChange, Failure> {
 		let files = HostFiles::new(&self.runner)?;
 		let small = files.small(host, key.used());
 		let mut change = HostChange {
@@ -563,7 +563,7 @@ impl Signing {
 		match &change.key {
 			HostKey::LogsIn(Some(key)) => {
 				if !Self::is_there(key.file()).await {
-					return Err(GitError::HostKeyGone(key.file().to_path_buf()));
+					return Err(Failure::HostKeyGone(key.file().to_path_buf()));
 				}
 				let small = change.wanted.as_deref().unwrap_or_default();
 				self.names_no_key(host, small, &files).await?;
@@ -605,12 +605,12 @@ impl Signing {
 
 	/// refuses where lines of my own name a key for a host, or have openssh try others beside the one of a small
 	/// file, because openssh would try those too, and the wrong account could log in
-	async fn names_no_key(&self, host: &HostName, small: &[u8], files: &HostFiles) -> Result<(), GitError> {
+	async fn names_no_key(&self, host: &HostName, small: &[u8], files: &HostFiles) -> Result<(), Failure> {
 		if let HostLogin::Own { mut keys, ours } = self.host_login(host, files).await? {
 			// what the small file of the app names goes with that file
 			keys.retain(|key| !ours.contains(key));
 			if !keys.is_empty() {
-				return Err(GitError::HostHasAKey { host: host.clone(), keys });
+				return Err(Failure::HostHasAKey { host: host.clone(), keys });
 			}
 		}
 		self.tries_no_others(host, small, files).await
@@ -620,7 +620,7 @@ impl Signing {
 	/// openssh is asked about my config with the small file in the place of the line that reads the small files,
 	/// which it gets from the app and from no file, because without the small file it says no on every mac, and
 	/// once more for each line of mine that could be the one, on the way to a refusal alone
-	async fn tries_no_others(&self, host: &HostName, small: &[u8], files: &HostFiles) -> Result<(), GitError> {
+	async fn tries_no_others(&self, host: &HostName, small: &[u8], files: &HostFiles) -> Result<(), Failure> {
 		let config = WholeFile::new(files.ssh_config()).read()?;
 		let config = config.unwrap_or_default();
 		let lines = config.split(|byte| *byte == b'\n').collect::<Vec<_>>();
@@ -636,7 +636,7 @@ impl Signing {
 				.option("-F", "/dev/stdin")
 				.input(lines.join(&b'\n'));
 			let said = self.ssh_answers(asked, &host.0).await?;
-			Ok::<_, GitError>(Identities::parse(&said.output).only)
+			Ok::<_, Failure>(Identities::parse(&said.output).only)
 		};
 		if is_alone(&together).await? {
 			return Ok(());
@@ -662,7 +662,7 @@ impl Signing {
 				break;
 			}
 		}
-		Err(GitError::HostTriesOthers { host: host.clone(), file: files.ssh_config(), line })
+		Err(Failure::HostTriesOthers { host: host.clone(), file: files.ssh_config(), line })
 	}
 
 	/// asks every openssh that reads the small file of a host whether it names exactly one key and no other one,
@@ -674,8 +674,8 @@ impl Signing {
 		small: &[u8],
 		key: Option<&Path>,
 		files: &HostFiles,
-	) -> Result<(), GitError> {
-		let unreadable = GitError::Unreadable(Unreadable::Login);
+	) -> Result<(), Failure> {
+		let unreadable = Failure::Unreadable(Unreadable::Login);
 		let mut named = None;
 		for program in self.ssh_programs() {
 			let said = self.ssh_says(program, Some(draft), &host.0).await?;
@@ -692,13 +692,13 @@ impl Signing {
 		let file = named.ok_or(unreadable)?;
 		// openssh takes a key that is gone without a word, and then keeps to it alone
 		if !Self::is_there(&file).await {
-			return Err(GitError::HostKeyGone(file));
+			return Err(Failure::HostKeyGone(file));
 		}
 		self.names_no_key(host, small, files).await
 	}
 
 	/// every condition of the file that leads git to the small files, each with the file it reads, in its order
-	async fn conditions(&self, files: &HostFiles) -> Result<Vec<(String, String)>, GitError> {
+	async fn conditions(&self, files: &HostFiles) -> Result<Vec<(String, String)>, Failure> {
 		let options = ["config", "--null", "--get-regexp"];
 		let asked = Invocation::git(Effect::Reads, &self.folder, &options)
 			.option("--file", files.conditions())
@@ -708,7 +708,7 @@ impl Signing {
 	}
 
 	/// lays the way from my own git config to the small file of a host, where a part of it is missing
-	async fn lead_git(&self, host: &HostName, files: &HostFiles) -> Result<(), GitError> {
+	async fn lead_git(&self, host: &HostName, files: &HostFiles) -> Result<(), Failure> {
 		let known = self.conditions(files).await?;
 		let file = format!("~/.config/git/gooey/{host}{}", HostFiles::ENDING);
 		for pattern in HostFiles::patterns(host) {
@@ -727,7 +727,7 @@ impl Signing {
 
 	/// puts the lines that read the small files at the top of my config of openssh, where they are missing
 	/// every openssh that reads the file must answer for another host exactly as before, or nothing is written
-	async fn lead_openssh(&self, files: &HostFiles) -> Result<(), GitError> {
+	async fn lead_openssh(&self, files: &HostFiles) -> Result<(), Failure> {
 		let config = WholeFile::new(files.ssh_config());
 		let read = config.read()?;
 		let old = read.clone().unwrap_or_default();
@@ -745,14 +745,14 @@ impl Signing {
 			let before = before.await?;
 			let after = self.ssh_says(program, Some(draft.place()), HostFiles::NOWHERE);
 			if after.await?.output != before.output {
-				return Err(GitError::Unreadable(Unreadable::Login));
+				return Err(Failure::Unreadable(Unreadable::Login));
 			}
 		}
 		draft.swap(|now| now == read.as_deref())
 	}
 
 	/// gives a host the key of a change, or takes its key away, if its small file still holds what was shown
-	pub async fn set_host_key(&self, change: &HostChange) -> Result<Done, GitError> {
+	pub async fn set_host_key(&self, change: &HostChange) -> Result<Done, Failure> {
 		let journal = self.journal();
 		let _alone = smol::unblock(move || journal.lock()).await?;
 		self.forget_the_expired()?;
@@ -760,7 +760,7 @@ impl Signing {
 		let (host, used) = (&change.host, change.key.used());
 		let small = files.small(host, used);
 		if small.read()? != change.found {
-			return Err(GitError::SettingsChangedSince);
+			return Err(Failure::SettingsChangedSince);
 		}
 		let draft = match &change.wanted {
 			Some(wanted) => {
@@ -793,7 +793,7 @@ impl Signing {
 		files: &HostFiles,
 		draft: Option<Draft>,
 		found: Option<&[u8]>,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let Some(draft) = draft else {
 			return files.small(host, used).remove(|now| now == found);
 		};
@@ -805,16 +805,16 @@ impl Signing {
 	}
 
 	/// what the small file of a host holds, in the form the undo journal compares
-	pub(super) fn host_key(&self, host: &HostName, used: HostUse) -> Result<State, GitError> {
+	pub(super) fn host_key(&self, host: &HostName, used: HostUse) -> Result<State, Failure> {
 		let small = HostFiles::new(&self.runner)?.small(host, used);
 		Ok(State::HostKey { host: host.clone(), used, content: small.read()? })
 	}
 
 	/// gives a host back the small file that a change found, or takes away the one that the change made
 	/// a key to log in with that the app wrote comes back only where openssh would use it alone
-	pub(super) async fn put_host_key_back(&self, entry: &Entry, now: &State) -> Result<(), GitError> {
+	pub(super) async fn put_host_key_back(&self, entry: &Entry, now: &State) -> Result<(), Failure> {
 		let (State::HostKey { host, used, content }, State::HostKey { content: now, .. }) = (&entry.before, now) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let files = HostFiles::new(&self.runner)?;
 		let small = files.small(host, *used);
@@ -830,7 +830,7 @@ impl Signing {
 			let checked = checked.await;
 			// what names no single key to use alone is nothing that the app writes, so i wrote it, and an undo that
 			// kept it back would lose it and stand in the way of every older one
-			if checked != Err(GitError::Unreadable(Unreadable::Login)) {
+			if checked != Err(Failure::Unreadable(Unreadable::Login)) {
 				checked?;
 			}
 		}
@@ -855,7 +855,7 @@ mod tests {
 		crate::{
 			command::{BinaryError, Effect, Invocation, Program},
 			git::{
-				Action, AllowedSigners, Done, GitError, GpgKey, LoginFailure, LoginKey, Origin, Setting, Signature, SigningKey,
+				Action, AllowedSigners, Done, Failure, GpgKey, LoginFailure, LoginKey, Origin, Setting, Signature, SigningKey,
 				SignsWith, Undoable, Unreadable,
 			},
 			sandbox::Sandbox,
@@ -921,17 +921,17 @@ mod tests {
 		}
 
 		/// has a host log in with a key, or with any, the way the tab does
-		pub(crate) fn log_in(&self, host: &str, public: Option<&Path>) -> Result<Done, GitError> {
+		pub(crate) fn log_in(&self, host: &str, public: Option<&Path>) -> Result<Done, Failure> {
 			let key = public.map(LoginKey::beside).transpose()?;
 			self.change_host(host, HostKey::LogsIn(key))
 		}
 
 		/// has a host sign with a key, or with the usual one, the way the tab does
-		pub(crate) fn sign_on(&self, host: &str, key: Option<SigningKey>) -> Result<Done, GitError> {
+		pub(crate) fn sign_on(&self, host: &str, key: Option<SigningKey>) -> Result<Done, Failure> {
 			self.change_host(host, HostKey::Signs(key))
 		}
 
-		fn change_host(&self, host: &str, key: HostKey) -> Result<Done, GitError> {
+		fn change_host(&self, host: &str, key: HostKey) -> Result<Done, Failure> {
 			let signing = self.signing();
 			let change = smol::block_on(signing.host_change(&HostName::named(host), key))?;
 			smol::block_on(signing.set_host_key(&change))
@@ -1016,7 +1016,7 @@ mod tests {
 			"caf\u{e9}.fr",
 		] {
 			let host = HostName::try_from(String::from(name));
-			assert_eq!(host, Err(GitError::NotAHost), "{name:?}");
+			assert_eq!(host, Err(Failure::NotAHost), "{name:?}");
 			let read = serde_json::from_value::<HostName>(serde_json::Value::from(name));
 			assert!(read.is_err(), "{name:?}");
 		}
@@ -1034,7 +1034,7 @@ mod tests {
 			assert_eq!(written, format!("\"{host}\""));
 			assert_eq!(serde_json::from_str::<HostName>(&written).ok(), Some(named));
 		}
-		assert_eq!(GitError::NotAHost.to_string(), "Type just the host name, like github.com");
+		assert_eq!(Failure::NotAHost.to_string(), "Type just the host name, like github.com");
 	}
 
 	#[test]
@@ -1355,7 +1355,7 @@ mod tests {
 			sandbox.writes_ssh_config(own.as_bytes());
 			let key = sandbox.key_file("id_github");
 			let refused = sandbox.log_in("github.com", Some(&key));
-			let Err(GitError::HostHasAKey { host, keys }) = &refused else {
+			let Err(Failure::HostHasAKey { host, keys }) = &refused else {
 				panic!("{own}: {refused:?}");
 			};
 			assert_eq!((host.to_string().as_str(), &keys[0][..]), ("github.com", "/k/own"));
@@ -1375,7 +1375,7 @@ mod tests {
 			let change = smol::block_on(signing.host_change(&host, key)).expect("shown");
 			sandbox.writes_ssh_config(own.as_bytes());
 			let refused = smol::block_on(signing.set_host_key(&change));
-			assert!(matches!(refused, Err(GitError::HostHasAKey { .. })), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::HostHasAKey { .. })), "{refused:?}");
 			untouched(&sandbox);
 		}
 		// a small file that i gave a second key by hand is still the app's own, and goes whole for the next key
@@ -1391,7 +1391,7 @@ mod tests {
 		assert!(matches!(done, Ok(Done::Configured(_))), "{done:?}");
 		let named = String::from(other.with_extension("").to_str().expect("text"));
 		assert_eq!(sandbox.logs_in_with("github.com").files, [named]);
-		let refused = GitError::HostHasAKey {
+		let refused = Failure::HostHasAKey {
 			host: HostName::named("github.com"),
 			keys: vec![String::from("/k/own"), String::from("~/.ssh/id_work")],
 		};
@@ -1469,7 +1469,7 @@ mod tests {
 		let keys = sandbox.home().join(".ssh");
 		// when it is picked
 		let gone = keys.join("id_gone.pub");
-		assert_eq!(sandbox.log_in("github.com", Some(&gone)), Err(GitError::HostKeyGone(gone)));
+		assert_eq!(sandbox.log_in("github.com", Some(&gone)), Err(Failure::HostKeyGone(gone)));
 		// between the sheet and the yes
 		let first = sandbox.key_file("id_first");
 		let remove = |public: &Path| {
@@ -1480,7 +1480,7 @@ mod tests {
 		let key = HostKey::LogsIn(Some(LoginKey::beside(&first).expect("a key")));
 		let change = smol::block_on(signing.host_change(&host, key)).expect("shown");
 		remove(&first);
-		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(GitError::HostKeyGone(first.with_extension(""))));
+		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(Failure::HostKeyGone(first.with_extension(""))));
 		assert!(!sandbox.small("github.com", HostUse::LogsIn).exists());
 		assert!(!sandbox.ssh_config().exists());
 		assert_eq!(signing.undoable(), Undoable::default());
@@ -1491,11 +1491,11 @@ mod tests {
 		sandbox.log_in("github.com", None).expect("removed");
 		remove(&first);
 		let undo = || smol::block_on(signing.undo(None));
-		assert_eq!(undo(), Err(GitError::HostKeyGone(first.with_extension(""))));
+		assert_eq!(undo(), Err(Failure::HostKeyGone(first.with_extension(""))));
 		assert!(!sandbox.small("github.com", HostUse::LogsIn).exists());
 		assert_eq!(sandbox.logs_in_with("github.com"), sandbox.logs_in_with("other.net"));
 		let stale = String::from("Log in to github.com with id_first");
-		assert_eq!(undo(), Err(GitError::UndoStale(stale)));
+		assert_eq!(undo(), Err(Failure::UndoStale(stale)));
 		let title = String::from("Log in to tangled.org with id_older");
 		assert_eq!(undo(), Ok(Done::Undone(title)));
 		assert!(!sandbox.small("tangled.org", HostUse::LogsIn).exists());
@@ -1569,7 +1569,7 @@ mod tests {
 			let key = sandbox.key_file(name);
 			let before = fs::read(sandbox.small("github.com", HostUse::LogsIn)).expect("readable");
 			let refused = sandbox.log_in("github.com", Some(&key));
-			let expected = Err(GitError::FileUnreadable(ErrorKind::InvalidFilename));
+			let expected = Err(Failure::FileUnreadable(ErrorKind::InvalidFilename));
 			assert_eq!(refused, expected, "{name}");
 			let after = fs::read(sandbox.small("github.com", HostUse::LogsIn)).expect("readable");
 			assert_eq!(after, before);
@@ -1602,7 +1602,7 @@ mod tests {
 			};
 			let before = fs::read(sandbox.small("github.com", HostUse::Signs)).expect("readable");
 			let refused = sandbox.sign_on("github.com", Some(SigningKey::from(&key)));
-			let expected = Err(GitError::FileUnreadable(ErrorKind::InvalidFilename));
+			let expected = Err(Failure::FileUnreadable(ErrorKind::InvalidFilename));
 			assert_eq!(refused, expected, "{name:?}");
 			let after = fs::read(sandbox.small("github.com", HostUse::Signs)).expect("readable");
 			assert_eq!(after, before);
@@ -1637,7 +1637,7 @@ mod tests {
 		let key = sandbox.key_file("id_github");
 		symlink(sandbox.root().join("not there"), sandbox.ssh_config()).expect("a link");
 		let refused = sandbox.log_in("github.com", Some(&key));
-		assert_eq!(refused, Err(GitError::FileUnwritable(ErrorKind::NotFound)));
+		assert_eq!(refused, Err(Failure::FileUnwritable(ErrorKind::NotFound)));
 		assert!(!sandbox.root().join("not there").exists());
 		assert!(!sandbox.small("github.com", HostUse::LogsIn).exists());
 		assert_eq!(sandbox.signing().undoable(), Undoable::default());
@@ -1650,7 +1650,7 @@ mod tests {
 		fs::set_permissions(&keys, Permissions::from_mode(0o500)).expect("closed");
 		let refused = sandbox.log_in("github.com", Some(&key));
 		fs::set_permissions(&keys, Permissions::from_mode(0o700)).expect("open for cleanup");
-		assert_eq!(refused, Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(refused, Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		assert_eq!(fs::read(sandbox.ssh_config()).expect("readable"), b"Host x.org\n Port 5\n");
 		assert!(!sandbox.small("github.com", HostUse::LogsIn).exists());
 		assert_eq!(Sandbox::names_in(&keys.join("gooey")), [""; 0]);
@@ -1664,7 +1664,7 @@ mod tests {
 		let lock = sandbox.home().join(".gitconfig.lock");
 		fs::write(&lock, b"").expect("written");
 		let refused = sandbox.sign_on("github.com", Some(SigningKey::from(&key)));
-		let Err(GitError::Refused(outcome)) = &refused else {
+		let Err(Failure::Refused(outcome)) = &refused else {
 			panic!("{refused:?}");
 		};
 		let words = String::from_utf8_lossy(&outcome.errors);
@@ -1764,7 +1764,7 @@ mod tests {
 			let place = hosts.iter().position(|host| *host == other).expect("a host");
 			assert_eq!(sandbox.ssh_says(other), start.0[place]);
 		}
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::UndoInterrupted(title)));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::UndoInterrupted(title)));
 		// the tab offers the way back
 		assert!(matches!(sandbox.log_in("github.com", None), Ok(Done::Configured(_))));
 		assert_eq!(answers(), start);
@@ -1785,14 +1785,14 @@ mod tests {
 			assert_eq!(signing.undoable(), Undoable::default());
 		};
 		sandbox.choose_ssh("echo 'identityfile of nobody'; echo garbage; printf '\\377\\000'");
-		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(GitError::Unreadable(Unreadable::Login)));
+		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(Failure::Unreadable(Unreadable::Login)));
 		untouched();
 		sandbox.choose_ssh("exit 0");
-		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(GitError::Unreadable(Unreadable::Login)));
+		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(Failure::Unreadable(Unreadable::Login)));
 		untouched();
 		sandbox.choose_ssh("sleep 600");
 		let began = Instant::now();
-		let hangs = GitError::OpenSsh(BinaryError::Hangs);
+		let hangs = Failure::OpenSsh(BinaryError::Hangs);
 		assert_eq!(smol::block_on(signing.set_host_key(&change)), Err(hangs.clone()));
 		assert_eq!(smol::block_on(signing.host_change(&host, login)), Err(hangs));
 		assert!(began.elapsed() < Duration::from_secs(60));
@@ -1816,7 +1816,7 @@ mod tests {
 		let own = b"FutureOption yes\nHost x.org\n Port 5\n";
 		sandbox.writes_ssh_config(own);
 		let refused = sandbox.log_in("github.com", Some(&key));
-		let Err(GitError::Refused(outcome)) = &refused else {
+		let Err(Failure::Refused(outcome)) = &refused else {
 			panic!("{refused:?}");
 		};
 		// the words of the one of apple, which a terminal would have stopped at too
@@ -1833,7 +1833,7 @@ mod tests {
 		let refused = sandbox.log_in("github.com", Some(&key));
 		let config = sandbox.ssh_config().display().to_string();
 		let expected = LoginFailure::OnlyAtApple { file: config };
-		assert_eq!(refused.as_ref().err().and_then(GitError::login_failure), Some(&expected));
+		assert_eq!(refused.as_ref().err().and_then(Failure::login_failure), Some(&expected));
 		assert_eq!(fs::read(sandbox.ssh_config()).expect("readable"), b"Host *\n  UseKeychain yes\n");
 		// and a config that every openssh stops at says so in the words of openssh
 		for broken in [&b"\xEF\xBB\xBFHost *\n  Port 5\n"[..], b"Port \"12\n"] {
@@ -1841,7 +1841,7 @@ mod tests {
 			let key = sandbox.key_file("id_github");
 			sandbox.writes_ssh_config(broken);
 			let refused = sandbox.log_in("github.com", Some(&key));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(fs::read(sandbox.ssh_config()).expect("readable"), broken);
 			assert!(!sandbox.small("github.com", HostUse::LogsIn).exists());
 		}
@@ -1864,7 +1864,7 @@ mod tests {
 		fs::write(planted.join(format!("{id:020}.json")), &written).expect("written");
 		let small = sandbox.small("github.com", HostUse::LogsIn);
 		let before = fs::read(&small).expect("readable");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::Journal(JournalError::Damaged)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::Journal(JournalError::Damaged)));
 		assert_eq!(fs::read(&small).expect("readable"), before);
 		// which of the two small files is meant is a word of its own, and an entry without it is none
 		assert!(written.contains("\"used\":\"logs_in\""), "{written}");
@@ -1878,7 +1878,7 @@ mod tests {
 			fs::write(&file, planted).expect("written");
 			assert_eq!(journal.read(id), Err(JournalError::Damaged), "{host}");
 			let undone = smol::block_on(signing.undo(None));
-			assert_eq!(undone, Err(GitError::Journal(JournalError::Damaged)));
+			assert_eq!(undone, Err(Failure::Journal(JournalError::Damaged)));
 		}
 		assert_eq!(fs::read(&small).expect("readable"), before);
 	}
@@ -2037,7 +2037,7 @@ mod tests {
 		assert_eq!(default.leads, None);
 		// what was shown is what is written, or nothing is
 		smol::block_on(signing.set_host_key(&second)).expect("written");
-		assert_eq!(smol::block_on(signing.set_host_key(&default)), Err(GitError::SettingsChangedSince));
+		assert_eq!(smol::block_on(signing.set_host_key(&default)), Err(Failure::SettingsChangedSince));
 		assert!(sandbox.small("github.com", HostUse::LogsIn).exists());
 		// signing, where gpg is the usual key and nothing is signed by itself yet
 		sandbox.configured_for_me("user.signingKey", GpgKey::FINGERPRINT);
@@ -2192,7 +2192,7 @@ mod tests {
 			assert_eq!(Sandbox::names_in(&sandbox.home().join(".ssh/gooey")), ["tangled.org.conf"]);
 			assert_eq!(sandbox.signing().undoable().entries.len(), 1);
 		};
-		let refused = |host: &str| GitError::HostTriesOthers {
+		let refused = |host: &str| Failure::HostTriesOthers {
 			host: HostName::named(host),
 			file: sandbox.ssh_config(),
 			line: Some(Box::new((3, String::from("identitiesonly=no")))),
@@ -2223,7 +2223,7 @@ mod tests {
 		fs::write(&more, "Host *\n  IdentitiesOnly no\n").expect("written");
 		let reads = format!("Include \"{}\"\n\n{led}", more.display());
 		sandbox.writes_ssh_config(reads.as_bytes());
-		let unnamed = GitError::HostTriesOthers { host: host.clone(), file: sandbox.ssh_config(), line: None };
+		let unnamed = Failure::HostTriesOthers { host: host.clone(), file: sandbox.ssh_config(), line: None };
 		assert_eq!(sandbox.log_in("github.com", Some(&key)), Err(unnamed.clone()));
 		assert_eq!(
 			unnamed.to_string(),
@@ -2266,7 +2266,7 @@ mod tests {
 		let (key, other) = (sandbox.key_file("id_github"), sandbox.key_file("id_other"));
 		sandbox.log_in("tangled.org", Some(&other)).expect("written");
 		let led = fs::read_to_string(sandbox.ssh_config()).expect("readable");
-		let refused = |line: Option<(usize, String)>| GitError::HostTriesOthers {
+		let refused = |line: Option<(usize, String)>| Failure::HostTriesOthers {
 			host: HostName::named("github.com"),
 			file: sandbox.ssh_config(),
 			line: line.map(Box::new),
@@ -2299,7 +2299,7 @@ mod tests {
 		// openssh reads a keyword between quotes as it reads a value between them
 		let own = format!("Host *\n  \"IdentitiesOnly\" no\n\n{led}");
 		sandbox.writes_ssh_config(own.as_bytes());
-		let refused = GitError::HostTriesOthers {
+		let refused = Failure::HostTriesOthers {
 			host: HostName::named("github.com"),
 			file: sandbox.ssh_config(),
 			line: Some(Box::new((2, String::from("\"IdentitiesOnly\" no")))),
@@ -2351,14 +2351,14 @@ mod tests {
 		let usual = "[user]\n\tsigningKey = /k/usual.pub\n[gpg]\n\tformat = ssh\n";
 		fs::write(&config, format!("{kept}{usual}")).expect("written");
 		let refused = sandbox.sign_on("tangled.org", Some(SigningKey::from(&second)));
-		assert_eq!(refused, Err(GitError::LeadNotLast));
+		assert_eq!(refused, Err(Failure::LeadNotLast));
 		// the usual key still signs everywhere, and the host got no key that would not count
 		let by_usual = (String::from("/k/usual.pub"), String::from("ssh"));
 		assert_eq!(sandbox.signs_with(&["git@github.com:o/r"]), by_usual);
 		assert_eq!(sandbox.signs_with(&["git@tangled.org:o/r"]), by_usual);
 		assert!(!sandbox.small("tangled.org", HostUse::Signs).exists());
 		assert_eq!(
-			GitError::LeadNotLast.to_string(),
+			Failure::LeadNotLast.to_string(),
 			"Git couldn't move [includeIf \"hasconfig:remote.*.url:**\"] to the end of your Git config, so a signing key or format below it overrides every host's key. Move that section to the end of the file yourself"
 		);
 		// once the section stands at the end, the same pick goes through
@@ -2386,7 +2386,7 @@ mod tests {
 		let setup = smol::block_on(signing.setup(&usual, Path::new("/signers")));
 		let set_up = smol::block_on(signing.set_up(&setup.expect("a setup")));
 		// the usual key is written, and it signs for the host too, which is what the words say
-		assert_eq!(set_up, Err(GitError::LeadNotLast));
+		assert_eq!(set_up, Err(Failure::LeadNotLast));
 		let signs = |host: &str| sandbox.signs_with(&[&format!("git@{host}:o/r")]);
 		let by_usual = (text(&usual), String::from("ssh"));
 		assert_eq!(signs("other.net"), by_usual);
@@ -2395,7 +2395,7 @@ mod tests {
 		assert_eq!(entries.len(), 2);
 		// the undo puts the old key back, says the same, and is kept, so that the second try takes the rest away
 		let by_old = (String::from("/k/old.pub"), String::from("ssh"));
-		assert_eq!(smol::block_on(signing.undo(None)), Err(GitError::LeadNotLast));
+		assert_eq!(smol::block_on(signing.undo(None)), Err(Failure::LeadNotLast));
 		assert_eq!(signs("other.net"), by_old);
 		assert_eq!(signing.undoable().entries, entries);
 		let undone = String::from("Set up signing");

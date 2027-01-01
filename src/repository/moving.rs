@@ -2,9 +2,10 @@ use {
 	super::{Folder, ListError, Repositories, Unusable, protection::Protection},
 	crate::{
 		command::Runner,
-		git::{GitError, Repository, Stays, Still, WorkingTree},
+		git::{Repository, Stays, Still, WorkingTree},
 		settings::{SettingsError, SettingsFile},
 		undo,
+		vcs::Failure,
 	},
 	rustix::fs::{
 		CWD, RenameFlags, XattrFlags, fsync, lgetxattr, lgetxattr_query, llistxattr, llistxattr_query, lsetxattr,
@@ -40,7 +41,7 @@ pub enum MoveError {
 	IntoItself,
 	Stays(Stays),
 	/// the folder would not open as a repository, or git would not take a working tree of its own elsewhere
-	Git(GitError),
+	Git(Failure),
 	/// a move that began earlier has not come to its end
 	Unfinished,
 	/// the notes that a move keeps of its steps could not be read or written
@@ -158,7 +159,7 @@ pub enum Remains {
 	/// nothing stands anymore where the repository arrived, and its old folder may still hold it
 	Lost { from: Folder, to: Folder },
 	/// linked working trees that git could not point at the new place
-	Unrepaired(GitError),
+	Unrepaired(Failure),
 	/// a copy that was never put into place, of an original that is not known to be where it was
 	/// it may be all there is of the repository, so it is left as it is and the move stays unfinished
 	Unplaced {
@@ -1097,11 +1098,12 @@ mod tests {
 		super::{Disk, Journal, Move, MoveError, Protection, Remains, Step, Tree},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Allowed, AtStake, Done, GitError, NamedProgram, NewWorktree, Repository, Stays, TreeBranch, Upto},
+			git::{Action, Allowed, AtStake, Done, NamedProgram, NewWorktree, Repository, Stays, TreeBranch, Upto},
 			repository::{Folder, ListError, Listed, Unusable},
 			sandbox::{Sandbox, Snapshot},
 			settings::{Settings, SettingsError, SettingsFile},
 			undo,
+			vcs::Failure,
 		},
 		rustix::{
 			fs::{XattrFlags, lsetxattr},
@@ -1666,12 +1668,12 @@ mod tests {
 			assert_eq!(moved(&inner, &to), Err(MoveError::Stays(Stays::Submodule)), "{disk:?}");
 			assert_eq!(moved(&part, &to), Err(MoveError::Stays(Stays::KeptElsewhere)), "{disk:?}");
 			let refused = moved(&plain, &to);
-			let Err(MoveError::Git(GitError::Refused(outcome))) = refused else { panic!("{refused:?}") };
+			let Err(MoveError::Git(Failure::Refused(outcome))) = refused else { panic!("{refused:?}") };
 			assert_eq!(outcome.exit, Some(128), "{disk:?}");
 			assert_eq!(moved(&gone, &to), Err(MoveError::NotMoved(ErrorKind::NotFound)), "{disk:?}");
 			// git runs nothing for a move that the repository names, and still nobody allowed these programs
 			let refused = moved(&named, &to);
-			assert!(matches!(refused, Err(MoveError::Git(GitError::NamesPrograms(_)))), "{refused:?}");
+			assert!(matches!(refused, Err(MoveError::Git(Failure::NamesPrograms(_)))), "{refused:?}");
 			assert_eq!(moved(&unlisted, &to), Err(MoveError::List(ListError::NotListed)), "{disk:?}");
 			// the folder of another entry, also one that is gone from the disk
 			assert_eq!(moved(&outer, &gone), Err(MoveError::List(ListError::FolderTaken)), "{disk:?}");
@@ -1821,7 +1823,7 @@ mod tests {
 		let again = parent.join("again");
 		for disk in Sandbox::BOTH_WAYS {
 			let refused = sandbox.moved(disk, &to, &again, &mut settings);
-			let Err(MoveError::Git(GitError::Refused(outcome))) = refused else { panic!("{refused:?}") };
+			let Err(MoveError::Git(Failure::Refused(outcome))) = refused else { panic!("{refused:?}") };
 			let said = String::from_utf8_lossy(&outcome.errors);
 			assert!(said.contains("cannot move a locked working tree"), "{said}");
 		}
@@ -1863,7 +1865,7 @@ mod tests {
 		let start = sandbox.snapshot(&to);
 		// the undo of making it is about the old folder, and the one that went elsewhere is not its to remove
 		let undone = sandbox.apply(&main, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::UndoStale(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::UndoStale(_))), "{undone:?}");
 		assert_eq!(sandbox.snapshot(&to), start);
 		let listed = settings.repositories.listed()[1].clone();
 		assert_eq!((&listed.folder, &listed.name[..]), (&Folder::of(&to), "Second"));
@@ -2844,7 +2846,7 @@ mod tests {
 			let mut settings = sandbox.listing(&[&from, &killed]);
 			let whole = Sandbox::manifest(&from);
 			let moved = sandbox.moved(disk, &from, &parent.join("project"), &mut settings);
-			let Ok([Remains::Unrepaired(GitError::Refused(outcome))]) = moved.as_deref() else { panic!("{moved:?}") };
+			let Ok([Remains::Unrepaired(Failure::Refused(outcome))]) = moved.as_deref() else { panic!("{moved:?}") };
 			assert_eq!(outcome.errors, b"fatal: no\n", "{disk:?}");
 			assert_eq!(Sandbox::manifest(&parent.join("project")), whole, "{disk:?}");
 			assert!(from.symlink_metadata().is_err(), "{disk:?}");
@@ -2853,7 +2855,7 @@ mod tests {
 			let to = parent.join("killed");
 			assert_eq!(sandbox.killed((&killed, &to), &mut settings, steps, None), Ok(()));
 			let (_, found) = sandbox.restarted();
-			let Ok([Remains::Unrepaired(GitError::Refused(outcome))]) = found.as_deref() else { panic!("{found:?}") };
+			let Ok([Remains::Unrepaired(Failure::Refused(outcome))]) = found.as_deref() else { panic!("{found:?}") };
 			assert_eq!(outcome.errors, b"fatal: no\n", "{disk:?}");
 			assert_eq!(sandbox.restarted().1, Ok(Vec::new()));
 			assert_eq!(sandbox.listed_on_disk_all(), [parent.join("project"), to], "{disk:?}");

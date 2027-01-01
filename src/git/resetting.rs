@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Done, GitError, Repository, Risk},
+	super::{Commit, Done, Failure, Repository, Risk},
 	crate::{
 		command::{Effect, Invocation},
 		undo::{Entry, JournalError, Kind, State},
@@ -11,15 +11,15 @@ impl Repository {
 	/// sets the branch that is checked out, or a checkout without a branch, to a commit
 	/// with my changes kept nothing else moves, so that everything between the two commits shows as staged
 	/// otherwise the files go along, and git refuses where that would overwrite a change of mine
-	pub(super) async fn reset(&self, to: &OsStr, keeps_changes: bool, asked: Risk) -> Result<Done, GitError> {
+	pub(super) async fn reset(&self, to: &OsStr, keeps_changes: bool, asked: Risk) -> Result<Done, Failure> {
 		// git ends a pick or a revert that waits without a word, and no undo could have it wait again
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		let hash = self.resolved(to).await?;
 		// a reset waits for its turn, so by now it can reach what others have, where it did not when i was asked
 		if self.reset_risk(OsStr::new(&hash)).await? > asked {
-			return Err(GitError::ResetsAnother);
+			return Err(Failure::ResetsAnother);
 		}
 		let (way, before) = match keeps_changes {
 			true => ("--soft", self.head().await?),
@@ -39,17 +39,17 @@ impl Repository {
 	}
 
 	/// takes a reset back: the branch goes to the commit it left, and what was staged is staged again
-	pub(super) async fn put_reset_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn put_reset_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let State::Head { commit, index, .. } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// moving the branch in the middle of a merge or a rebase would pull the ground from under it
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// what git has cleaned away since can never come back
 		if !self.holds(commit.iter().chain(index)).await? {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let (Some(commit), Some(index)) = (commit, index) else {
 			return self.put_branch_alone_back(entry, after, now).await;
@@ -95,7 +95,7 @@ impl Repository {
 		after: &'undo State,
 		now: &'undo State,
 		staged: &'undo BTreeSet<PathBuf>,
-	) -> Pin<Box<dyn Future<Output = Result<Option<Done>, GitError>> + Send + 'undo>> {
+	) -> Pin<Box<dyn Future<Output = Result<Option<Done>, Failure>> + Send + 'undo>> {
 		Box::pin(async move {
 			let (
 				State::Head { branch, commit: commit @ Some(back_at), index: index @ Some(wanted), .. },
@@ -160,7 +160,7 @@ impl Repository {
 
 	/// whether all that differs from what the reset left is that some paths are staged as a tree has them, which is
 	/// how far an undo got where the app died after its first step
-	async fn is_staged_again(&self, after: &State, now: &State, tree: &str, paths: &[PathBuf]) -> Result<bool, GitError> {
+	async fn is_staged_again(&self, after: &State, now: &State, tree: &str, paths: &[PathBuf]) -> Result<bool, Failure> {
 		let (State::Head { index: Some(left), .. }, State::Head { index: Some(found), .. }) = (after, now) else {
 			return Ok(false);
 		};
@@ -177,12 +177,12 @@ impl Repository {
 	}
 
 	/// takes a reset back that moved nothing but the branch
-	async fn put_branch_alone_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	async fn put_branch_alone_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let (State::Head { branch, commit, .. }, State::Head { commit: Some(made), .. }) = (&entry.before, after) else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		if now != after {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		self.move_branch_back(branch, commit, made, "gooey: undo reset").await?;
 		self.journal().retire(entry.id)?;
@@ -190,7 +190,7 @@ impl Repository {
 	}
 
 	/// gives some paths of the index what a tree has for them, and touches no file
-	async fn stage_as_in(&self, tree: &str, paths: &[PathBuf]) -> Result<(), GitError> {
+	async fn stage_as_in(&self, tree: &str, paths: &[PathBuf]) -> Result<(), Failure> {
 		// without a name git would take it for a reset of everything
 		if paths.is_empty() {
 			return Ok(());
@@ -207,7 +207,7 @@ mod tests {
 	use {
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, GitError, Repository, Risk},
+			git::{Action, Done, Failure, Repository, Risk},
 			sandbox::Sandbox,
 			undo::{Journal, Kind},
 		},
@@ -266,12 +266,12 @@ mod tests {
 			}
 		}
 
-		fn taken_back(to: &str) -> Result<Done, GitError> {
+		fn taken_back(to: &str) -> Result<Done, Failure> {
 			Ok(Done::Undone(format!("Reset to {}", &to[..8])))
 		}
 
-		fn stale(to: &str) -> Result<Done, GitError> {
-			Err(GitError::UndoStale(format!("Reset to {}", &to[..8])))
+		fn stale(to: &str) -> Result<Done, Failure> {
+			Err(Failure::UndoStale(format!("Reset to {}", &to[..8])))
 		}
 
 		/// a repository of its own with one commit, in a folder of another one, which is a submodule there once
@@ -366,7 +366,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::reset_to(&first, false));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{file} {stages}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{file} {stages}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{file} {stages}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{file} {stages}");
 			// the way that writes no file has nothing to write over
@@ -439,20 +439,20 @@ mod tests {
 		let (folder, _) = sandbox.with_three_commits("words");
 		sandbox.with_work_on_top(&folder);
 		let start = sandbox.snapshot(&folder);
-		let looks_like_an_option = GitError::Invocation(InvocationError::OperandLooksLikeOption);
+		let looks_like_an_option = Failure::Invocation(InvocationError::OperandLooksLikeOption);
 		for (word, refusal) in [
 			("--hard", looks_like_an_option.clone()),
 			("--soft", looks_like_an_option.clone()),
 			("-", looks_like_an_option),
-			("", GitError::NoSuchCommit),
-			("nothing of that name", GitError::NoSuchCommit),
-			("HEAD~99", GitError::NoSuchCommit),
+			("", Failure::NoSuchCommit),
+			("nothing of that name", Failure::NoSuchCommit),
+			("HEAD~99", Failure::NoSuchCommit),
 			// a tree, a file, every commit but one, and a range
-			("HEAD^{tree}", GitError::NoSuchCommit),
-			("file", GitError::NoSuchCommit),
-			("^main", GitError::NoSuchCommit),
-			("main~2..main", GitError::NoSuchCommit),
-			("main~2 main", GitError::NoSuchCommit),
+			("HEAD^{tree}", Failure::NoSuchCommit),
+			("file", Failure::NoSuchCommit),
+			("^main", Failure::NoSuchCommit),
+			("main~2..main", Failure::NoSuchCommit),
+			("main~2 main", Failure::NoSuchCommit),
 		] {
 			for keeps_changes in WAYS {
 				assert_eq!(
@@ -505,7 +505,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		// git has nothing to go by for the files, and says so
 		let refused = sandbox.apply(&folder, Sandbox::reset_to(&first, false));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		sandbox.resets(&folder, &first, true);
@@ -609,7 +609,7 @@ mod tests {
 			for keeps_changes in WAYS {
 				assert_eq!(
 					sandbox.apply(&folder, Sandbox::reset_to(&first, keeps_changes)),
-					Err(GitError::OperationInProgress),
+					Err(Failure::OperationInProgress),
 					"{command:?} {keeps_changes}"
 				);
 				assert_eq!(sandbox.snapshot(&folder), stopped, "{command:?} {keeps_changes}");
@@ -633,7 +633,7 @@ mod tests {
 		for keeps_changes in WAYS {
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::reset_to(&first, keeps_changes)),
-				Err(GitError::OperationInProgress),
+				Err(Failure::OperationInProgress),
 				"{keeps_changes}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), conflict, "{keeps_changes}");
@@ -672,7 +672,7 @@ mod tests {
 				// git moves no files to another commit until the series is over, which is its own to say
 				let left = sandbox.snapshot(&folder);
 				let refused = sandbox.apply(&folder, Action::Undo(None));
-				assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+				assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 				assert_eq!(sandbox.snapshot(&folder), left);
 				in_progress("after the refusal");
 				sandbox.git(&folder, &["cherry-pick", "--quit"]);
@@ -700,7 +700,7 @@ mod tests {
 			}
 			sandbox.git(&folder, &["merge", "--quiet", "--no-commit", "--no-ff", "side"]);
 			let merging = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress), "{keeps_changes}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress), "{keeps_changes}");
 			assert_eq!(sandbox.snapshot(&folder), merging, "{keeps_changes}");
 			assert!(folder.join(".git/MERGE_HEAD").exists(), "{keeps_changes}");
 			// and once the merge is given up, the reset can still be taken back
@@ -730,7 +730,7 @@ mod tests {
 					sandbox.goes_over_and_back(&folder, reset, &[obstacle], &[]);
 				} else {
 					let refused = sandbox.apply(&folder, Sandbox::reset_to(&third, false));
-					assert!(matches!(refused, Err(GitError::Refused(_))), "{case}: {refused:?}");
+					assert!(matches!(refused, Err(Failure::Refused(_))), "{case}: {refused:?}");
 					assert_eq!(sandbox.undoable(&folder), Ok(None), "{case}");
 				}
 				assert_eq!(sandbox.snapshot(&folder), start, "{case}");
@@ -1010,7 +1010,7 @@ mod tests {
 			let inside = sandbox.snapshot(&inner);
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::reset_to(&with_the_file, false)),
-				Err(GitError::UntrackedInTheWay(PathBuf::from(in_the_way))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from(in_the_way))),
 				"{name}"
 			);
 			assert!(inner.join(".git").is_dir(), "{name}: the submodule is gone");
@@ -1042,7 +1042,7 @@ mod tests {
 		let inside = sandbox.snapshot(&inner);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("inner/.git")))
+			Err(Failure::UntrackedInTheWay(PathBuf::from("inner/.git")))
 		);
 		assert_eq!(sandbox.snapshot(&inner), inside);
 		assert_eq!(sandbox.snapshot(&folder), since);
@@ -1112,7 +1112,7 @@ mod tests {
 			fs::write(folder.join(in_the_way), b"nowhere else\n").expect("written");
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::reset_to(&with_it, false));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{name}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{name}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{name}");
 		}
 	}
@@ -1148,7 +1148,7 @@ mod tests {
 			let lock = folder.join(".git/refs/heads/main.lock");
 			fs::write(&lock, b"").expect("a lock");
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{keeps_changes}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{keeps_changes}: {refused:?}");
 			assert!(lock.exists(), "{keeps_changes}: the app removed a lock of git");
 			assert_eq!(sandbox.snapshot(&folder), left, "{keeps_changes}");
 			// and once the lock is gone, the way back is still there
@@ -1183,7 +1183,7 @@ mod tests {
 			let full = sandbox.root().join("full");
 			fs::write(&full, b"").expect("written");
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{command}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{command}: {refused:?}");
 			fs::remove_file(&full).expect("removed");
 			assert_eq!(sandbox.snapshot(&folder), left, "{command}");
 			// and once there is room again, the way back is still there
@@ -1233,7 +1233,7 @@ mod tests {
 				continue;
 			}
 			// git says which file is in the way, and once it is as git wrote it, the undo works
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			fs::write(folder.join("file"), b"1\n").expect("written");
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Sandbox::taken_back(&first));
 			assert_eq!(sandbox.snapshot(&folder), start);
@@ -1256,8 +1256,8 @@ mod tests {
 			let since = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			match ignored {
-				true => assert_eq!(refused, Err(GitError::IgnoredInTheWay(PathBuf::from("second")))),
-				false => assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}"),
+				true => assert_eq!(refused, Err(Failure::IgnoredInTheWay(PathBuf::from("second")))),
+				false => assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}"),
 			}
 			assert_eq!(sandbox.snapshot(&folder), since, "{ignored}");
 			// and once it is out of the way, everything comes back
@@ -1312,7 +1312,7 @@ mod tests {
 					None => fs::write(folder.join(".git/refs/heads/main.lock"), b"").expect("a lock"),
 				}
 				let reset = sandbox.apply(&folder, Sandbox::reset_to(&first, keeps_changes));
-				assert!(matches!(reset, Err(GitError::Refused(_))), "{hook:?} {keeps_changes}: {reset:?}");
+				assert!(matches!(reset, Err(Failure::Refused(_))), "{hook:?} {keeps_changes}: {reset:?}");
 				// and what stopped git is still there when i ask for the way back
 				let undone = sandbox.apply(&folder, Action::Undo(None));
 				let expected = match keeps_changes {
@@ -1344,7 +1344,7 @@ mod tests {
 			// one that writes files can have been stopped among them, and nothing tells my changes from its own
 			let answer = match keeps_changes {
 				true => Ok(Done::never_happened("Reset")),
-				false => Err(GitError::UndoInterrupted(String::from("Reset"))),
+				false => Err(Failure::UndoInterrupted(String::from("Reset"))),
 			};
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), answer, "{keeps_changes}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{keeps_changes}");
@@ -1356,7 +1356,7 @@ mod tests {
 			let left = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoInterrupted(String::from("Reset"))),
+				Err(Failure::UndoInterrupted(String::from("Reset"))),
 				"{keeps_changes}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), left, "{keeps_changes}");
@@ -1403,7 +1403,7 @@ mod tests {
 		assert!(!ran.exists(), "the program ran");
 		// every further action asks about the program first, the way back among them
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		assert!(!ran.exists(), "the program ran");
 		assert!(matches!(sandbox.undoable(&folder), Ok(Some(_))));
 	}
@@ -1436,7 +1436,7 @@ mod tests {
 			let since = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::HiddenInTheWay(PathBuf::from(file))),
+				Err(Failure::HiddenInTheWay(PathBuf::from(file))),
 				"{file}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), since, "{file}");
@@ -1473,7 +1473,7 @@ mod tests {
 				// by my rule the file that git has just written looks changed, and git writes over no such file
 				let left = sandbox.snapshot(&folder);
 				let refused = sandbox.apply(&folder, Action::Undo(None));
-				assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+				assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 				assert_eq!(sandbox.snapshot(&folder), left);
 				// and once my change is out of the way, the undo works
 				let theirs = b"file text eol=crlf\n";
@@ -1494,7 +1494,7 @@ mod tests {
 		sandbox.git(&folder, &["rm", "--quiet", "--cached", "second"]);
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::reset_to(&first, false));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -1523,7 +1523,7 @@ mod tests {
 		let repository = sandbox.open(&folder);
 		let (branch, before) = (Some(b"refs/heads/main".to_vec()), Some(third));
 		let moved = repository.move_branch_back(&branch, &before, &first, "a test");
-		assert!(matches!(smol::block_on(moved), Err(GitError::Refused(_))));
+		assert!(matches!(smol::block_on(moved), Err(Failure::Refused(_))));
 		assert_eq!(sandbox.snapshot(&folder), since);
 	}
 
@@ -1592,7 +1592,7 @@ mod tests {
 		assert_eq!(risk("topic"), Ok(Risk::NeverPushed));
 		sandbox.commit(&folder, "untouched", "2\n");
 		assert_eq!(risk("HEAD~1"), Ok(Risk::Main));
-		assert_eq!(risk("no such thing"), Err(GitError::NoSuchCommit));
+		assert_eq!(risk("no such thing"), Err(Failure::NoSuchCommit));
 	}
 
 	#[test]
@@ -1605,7 +1605,7 @@ mod tests {
 		let reset = |asked| Action::Reset { to: OsString::from("HEAD~1"), keeps_changes: true, asked };
 		sandbox.git(&folder, &["push", "--quiet", "origin", "topic"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, reset(Risk::NeverPushed)), Err(GitError::ResetsAnother));
+		assert_eq!(sandbox.apply(&folder, reset(Risk::NeverPushed)), Err(Failure::ResetsAnother));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		let done = sandbox.apply(&folder, reset(Risk::Pushed));
 		assert!(matches!(done, Ok(Done::Reset(_))), "{done:?}");

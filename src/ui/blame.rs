@@ -15,10 +15,7 @@ use {
 		sticky::StickyHeading,
 		syntax::{Shades, Shading},
 	},
-	crate::{
-		git::GitError,
-		vcs::{Blame, BlamedCommit, Body, Commit, Content, FileDiff, Repository},
-	},
+	crate::vcs::{Blame, BlamedCommit, Body, Commit, Content, Failure, FileDiff, Repository},
 	gpui::{
 		AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
 		HighlightStyle, Hsla, IntoElement, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy,
@@ -134,12 +131,12 @@ impl Shown {
 		path: &Path,
 		commit: Option<&str>,
 		renderer: SvgRenderer,
-	) -> Result<Self, GitError> {
+	) -> Result<Self, Failure> {
 		let mut bytes = match repository.file_content(path, commit).await {
-			Err(GitError::FileUnreadable(ErrorKind::NotFound)) => {
+			Err(Failure::FileUnreadable(ErrorKind::NotFound)) => {
 				return Ok(Self::words("This file is gone"));
 			}
-			Err(GitError::FileUnreadable(ErrorKind::IsADirectory)) => {
+			Err(Failure::FileUnreadable(ErrorKind::IsADirectory)) => {
 				return Ok(Self::words("This file is gone and there's a folder in its place"));
 			}
 			content => match content? {
@@ -420,14 +417,14 @@ impl BlameView {
 		cx.notify();
 	}
 
-	fn has_same_lines(&self, read: &Result<Shown, GitError>) -> bool {
+	fn has_same_lines(&self, read: &Result<Shown, Failure>) -> bool {
 		match (&self.shown, read) {
 			(Loaded::Ready(Shown::Lines { sources: old, .. }), Ok(Shown::Lines { sources, .. })) => old == sources,
 			_ => false,
 		}
 	}
 
-	fn blamed(&mut self, blamed: Result<Shown, GitError>, cx: &mut Context<Self>) {
+	fn blamed(&mut self, blamed: Result<Shown, Failure>, cx: &mut Context<Self>) {
 		// the lines and what was found in them stay, unless the file has changed since they were read
 		let same = self.has_same_lines(&blamed);
 		match blamed {
@@ -449,8 +446,8 @@ impl BlameView {
 	}
 
 	/// a refresh runs into the same refusal and brings up the question
-	fn refused(&self, error: &GitError, cx: &mut Context<Self>) {
-		if matches!(error, GitError::NamesPrograms(_)) {
+	fn refused(&self, error: &Failure, cx: &mut Context<Self>) {
+		if matches!(error, Failure::NamesPrograms(_)) {
 			self.session.update(cx, |session, cx| session.refresh(cx));
 		}
 	}
@@ -982,7 +979,7 @@ mod tests {
 	use {
 		super::{BlameView, Hits, Loaded, Origins, Shown},
 		crate::{
-			git::{GitError, Repository},
+			git::Repository,
 			sandbox::{Random, Sandbox},
 			ui::{
 				Gooey,
@@ -991,7 +988,7 @@ mod tests {
 				session::Session,
 				syntax::{Shade, Shades},
 			},
-			vcs::{Blame, BlamedCommit, BlamedLine, Commit, Person},
+			vcs::{Blame, BlamedCommit, BlamedLine, Commit, Failure, Person},
 		},
 		gpui::{
 			AppContext, Bounds, Entity, HighlightStyle, Hsla, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
@@ -1638,7 +1635,7 @@ mod tests {
 			let is_said = view.read_with(cx, |view, _| match &view.shown {
 				Loaded::Ready(Shown::Lines { texts, origins, .. }) => {
 					assert_eq!(texts[..], [SharedString::from("one")]);
-					matches!(origins, Loaded::Failed(GitError::Refused(_)))
+					matches!(origins, Loaded::Failed(Failure::Refused(_)))
 				}
 				_ => false,
 			});

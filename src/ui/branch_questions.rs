@@ -218,14 +218,14 @@ impl Session {
 mod tests {
 	use {
 		crate::{
-			git::{Action, Done, GitError, MergeCommit, OwnCommits, Rewrite, Risk},
+			git::{Action, Done, MergeCommit, OwnCommits, Rewrite, Risk},
 			sandbox::Sandbox,
 			settings::Ticks,
 			ui::{
 				question::{Field, Question},
 				session::Opened,
 			},
-			vcs::References,
+			vcs::{Failure, References},
 		},
 		gpui::TestAppContext,
 		std::{
@@ -379,7 +379,7 @@ mod tests {
 		assert_eq!(question.text, "Deletes the local branch \u{201c}other\u{201d}. Remote branches stay.");
 		// it holds a commit that no other branch does
 		let kept = question.answered(&[false], &[]).expect("an answer");
-		assert_eq!(sandbox.apply(&folder, kept), Err(GitError::OnlyOnThisBranch(OsString::from("other"))));
+		assert_eq!(sandbox.apply(&folder, kept), Err(Failure::OnlyOnThisBranch(OsString::from("other"))));
 		let gone = question.answered(&[true], &[]).expect("an answer");
 		assert!(matches!(sandbox.apply(&folder, gone), Ok(Done::Deleted(_))));
 		let branches = ["--format=%(refname:short)", "refs/heads"];

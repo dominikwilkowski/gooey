@@ -1,6 +1,9 @@
 use {
 	super::{Finished, Loaded, NowWaits, Report, Running, Session},
-	crate::git::{Action, Done, GitError, Reach},
+	crate::{
+		git::{Action, Done, Reach},
+		vcs::Failure,
+	},
 	gpui::Context,
 	smol::channel::{self, Sender},
 	std::{
@@ -21,7 +24,7 @@ impl Session {
 	pub fn pretend(
 		&mut self,
 		action: &Action,
-		ends: Option<(Duration, Result<Done, GitError>)>,
+		ends: Option<(Duration, Result<Done, Failure>)>,
 		cx: &mut Context<Self>,
 	) -> u64 {
 		let ticket = self.announce(action, cx);
@@ -38,7 +41,7 @@ impl Session {
 					let is_stopped = stopped.try_recv().is_ok();
 					let over = ends.as_ref().filter(|(after, _)| elapsed >= *after);
 					let over = over.map(|(_, result)| result.clone());
-					let result = if is_stopped { Some(Err(GitError::Stopped)) } else { over };
+					let result = if is_stopped { Some(Err(Failure::Stopped)) } else { over };
 					let is_over = result.is_some() || this.open_activity(ticket).is_none();
 					if !is_over && real.is_none() {
 						real = this.take_turn(ticket, &stop, clock.now());
@@ -80,7 +83,7 @@ impl Session {
 	}
 
 	/// ends it as the end of a real change does
-	fn end_pretended(&mut self, ticket: u64, result: Result<Done, GitError>, cx: &mut Context<Self>) {
+	fn end_pretended(&mut self, ticket: u64, result: Result<Done, Failure>, cx: &mut Context<Self>) {
 		let Some(activity) = self.open_activity(ticket) else {
 			return;
 		};
@@ -93,9 +96,9 @@ impl Session {
 		if result.is_err() {
 			self.call_off_behind(ticket, cx);
 		}
-		let waits = matches!(result, Err(GitError::InConflict) | Ok(Done::AppliedWithConflicts { .. }));
+		let waits = matches!(result, Err(Failure::InConflict) | Ok(Done::AppliedWithConflicts { .. }));
 		match result {
-			Err(GitError::InConflict) => self.report = None,
+			Err(Failure::InConflict) => self.report = None,
 			Err(error) => self.report_failure(error, cx),
 			Ok(done) => {
 				let mut activity = self.activity.iter();
@@ -116,8 +119,8 @@ impl Session {
 	}
 
 	/// lets every view look as if git gave this answer to each of its questions, or none yet, until the next refresh
-	pub fn pretend_answer(&mut self, error: Option<&GitError>, cx: &mut Context<Self>) {
-		fn answer<Value>(error: Option<&GitError>) -> Loaded<Value> {
+	pub fn pretend_answer(&mut self, error: Option<&Failure>, cx: &mut Context<Self>) {
+		fn answer<Value>(error: Option<&Failure>) -> Loaded<Value> {
 			error.map_or(Loaded::Loading, |error| Loaded::Failed(error.clone()))
 		}
 		self.refreshing = None;
@@ -133,9 +136,10 @@ impl Session {
 mod tests {
 	use {
 		crate::{
-			git::{Action, Done, FetchFrom, GitError},
+			git::{Action, Done, FetchFrom},
 			sandbox::Sandbox,
 			ui::{debug_screen::samples::Samples, session::Opened},
+			vcs::Failure,
 		},
 		std::time::Duration,
 	};
@@ -149,7 +153,7 @@ mod tests {
 			}
 		}
 
-		fn pretend(&mut self, action: &Action, ends: Option<(Duration, Result<Done, GitError>)>) -> u64 {
+		fn pretend(&mut self, action: &Action, ends: Option<(Duration, Result<Done, Failure>)>) -> u64 {
 			self.cx.update(|cx| self.session.update(cx, |session, cx| session.pretend(action, ends, cx)))
 		}
 	}

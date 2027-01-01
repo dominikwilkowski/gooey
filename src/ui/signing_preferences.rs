@@ -11,9 +11,11 @@ use {
 		repository_settings::RepositorySettings,
 		setting_changes::AtHome,
 	},
-	crate::git::{
-		AllowedSigners, Committer, Done, GitError, GpgKey, PublicKey, Setting, Signer, Signing, SigningKey, SignsWith,
-		Switch,
+	crate::{
+		git::{
+			AllowedSigners, Committer, Done, GpgKey, PublicKey, Setting, Signer, Signing, SigningKey, SignsWith, Switch,
+		},
+		vcs::Failure,
 	},
 	gpui::{
 		AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -42,10 +44,10 @@ struct Listed {
 
 /// what was read for the tab, where each part can fail without the others
 struct Found {
-	committer: Result<Committer, GitError>,
-	keys: Result<Vec<PublicKey>, GitError>,
+	committer: Result<Committer, Failure>,
+	keys: Result<Vec<PublicKey>, Failure>,
 	/// nothing where my own config names no file of allowed signers
-	signers: Result<Option<Listed>, GitError>,
+	signers: Result<Option<Listed>, Failure>,
 }
 
 impl Found {
@@ -57,7 +59,7 @@ impl Found {
 		Self { committer: signing.committer().await, keys, signers: Self::signers(&signing).await }
 	}
 
-	async fn signers(signing: &Signing) -> Result<Option<Listed>, GitError> {
+	async fn signers(signing: &Signing) -> Result<Option<Listed>, Failure> {
 		let Some(file) = signing.allowed_signers().await? else {
 			return Ok(None);
 		};
@@ -75,11 +77,11 @@ impl Found {
 #[derive(Clone, Default)]
 struct Kept {
 	/// nothing until it was read for the first time
-	committer: Option<Result<Committer, GitError>>,
-	keys: Option<Result<Vec<PublicKey>, GitError>>,
-	signers: Option<Result<Option<Listed>, GitError>>,
+	committer: Option<Result<Committer, Failure>>,
+	keys: Option<Result<Vec<PublicKey>, Failure>>,
+	signers: Option<Result<Option<Listed>, Failure>>,
 	/// the keys of gpg that can sign, and nothing in it where gpg is not installed
-	gpg: Option<Result<Option<Arc<Vec<GpgKey>>>, GitError>>,
+	gpg: Option<Result<Option<Arc<Vec<GpgKey>>>, Failure>>,
 }
 
 impl Global for Kept {}
@@ -87,7 +89,7 @@ impl Global for Kept {}
 impl Kept {
 	/// takes a part as it was read just now, by the one rule for all of them: what can't be read anew never takes
 	/// the place of what was read before, which stays in sight, and why it could not is handed back to be said
-	fn renew<Part>(part: &mut Option<Result<Part, GitError>>, read: Result<Part, GitError>) -> Option<GitError> {
+	fn renew<Part>(part: &mut Option<Result<Part, Failure>>, read: Result<Part, Failure>) -> Option<Failure> {
 		match (read, &*part) {
 			(Err(error), Some(Ok(_))) => Some(error),
 			(read, _) => {
@@ -101,10 +103,10 @@ impl Kept {
 /// why each part could not be read anew, while what was read of it before stays in sight
 #[derive(Default)]
 struct NotRead {
-	committer: Option<GitError>,
-	keys: Option<GitError>,
-	signers: Option<GitError>,
-	gpg: Option<GitError>,
+	committer: Option<Failure>,
+	keys: Option<Failure>,
+	signers: Option<Failure>,
+	gpg: Option<Failure>,
 }
 
 /// the tab with my signing key, what it signs, and whose signatures count
@@ -293,10 +295,10 @@ impl SigningPreferences {
 	}
 
 	/// where most people keep the list of allowed signers
-	fn default_list(signing: &Signing) -> Result<PathBuf, GitError> {
+	fn default_list(signing: &Signing) -> Result<PathBuf, Failure> {
 		let folder = signing.keys_folder();
 		let list = folder.map(|folder| folder.join("allowed_signers"));
-		list.ok_or(GitError::FileUnreadable(ErrorKind::NotFound))
+		list.ok_or(Failure::FileUnreadable(ErrorKind::NotFound))
 	}
 
 	fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,7 +363,7 @@ impl SigningPreferences {
 		});
 	}
 
-	fn failure(error: &GitError, cx: &App) -> AnyElement {
+	fn failure(error: &Failure, cx: &App) -> AnyElement {
 		Preferences::lines(error.to_string()).text_color(cx.theme().danger).into_any_element()
 	}
 
@@ -370,7 +372,7 @@ impl SigningPreferences {
 		shown: Option<AnyElement>,
 		selector: &'static str,
 		words: &'static str,
-		not_read: &Option<GitError>,
+		not_read: &Option<Failure>,
 		cx: &App,
 	) -> Option<AnyElement> {
 		let Some(error) = not_read else {
@@ -812,7 +814,7 @@ mod tests {
 	use {
 		super::SigningPreferences,
 		crate::{
-			git::{AllowedSigners, GitError, GpgKey, Setting, Setup, Signing, SigningKey, SignsWith, Switch},
+			git::{AllowedSigners, GpgKey, Setting, Setup, Signing, SigningKey, SignsWith, Switch},
 			sandbox::Sandbox,
 			ui::{
 				Gooey,
@@ -821,7 +823,7 @@ mod tests {
 				preferences::Preferences,
 				repository_settings::RepositorySettings,
 			},
-			vcs::Signature,
+			vcs::{Failure, Signature},
 		},
 		gpui::{Background, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size},
 		gpui_component::{ActiveTheme, WindowExt},
@@ -1259,7 +1261,7 @@ mod tests {
 		// what the sheet was made from is not there any more, so nothing is written over it
 		sandbox.configured_for_me("commit.gpgSign", "1");
 		Preferences::click("change-settings", cx);
-		let said: &'static str = format!("notice {}", GitError::SettingsChangedSince).leak();
+		let said: &'static str = format!("notice {}", Failure::SettingsChangedSince).leak();
 		Preferences::until(cx, |cx| cx.debug_bounds(said).is_some());
 		let written = sandbox.settings_of_mine();
 		assert!(written.contains(&String::from("commit.gpgsign\n1")));

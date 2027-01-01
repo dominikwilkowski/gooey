@@ -1,6 +1,6 @@
 use {
 	super::{
-		Allowed, Done, FetchFrom, Field, GitError, Head, IndexEntry, IndexPath, NamedProgram, PushTo, Repository,
+		Allowed, Done, Failure, FetchFrom, Field, Head, IndexEntry, IndexPath, NamedProgram, PushTo, Repository,
 		Unreadable, Warnings,
 	},
 	crate::{
@@ -36,7 +36,7 @@ pub enum SubmoduleState {
 	WithLocalChanges(Option<String>),
 	/// nothing could look inside, for the reason given, such as programs that its own config names and that
 	/// nobody allowed
-	CanNotBeRead(GitError),
+	CanNotBeRead(Failure),
 }
 
 /// a repository inside the repository, of which the index records one commit
@@ -142,12 +142,12 @@ impl Mapping {
 
 impl Repository {
 	/// every submodule that the index records, with what its folder holds
-	pub async fn submodules(&self) -> Result<Vec<Submodule>, GitError> {
+	pub async fn submodules(&self) -> Result<Vec<Submodule>, Failure> {
 		let mut submodules = self.recorded_submodules().await?;
 		for submodule in &mut submodules {
 			let Some(recorded) = &submodule.recorded else {
 				let inside = self.inside(&submodule.path).await;
-				let is_cloned = !matches!(inside, Ok(None) | Err(GitError::WorkingTreeElsewhere));
+				let is_cloned = !matches!(inside, Ok(None) | Err(Failure::WorkingTreeElsewhere));
 				submodule.state = SubmoduleState::InConflict { is_cloned };
 				continue;
 			};
@@ -163,7 +163,7 @@ impl Repository {
 
 	/// the submodules of a repository that names some, and none of any other, which the disk alone tells so that
 	/// most repositories cost no command
-	pub async fn named_submodules(&self) -> Result<Vec<Submodule>, GitError> {
+	pub async fn named_submodules(&self) -> Result<Vec<Submodule>, Failure> {
 		match fs::symlink_metadata(self.folder.join(".gitmodules")).await {
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
 			_ => self.submodules().await,
@@ -172,7 +172,7 @@ impl Repository {
 
 	/// writes the address of a submodule into the settings of the repository, which is what git calls
 	/// initializing it, and clones nothing
-	pub(super) async fn initialize_submodule(&self, path: &Path) -> Result<Done, GitError> {
+	pub(super) async fn initialize_submodule(&self, path: &Path) -> Result<Done, Failure> {
 		let (_, name) = self.submodule_to_change(path).await?;
 		let options = ["submodule", "--quiet", "init"];
 		let init = Invocation::git(Effect::Writes, &self.folder, &options).paths([path]);
@@ -197,10 +197,10 @@ impl Repository {
 
 	/// checks out the commit that the repository records for a submodule, after cloning it where its folder holds
 	/// nothing yet
-	pub(super) async fn update_submodule(&self, path: &Path) -> Result<Done, GitError> {
+	pub(super) async fn update_submodule(&self, path: &Path) -> Result<Done, Failure> {
 		let (submodule, name) = self.submodule_to_change(path).await?;
 		let Some(recorded) = &submodule.recorded else {
-			return Err(GitError::SubmoduleInConflict);
+			return Err(Failure::SubmoduleInConflict);
 		};
 		// a slash at the end names the same folder, and the undo journal takes a path only as the index has it
 		let path = &submodule.path;
@@ -211,11 +211,11 @@ impl Repository {
 	}
 
 	/// what is checked out in the folder of a submodule, in the form the undo journal compares
-	pub(super) async fn submodule_checkout(&self, path: &[u8]) -> Result<State, GitError> {
+	pub(super) async fn submodule_checkout(&self, path: &[u8]) -> Result<State, Failure> {
 		let inside = match self.inside(Path::new(OsStr::from_bytes(path))).await {
 			// a folder that became a link, or whose repository git no longer finds, has nothing of this submodule
 			// checked out
-			Err(GitError::WorkingTreeElsewhere | GitError::Refused(_)) => None,
+			Err(Failure::WorkingTreeElsewhere | Failure::Refused(_)) => None,
 			inside => inside?,
 		};
 		let checkout = match inside {
@@ -226,7 +226,7 @@ impl Repository {
 	}
 
 	/// what the repository's own settings say about a submodule, in the form the undo journal compares
-	pub(super) async fn submodule_settings(&self, name: &[u8]) -> Result<State, GitError> {
+	pub(super) async fn submodule_settings(&self, name: &[u8]) -> Result<State, Failure> {
 		let section = [b"submodule.", name].concat();
 		Ok(State::SubmoduleSettings {
 			name: name.to_vec(),
@@ -241,37 +241,37 @@ impl Repository {
 		entry: &Entry,
 		after: &State,
 		now: &State,
-	) -> Result<Done, GitError> {
+	) -> Result<Done, Failure> {
 		let State::SubmoduleSettings { name, settings: before } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let State::SubmoduleSettings { settings: left, .. } = now else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a setting that was changed since would go without a trace
 		// an undo that stopped halfway left the first of the old settings, and goes on from there
 		let begun = entry.own == Some(Own::Undoing) && before.starts_with(left);
 		if now != after && !begun {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let section = [b"submodule.", &name[..]].concat();
 		self.undo_section(entry, after, &section, left, before).await
 	}
 
 	/// takes back the update of a submodule: what was checked out in its folder before is checked out again
-	pub(super) async fn put_submodule_back(&self, entry: &Entry, after: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_submodule_back(&self, entry: &Entry, after: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let State::Submodule { path, checkout: Some(before) } = &entry.before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let State::Head { branch, commit, index, .. } = &**before else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a folder that is gone, became a link or lost its repository is not what the update left, and an entry
 		// that can never be undone must not stand in the way of the ones before it
 		let inside = match self.inside(Path::new(OsStr::from_bytes(path))).await {
 			Ok(Some(inside)) => inside,
-			Ok(None) | Err(GitError::WorkingTreeElsewhere | GitError::Refused(_)) => {
+			Ok(None) | Err(Failure::WorkingTreeElsewhere | Failure::Refused(_)) => {
 				return Err(stale());
 			}
 			Err(unreadable) => return Err(unreadable),
@@ -286,7 +286,7 @@ impl Repository {
 			return Err(stale());
 		}
 		if inside.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// nothing in the submodule holds them, so its git can have cleaned them up, and then there is no way back
 		if !inside.holds(commit.iter().chain(index)).await? {
@@ -308,14 +308,14 @@ impl Repository {
 	}
 
 	/// the submodules as the index, `.gitmodules` and the settings have them
-	async fn recorded_submodules(&self) -> Result<Vec<Submodule>, GitError> {
+	async fn recorded_submodules(&self) -> Result<Vec<Submodule>, Failure> {
 		let read = |options: &[&'static str]| {
 			let asked = Invocation::git(Effect::Reads, &self.folder, options);
 			Self::read(&self.runner, asked, Warnings::SpoilTheAnswer)
 		};
 		let (index, settings) = future::zip(read(&IndexPath::LIST), self.own_settings()).await;
 		let (index, settings) = (index?, settings?);
-		let paths = IndexPath::parse(&index).ok_or(GitError::Unreadable(Unreadable::Index))?;
+		let paths = IndexPath::parse(&index).ok_or(Failure::Unreadable(Unreadable::Index))?;
 		let is_staged = paths.iter().any(|path| path.path == b".gitmodules");
 		// a link in the place of the file would have git read, and the activity log keep, a file from anywhere
 		let mappings = match fs::symlink_metadata(self.folder.join(".gitmodules")).await {
@@ -332,7 +332,7 @@ impl Repository {
 	}
 
 	/// what the repository in the folder of a submodule holds, and nothing where the folder holds none
-	async fn state_inside(&self, path: &Path, recorded: &str) -> Result<Option<SubmoduleState>, GitError> {
+	async fn state_inside(&self, path: &Path, recorded: &str) -> Result<Option<SubmoduleState>, Failure> {
 		let Some(inside) = self.inside(path).await? else {
 			return Ok(None);
 		};
@@ -353,14 +353,14 @@ impl Repository {
 	/// the repository in the folder of a submodule, and none where the folder holds none
 	/// it is opened like any other repository, so nothing looks into it before the programs that its own config
 	/// names were allowed
-	pub(super) async fn inside(&self, path: &Path) -> Result<Option<Self>, GitError> {
+	pub(super) async fn inside(&self, path: &Path) -> Result<Option<Self>, Failure> {
 		// a link on the way would lead to a repository that the index says nothing about
 		let mut folder = self.folder.clone();
 		for part in path.components() {
 			folder.push(part);
 			match fs::symlink_metadata(&folder).await {
 				Ok(metadata) if metadata.is_symlink() => {
-					return Err(GitError::WorkingTreeElsewhere);
+					return Err(Failure::WorkingTreeElsewhere);
 				}
 				_ => {}
 			}
@@ -371,7 +371,7 @@ impl Repository {
 			Err(error) if [ErrorKind::NotFound, ErrorKind::NotADirectory].contains(&error.kind()) => {
 				return Ok(None);
 			}
-			Err(error) => return Err(GitError::unreadable(error)),
+			Err(error) => return Err(Failure::unreadable(error)),
 		}
 		let runner = Arc::clone(&self.runner);
 		let inside = Box::pin(Self::open(&folder, runner, &self.allowed())).await?;
@@ -382,7 +382,7 @@ impl Repository {
 		if !is_around && Self::is_one_folder(&inside.folder, &folder).await? {
 			Ok(Some(inside))
 		} else {
-			Err(GitError::WorkingTreeElsewhere)
+			Err(Failure::WorkingTreeElsewhere)
 		}
 	}
 
@@ -406,7 +406,7 @@ impl Repository {
 	/// asks about the programs that the config of a submodule names, for a push that has git work inside every
 	/// submodule that a commit on its way changes, whether or not the index still has it
 	/// where no commit changes one, git looks into none, and nothing is opened
-	pub(super) async fn check_programs_of_submodules(&self, sends: &[u8], push: &PushTo) -> Result<(), GitError> {
+	pub(super) async fn check_programs_of_submodules(&self, sends: &[u8], push: &PushTo) -> Result<(), Failure> {
 		// on its way is what no branch of the remote has here, and every tag where the tags go along
 		let tags: &[u8] = if push.tags { b"\n--tags" } else { b"" };
 		let remote = push.place.remote.as_bytes();
@@ -423,7 +423,7 @@ impl Repository {
 			let parents = sides.iter().take_while(|byte| **byte == b':').count();
 			let mut modes = sides[parents..].split(|byte| *byte == b' ');
 			let mode = modes.nth(parents).filter(|_| parents > 0);
-			let mode = mode.ok_or(GitError::Unreadable(Unreadable::Diff))?;
+			let mode = mode.ok_or(Failure::Unreadable(Unreadable::Diff))?;
 			if mode == IndexEntry::SUBMODULE.as_bytes() {
 				submodules.insert(PathBuf::from(OsStr::from_bytes(path)));
 			}
@@ -438,26 +438,26 @@ impl Repository {
 		// the ones in the index are asked about as well
 		// the push may have nothing to do with one of those, so one that can't be opened is passed over
 		for submodule in self.recorded_submodules().await? {
-			if let Err(GitError::NamesPrograms(asked)) = self.inside(&submodule.path).await {
-				return Err(GitError::NamesPrograms(asked));
+			if let Err(Failure::NamesPrograms(asked)) = self.inside(&submodule.path).await {
+				return Err(Failure::NamesPrograms(asked));
 			}
 		}
 		Ok(())
 	}
 
 	/// whether two paths lead to the same folder, which this disk can know in more than one spelling
-	async fn is_one_folder(one: &Path, other: &Path) -> Result<bool, GitError> {
+	async fn is_one_folder(one: &Path, other: &Path) -> Result<bool, Failure> {
 		let real = future::try_zip(fs::canonicalize(one), fs::canonicalize(other)).await;
-		real.map(|(one, other)| one == other).map_err(GitError::unreadable)
+		real.map(|(one, other)| one == other).map_err(Failure::unreadable)
 	}
 
 	/// the submodule in a folder, with its name, for an action that has git use its name, its folder and the
 	/// address it would clone from, all of which come from files that anybody can have written
-	async fn submodule_to_change(&self, path: &Path) -> Result<(Submodule, OsString), GitError> {
+	async fn submodule_to_change(&self, path: &Path) -> Result<(Submodule, OsString), Failure> {
 		let mut recorded = self.recorded_submodules().await?.into_iter();
-		let submodule = recorded.find(|submodule| submodule.path == path).ok_or(GitError::NoSuchSubmodule)?;
+		let submodule = recorded.find(|submodule| submodule.path == path).ok_or(Failure::NoSuchSubmodule)?;
 		let (Some(name), Some(address)) = (submodule.name.clone(), &submodule.address) else {
-			return Err(GitError::SubmoduleNotNamed);
+			return Err(Failure::SubmoduleNotNamed);
 		};
 		// initializing makes a setting of the address, and a setting that has git start a program needs my
 		// permission for exactly that program, before it stands in the config as much as afterwards
@@ -468,18 +468,18 @@ impl Repository {
 			// nothing were allowed yet
 			let unasked = Self { allowed: Arc::default(), ..self.clone() };
 			let mut programs = match unasked.check_programs().await {
-				Err(GitError::NamesPrograms(asked)) => asked.programs,
+				Err(Failure::NamesPrograms(asked)) => asked.programs,
 				checked => checked.map(|()| Vec::new())?,
 			};
 			programs.push(setting);
-			return Err(GitError::NamesPrograms(Allowed { folder: self.folder.clone(), programs }));
+			return Err(Failure::NamesPrograms(Allowed { folder: self.folder.clone(), programs }));
 		}
 		Ok((submodule, name))
 	}
 
 	/// moves the repository in the folder of a submodule to the commit that is recorded for it, where git carries
 	/// changed files along and refuses where one of them is in the way
-	async fn check_out_recorded(&self, path: &Path, inside: &Self, recorded: &str) -> Result<Done, GitError> {
+	async fn check_out_recorded(&self, path: &Path, inside: &Self, recorded: &str) -> Result<Done, Failure> {
 		// the submodule can be open as a repository of its own, where a change takes the same lock
 		let _alone = inside.alone().await?;
 		let commit = inside.commit_id().await?;
@@ -487,7 +487,7 @@ impl Repository {
 			return Ok(Done::Quietly);
 		}
 		if inside.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// the repository's own fetch leaves submodules out, so the commit is fetched when it is asked for
 		let wanted = String::from(recorded);
@@ -495,7 +495,7 @@ impl Repository {
 			let fetched = inside.fetch(&FetchFrom::default()).await;
 			if !inside.holds(std::iter::once(&wanted)).await? {
 				// one remote that is out of reach says nothing about the one that is asked below
-				if fetched.as_ref().is_err_and(|error| !error.is_from_git()) {
+				if fetched.as_ref().is_err_and(|error| !error.is_from_tool()) {
 					return fetched;
 				}
 				// a commit that no branch of the remote holds, such as the one of a pull request, is asked for
@@ -504,9 +504,9 @@ impl Repository {
 					.operand(self.default_remote(path).await?)?
 					.operand(recorded)?;
 				match inside.succeed(alone).await {
-					Err(refusal) if refusal.is_from_git() => {
+					Err(refusal) if refusal.is_from_tool() => {
 						fetched?;
-						return Err(GitError::RecordedCommitMissing);
+						return Err(Failure::RecordedCommitMissing);
 					}
 					asked => asked?,
 				};
@@ -528,7 +528,7 @@ impl Repository {
 	}
 
 	/// the remote that git itself asks for a commit of a submodule
-	async fn default_remote(&self, path: &Path) -> Result<OsString, GitError> {
+	async fn default_remote(&self, path: &Path) -> Result<OsString, Failure> {
 		let options = ["submodule--helper", "get-default-remote"];
 		let asked = Invocation::git(Effect::Reads, &self.folder, &options).paths([path]);
 		match Self::read(&self.runner, asked, Warnings::SpoilTheAnswer).await {
@@ -537,14 +537,14 @@ impl Repository {
 				Ok(OsString::from_vec(remote.to_vec()))
 			}
 			// a git from before it could be asked goes by this name
-			Err(GitError::Refused(_)) => Ok(OsString::from("origin")),
+			Err(Failure::Refused(_)) => Ok(OsString::from("origin")),
 			Err(unreadable) => Err(unreadable),
 		}
 	}
 
 	/// has git clone a submodule into its folder, or bring back the files of one that it cloned before
 	/// this is not undone, because taking it back would delete a folder
-	async fn clone_submodule(&self, path: &Path, name: &OsStr) -> Result<Done, GitError> {
+	async fn clone_submodule(&self, path: &Path, name: &OsStr) -> Result<Done, Failure> {
 		// git checks out over a file that the repository it kept of the submodule ignores
 		let folder = self.folder.join(path);
 		let standing = smol::unblock(move || match std::fs::read_dir(folder) {
@@ -555,13 +555,13 @@ impl Repository {
 		match standing.await {
 			Ok(None) => {}
 			Ok(Some(standing)) => {
-				return Err(GitError::UntrackedInTheWay(path.join(standing.file_name())));
+				return Err(Failure::UntrackedInTheWay(path.join(standing.file_name())));
 			}
 			// a file took the place of the folder, or of a folder on the way to it
 			Err(error) if error.kind() == ErrorKind::NotADirectory => {
-				return Err(GitError::UntrackedInTheWay(path.to_path_buf()));
+				return Err(Failure::UntrackedInTheWay(path.to_path_buf()));
 			}
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 		}
 		self.check_kept(path, name).await?;
 		// the commit is checked out whatever the settings say about merging or rebasing instead, which also keeps
@@ -573,24 +573,24 @@ impl Repository {
 		// git passes over a submodule that its settings switch off, and says nothing
 		match self.inside(path).await? {
 			Some(_) => Ok(Done::Quietly),
-			None => Err(GitError::SubmoduleNotInitialized),
+			None => Err(Failure::SubmoduleNotInitialized),
 		}
 	}
 
 	/// refuses where the repository that git kept of a submodule, whose folder is gone, names a program that
 	/// bringing the folder back would run and that nobody allowed, or where it still serves another folder with
 	/// work in it
-	async fn check_kept(&self, path: &Path, name: &OsStr) -> Result<(), GitError> {
+	async fn check_kept(&self, path: &Path, name: &OsStr) -> Result<(), Failure> {
 		let directory = self.module_directory(name).await?;
 		match fs::symlink_metadata(&directory).await {
 			Ok(_) => {}
 			Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-			Err(error) => return Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => return Err(Failure::FileUnreadable(error.kind())),
 		}
 		// git answers for a repository only while the folder for its files is there, and an empty folder is what
 		// its own update makes first
 		let top = self.folder.join(path);
-		fs::create_dir_all(&top).await.map_err(GitError::unwritable)?;
+		fs::create_dir_all(&top).await.map_err(Failure::unwritable)?;
 		self.check_former_folder(&top, &directory).await?;
 		// what was allowed for the submodule was allowed for its folder, which is where it opens
 		let mut allowed = self.allowed();
@@ -605,7 +605,7 @@ impl Repository {
 			..self.clone()
 		};
 		match kept.check_programs().await {
-			Err(GitError::NamesPrograms(asked)) => Err(GitError::NamesPrograms(Allowed { folder: top, ..asked })),
+			Err(Failure::NamesPrograms(asked)) => Err(Failure::NamesPrograms(Allowed { folder: top, ..asked })),
 			checked => checked,
 		}
 	}
@@ -613,7 +613,7 @@ impl Repository {
 	/// refuses where the repository that git kept serves another folder, as after a pull that moved the submodule,
 	/// and git would take it from there without a word about changes, or about a commit that is checked out without
 	/// a branch and that no remote has
-	async fn check_former_folder(&self, top: &Path, directory: &Path) -> Result<(), GitError> {
+	async fn check_former_folder(&self, top: &Path, directory: &Path) -> Result<(), Failure> {
 		let config = directory.join("config");
 		let git = |effect: Effect, options: &[&'static str]| {
 			Invocation::git(effect, &self.folder, options).option("--file", &config)
@@ -626,13 +626,13 @@ impl Repository {
 		// the empty part at the end asks for a folder, where a file can stand by now
 		let former = directory.join(OsStr::from_bytes(former)).join("");
 		let former = match fs::metadata(&former).await {
-			Ok(_) => fs::canonicalize(&former).await.map_err(GitError::unreadable)?,
+			Ok(_) => fs::canonicalize(&former).await.map_err(Failure::unreadable)?,
 			// git answers for the repository only while its folder is there, and names the new one itself later on
 			Err(error) if [ErrorKind::NotFound, ErrorKind::NotADirectory].contains(&error.kind()) => {
 				let set = git(Effect::Writes, &["config"]).operand("core.worktree")?;
 				return self.succeed(set.value(top)).await.map(drop);
 			}
-			Err(error) => return Err(GitError::unreadable(error)),
+			Err(error) => return Err(Failure::unreadable(error)),
 		};
 		let Ok(path) = former.strip_prefix(&self.folder) else {
 			return Ok(());
@@ -640,7 +640,7 @@ impl Repository {
 		let inside = match self.inside(path).await {
 			Ok(Some(inside)) => inside,
 			// a folder without a repository that git finds has nothing to leave behind
-			Ok(None) | Err(GitError::WorkingTreeElsewhere | GitError::Refused(_)) => return Ok(()),
+			Ok(None) | Err(Failure::WorkingTreeElsewhere | Failure::Refused(_)) => return Ok(()),
 			Err(unreadable) => return Err(unreadable),
 		};
 		if !Self::is_one_folder(&inside.git_directory, directory).await? {
@@ -651,17 +651,17 @@ impl Repository {
 			Head::Detached { commit } => inside.is_on_a_remote(commit).await?,
 			Head::Branch { .. } | Head::Unborn { .. } => true,
 		};
-		if is_held && status.files.is_empty() { Ok(()) } else { Err(GitError::WorkInFormerFolder(path.to_path_buf())) }
+		if is_held && status.files.is_empty() { Ok(()) } else { Err(Failure::WorkInFormerFolder(path.to_path_buf())) }
 	}
 
 	/// the folder in which git keeps, or would keep, the repository of a submodule
-	async fn module_directory(&self, name: &OsStr) -> Result<PathBuf, GitError> {
+	async fn module_directory(&self, name: &OsStr) -> Result<PathBuf, Failure> {
 		// git itself knows best where that is, and a git from before it could be asked has one place only
 		// a name with a dash in front is a name to this command like any other, and a git that refuses one is
 		// asked like a git from before
 		let asked = Invocation::git(Effect::Reads, &self.folder, &["submodule--helper"]).option("gitdir", name);
 		let answer = match Self::read(&self.runner, asked, Warnings::SpoilTheAnswer).await {
-			Err(GitError::Refused(_)) => {
+			Err(Failure::Refused(_)) => {
 				let place = [b"modules/", name.as_bytes()].concat();
 				let asked =
 					Invocation::git(Effect::Reads, &self.folder, &["rev-parse"]).option("--git-path", OsStr::from_bytes(&place));
@@ -680,7 +680,7 @@ mod tests {
 		super::{Mapping, Submodule, SubmoduleState},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Allowed, Done, FetchFrom, GitError, NamedProgram, PullFrom, Repository},
+			git::{Action, Allowed, Done, Failure, FetchFrom, NamedProgram, PullFrom, Repository},
 			sandbox::{Random, Sandbox},
 			undo::{Journal, Kind},
 		},
@@ -801,7 +801,7 @@ mod tests {
 			(outer, inner)
 		}
 
-		fn update(&self, outer: &Path) -> Result<Done, GitError> {
+		fn update(&self, outer: &Path) -> Result<Done, Failure> {
 			self.apply(outer, Action::UpdateSubmodule(PathBuf::from("inner")))
 		}
 
@@ -902,7 +902,7 @@ mod tests {
 		let outer = sandbox.with_submodule_in("inner");
 		let update = Action::UpdateSubmodule(PathBuf::from("inner"));
 		// git would pass over a submodule that is not initialized and say nothing
-		assert_eq!(sandbox.apply(&outer, update.clone()), Err(GitError::SubmoduleNotInitialized));
+		assert_eq!(sandbox.apply(&outer, update.clone()), Err(Failure::SubmoduleNotInitialized));
 		assert!(!outer.join("inner/.git").exists());
 		let initialize = Action::InitializeSubmodule(PathBuf::from("inner"));
 		assert_eq!(sandbox.apply(&outer, initialize), Ok(Done::Initialized(sandbox.entry(&outer))));
@@ -1007,7 +1007,7 @@ mod tests {
 		fs::remove_dir_all(&inner).expect("removed");
 		let update = Action::UpdateSubmodule(PathBuf::from("inner"));
 		let refused = smol::block_on(sandbox.opened_with(&outer, &[]).apply(update.clone()));
-		let Err(GitError::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
+		let Err(Failure::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		assert_eq!(fs::read_dir(&inner).expect("a folder").count(), 0);
 		// the question is about the folder of the submodule, which is where it opens as a repository
@@ -1017,7 +1017,7 @@ mod tests {
 		// what was allowed for another folder does not count
 		let elsewhere = Allowed { folder: outer.clone(), ..asked.clone() };
 		let refused = smol::block_on(sandbox.opened_with(&outer, &[elsewhere]).apply(update.clone()));
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		assert!(!ran.exists());
 		let allowed = smol::block_on(sandbox.opened_with(&outer, &[asked]).apply(update));
 		assert_eq!(allowed, Ok(Done::Quietly));
@@ -1072,7 +1072,7 @@ mod tests {
 		fs::create_dir(&inner).expect("a folder");
 		fs::write(inner.join("file"), "nowhere else\n").expect("written");
 		let update = Action::UpdateSubmodule(PathBuf::from("inner"));
-		assert_eq!(sandbox.apply(&outer, update), Err(GitError::UntrackedInTheWay(PathBuf::from("inner/file"))));
+		assert_eq!(sandbox.apply(&outer, update), Err(Failure::UntrackedInTheWay(PathBuf::from("inner/file"))));
 		assert_eq!(fs::read(inner.join("file")).expect("still there"), b"nowhere else\n");
 	}
 
@@ -1103,7 +1103,7 @@ mod tests {
 		);
 		let listed = smol::block_on(sandbox.open(&folder).submodules());
 		// a name can't hold a line feed, so git reads none of the file, which is said and not passed over
-		assert!(matches!(listed, Err(GitError::Refused(_))), "{listed:?}");
+		assert!(matches!(listed, Err(Failure::Refused(_))), "{listed:?}");
 		Sandbox::map(
 			&folder,
 			b"[submodule \"dashed\"]\n\tpath = -dash\n\turl = ../dash\n\
@@ -1141,7 +1141,7 @@ mod tests {
 		assert_eq!(sandbox.submodules(&plain), []);
 		for path in ["file", "ghost", "", ".", "/", ".."] {
 			for action in [Action::InitializeSubmodule, Action::UpdateSubmodule] {
-				assert_eq!(sandbox.apply(&plain, action(PathBuf::from(path))), Err(GitError::NoSuchSubmodule), "{path:?}");
+				assert_eq!(sandbox.apply(&plain, action(PathBuf::from(path))), Err(Failure::NoSuchSubmodule), "{path:?}");
 			}
 		}
 	}
@@ -1182,11 +1182,7 @@ mod tests {
 				(_, None) => {}
 			}
 			for action in [Action::InitializeSubmodule, Action::UpdateSubmodule] {
-				assert_eq!(
-					sandbox.apply(&folder, action(PathBuf::from("inner"))),
-					Err(GitError::SubmoduleNotNamed),
-					"{number}"
-				);
+				assert_eq!(sandbox.apply(&folder, action(PathBuf::from("inner"))), Err(Failure::SubmoduleNotNamed), "{number}");
 			}
 			assert_eq!(sandbox.local_settings(&folder), settings, "{number}");
 			assert!(!folder.join("inner").exists(), "{number}");
@@ -1209,7 +1205,7 @@ mod tests {
 		symlink(&elsewhere, outer.join(".gitmodules")).expect("a link");
 		assert_eq!(sandbox.submodules(&outer), [Submodule::listed(b"inner", None, None, &recorded)]);
 		let initialize = Action::InitializeSubmodule(PathBuf::from("inner"));
-		assert_eq!(sandbox.apply(&outer, initialize.clone()), Err(GitError::SubmoduleNotNamed));
+		assert_eq!(sandbox.apply(&outer, initialize.clone()), Err(Failure::SubmoduleNotNamed));
 		// with the link gone, the actions go by the index the way git itself does
 		fs::remove_file(outer.join(".gitmodules")).expect("removed");
 		assert_eq!(sandbox.apply(&outer, initialize), Ok(Done::Initialized(sandbox.entry(&outer))));
@@ -1217,10 +1213,7 @@ mod tests {
 		assert_eq!(sandbox.state(&outer), SubmoduleState::AtRecordedCommit);
 		// and once the file is gone from the index as well, there is no name to go by
 		sandbox.git(&outer, &["rm", "--quiet", "--cached", ".gitmodules"]);
-		assert_eq!(
-			sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("inner"))),
-			Err(GitError::SubmoduleNotNamed)
-		);
+		assert_eq!(sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("inner"))), Err(Failure::SubmoduleNotNamed));
 	}
 
 	#[test]
@@ -1246,7 +1239,7 @@ mod tests {
 		let start = sandbox.snapshot(&outer);
 		assert_eq!(
 			sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("inner"))),
-			Err(GitError::SubmoduleInConflict)
+			Err(Failure::SubmoduleInConflict)
 		);
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), theirs);
 		assert_eq!(sandbox.snapshot(&outer), start);
@@ -1266,18 +1259,18 @@ mod tests {
 		fs::remove_file(inner.join(".git")).expect("removed");
 		fs::create_dir(inner.join(".git")).expect("a folder");
 		let start = sandbox.snapshot(&outer);
-		let elsewhere = SubmoduleState::CanNotBeRead(GitError::WorkingTreeElsewhere);
+		let elsewhere = SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere);
 		assert_eq!(sandbox.state(&outer), elsewhere);
-		assert_eq!(sandbox.apply(&outer, update.clone()), Err(GitError::WorkingTreeElsewhere));
+		assert_eq!(sandbox.apply(&outer, update.clone()), Err(Failure::WorkingTreeElsewhere));
 		assert_eq!(sandbox.snapshot(&outer), start);
 		// and a file that names a repository which is not there
 		fs::remove_dir(inner.join(".git")).expect("removed");
 		fs::write(inner.join(".git"), "gitdir: ../.git/modules/gone\n").expect("written");
 		let start = sandbox.snapshot(&outer);
 		let state = sandbox.state(&outer);
-		assert!(matches!(state, SubmoduleState::CanNotBeRead(GitError::Refused(_))), "{state:?}");
+		assert!(matches!(state, SubmoduleState::CanNotBeRead(Failure::Refused(_))), "{state:?}");
 		let refused = sandbox.apply(&outer, update.clone());
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&outer), start);
 		// with the file as git wrote it, the submodule is itself again
 		fs::write(inner.join(".git"), link).expect("written");
@@ -1302,10 +1295,10 @@ mod tests {
 			fs::remove_dir_all(outer.join(linked)).expect("removed");
 			symlink(&target, outer.join(linked)).expect("a link");
 			let start = (sandbox.snapshot(&other), sandbox.snapshot(&other.join("inner")));
-			assert_eq!(sandbox.state(&outer), SubmoduleState::CanNotBeRead(GitError::WorkingTreeElsewhere), "{linked}");
+			assert_eq!(sandbox.state(&outer), SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere), "{linked}");
 			assert_eq!(
 				sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("deep/inner"))),
-				Err(GitError::WorkingTreeElsewhere),
+				Err(Failure::WorkingTreeElsewhere),
 				"{linked}"
 			);
 			assert_eq!((sandbox.snapshot(&other), sandbox.snapshot(&other.join("inner"))), start, "{linked}");
@@ -1325,11 +1318,11 @@ mod tests {
 		let update = Action::UpdateSubmodule(PathBuf::from("inner"));
 		let unasked = sandbox.opened_with(&outer, &[]);
 		let listed = smol::block_on(unasked.submodules()).expect("a list");
-		let SubmoduleState::CanNotBeRead(GitError::NamesPrograms(asked)) = &listed[0].state else {
+		let SubmoduleState::CanNotBeRead(Failure::NamesPrograms(asked)) = &listed[0].state else {
 			panic!("the program needs permission: {listed:?}")
 		};
 		assert_eq!(asked.folder, inner);
-		assert_eq!(smol::block_on(unasked.apply(update.clone())), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(smol::block_on(unasked.apply(update.clone())), Err(Failure::NamesPrograms(asked.clone())));
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), tip);
 		let allowed = sandbox.opened_with(&outer, std::slice::from_ref(asked));
@@ -1338,7 +1331,7 @@ mod tests {
 		assert!(ran.exists(), "what was allowed runs");
 		assert_eq!(smol::block_on(allowed.apply(update)), Ok(Done::Updated(sandbox.entry(&outer))));
 		// the way back needs the permission as well
-		assert_eq!(smol::block_on(unasked.apply(Action::Undo(None))), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(smol::block_on(unasked.apply(Action::Undo(None))), Err(Failure::NamesPrograms(asked.clone())));
 		assert_eq!(
 			smol::block_on(allowed.apply(Action::Undo(None))),
 			Ok(Done::Undone(String::from("Update submodule inner")))
@@ -1360,7 +1353,7 @@ mod tests {
 			"hg::https://host.invalid/RAN",
 		];
 		let refuses = |address: &str, place: &str| {
-			let expected = GitError::NamesPrograms(Allowed {
+			let expected = Failure::NamesPrograms(Allowed {
 				folder: outer.clone(),
 				programs: vec![NamedProgram { setting: String::from("submodule.inner.url"), program: plant(address) }],
 			});
@@ -1412,7 +1405,7 @@ mod tests {
 		let twice = "[submodule \"inner\"]\n\tpath = other\n\tpath = inner\n\
 			\turl = ../inner origin\n\turl = ext::true %S\n";
 		let and_a_dash = format!("{twice}\tpath = -other\n\turl = -other\n");
-		let asked = GitError::NamesPrograms(Allowed {
+		let asked = Failure::NamesPrograms(Allowed {
 			folder: outer.clone(),
 			programs: vec![NamedProgram {
 				setting: String::from("submodule.inner.url"),
@@ -1442,7 +1435,7 @@ mod tests {
 		Sandbox::map_address(&outer, &"../".repeat(100));
 		let initialize = Action::InitializeSubmodule(PathBuf::from("inner"));
 		let refused = sandbox.apply(&outer, initialize);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// git has switched the submodule on by the time it refuses
 		assert_ne!(sandbox.local_settings(&outer), settings);
 		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Ok(Done::Undone(String::from("Initialize submodule inner"))));
@@ -1473,15 +1466,15 @@ mod tests {
 			let updated = sandbox.update(&outer);
 			if is_taken {
 				assert_eq!(initialized, Ok(Done::Initialized(sandbox.entry(&outer))), "{address}");
-				assert!(matches!(updated, Err(GitError::Refused(_))), "{address}: {updated:?}");
+				assert!(matches!(updated, Err(Failure::Refused(_))), "{address}: {updated:?}");
 				assert_eq!(
 					sandbox.apply(&outer, Action::Undo(None)),
 					Ok(Done::Undone(String::from("Initialize submodule inner"))),
 					"{address}"
 				);
 			} else {
-				assert_eq!(initialized, Err(GitError::SubmoduleNotNamed), "{address}");
-				assert_eq!(updated, Err(GitError::SubmoduleNotNamed), "{address}");
+				assert_eq!(initialized, Err(Failure::SubmoduleNotNamed), "{address}");
+				assert_eq!(updated, Err(Failure::SubmoduleNotNamed), "{address}");
 			}
 			assert!(!ran.exists(), "{address}");
 			assert!(!outer.join("inner/.git").exists(), "{address}");
@@ -1496,7 +1489,7 @@ mod tests {
 			let settings = sandbox.local_settings(&outer);
 			assert_eq!(sandbox.apply(&outer, initialize.clone()), Ok(Done::Quietly), "{address}");
 			let updated = sandbox.update(&outer);
-			assert!(matches!(updated, Err(GitError::Refused(_))), "{address}: {updated:?}");
+			assert!(matches!(updated, Err(Failure::Refused(_))), "{address}: {updated:?}");
 			assert!(!ran.exists(), "{address}");
 			assert!(!outer.join("inner/.git").exists(), "{address}");
 			assert_eq!(sandbox.local_settings(&outer), settings, "{address}");
@@ -1519,7 +1512,7 @@ mod tests {
 		let settings = sandbox.local_settings(&folder);
 		// git takes no folder with a dash in front from the file, so it has no name for this one
 		for action in [Action::InitializeSubmodule, Action::UpdateSubmodule] {
-			assert_eq!(sandbox.apply(&folder, action(PathBuf::from("-folder"))), Err(GitError::SubmoduleNotNamed));
+			assert_eq!(sandbox.apply(&folder, action(PathBuf::from("-folder"))), Err(Failure::SubmoduleNotNamed));
 		}
 		assert_eq!(sandbox.local_settings(&folder), settings);
 		assert!(!folder.join("-folder").exists());
@@ -1551,11 +1544,11 @@ mod tests {
 		Sandbox::map(&folder, command.as_bytes());
 		let commanded = PathBuf::from("commanded");
 		let refused = sandbox.apply(&folder, Action::InitializeSubmodule(commanded.clone()));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.local_settings(&folder), settings);
 		sandbox.git(&folder, &["config", "submodule.command.url", "../inner origin"]);
 		let refused = sandbox.apply(&folder, Action::UpdateSubmodule(commanded));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(!ran.exists());
 		assert!(!folder.join("commanded").exists());
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1577,10 +1570,10 @@ mod tests {
 		// the question holds what was allowed before as well, because its answer takes the place of all that was
 		// allowed for the repository
 		let asked = allowed(vec![kept.clone(), program("submodule.inner.url", "ext::true %S")]);
-		assert_eq!(try_with(allowed(vec![kept.clone()])), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(try_with(allowed(vec![kept.clone()])), Err(Failure::NamesPrograms(asked.clone())));
 		// permission for another program is none for this one
 		let other = program("submodule.inner.url", "ext::false %S");
-		assert_eq!(try_with(allowed(vec![kept, other])), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(try_with(allowed(vec![kept, other])), Err(Failure::NamesPrograms(asked.clone())));
 		assert_eq!(try_with(asked.clone()), Ok(Done::Initialized(sandbox.entry(&outer))));
 		assert_eq!(sandbox.text(&outer, &["config", "--local", "submodule.inner.url"]), "ext::true %S");
 		// and the settings now name exactly what was allowed, so the repository still opens without a question
@@ -1602,7 +1595,7 @@ mod tests {
 		sandbox.git(&outer, &["config", "submodule.inner.active", "false"]);
 		assert_eq!(
 			sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("inner"))),
-			Err(GitError::SubmoduleNotInitialized)
+			Err(Failure::SubmoduleNotInitialized)
 		);
 	}
 
@@ -1618,7 +1611,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&inner);
 			let refused = sandbox.update(&outer);
-			assert!(matches!(refused, Err(GitError::Refused(_))), "staged {is_staged}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "staged {is_staged}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&inner), start, "staged {is_staged}");
 			assert_eq!(sandbox.undoable(&outer), Ok(None), "staged {is_staged}");
 			sandbox.git(&inner, &["reset", "--quiet", "--hard"]);
@@ -1673,7 +1666,7 @@ mod tests {
 		fs::write(directory.join("info/exclude"), "file\n").expect("written");
 		fs::write(inner.join("file"), "nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&inner);
-		assert_eq!(sandbox.update(&outer), Err(GitError::IgnoredInTheWay(PathBuf::from("file"))));
+		assert_eq!(sandbox.update(&outer), Err(Failure::IgnoredInTheWay(PathBuf::from("file"))));
 		assert_eq!(sandbox.snapshot(&inner), start);
 		assert_eq!(sandbox.undoable(&outer), Ok(None));
 	}
@@ -1707,12 +1700,12 @@ mod tests {
 		let nowhere = sandbox.committed("nowhere", &[("file", b"nowhere\n")]);
 		let missing = sandbox.text(&nowhere, &["rev-parse", "HEAD"]);
 		sandbox.record(&outer, b"inner", &missing);
-		assert_eq!(sandbox.update(&outer), Err(GitError::RecordedCommitMissing));
+		assert_eq!(sandbox.update(&outer), Err(Failure::RecordedCommitMissing));
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), old);
 		// and where the remote can't be reached, git's own words say so
 		fs::rename(&remote, sandbox.root().join("moved away")).expect("moved");
 		let refused = sandbox.update(&outer);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), old);
 		assert_eq!(sandbox.undoable(&outer), Ok(None));
 	}
@@ -1783,7 +1776,7 @@ mod tests {
 			let head = fs::read(outer.join(".git/modules/inner/HEAD")).expect("readable");
 			assert_eq!(
 				sandbox.apply(&outer, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Update submodule inner"))),
+				Err(Failure::UndoStale(String::from("Update submodule inner"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.snapshot(&outer), start, "{since}");
@@ -1814,7 +1807,7 @@ mod tests {
 		let start = sandbox.snapshot(&outer);
 		assert_eq!(
 			sandbox.apply(&outer, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Update submodule inner")))
+			Err(Failure::UndoStale(String::from("Update submodule inner")))
 		);
 		assert_eq!(sandbox.snapshot(&outer), start);
 		// said once, and then the action before it is the one to take back
@@ -1832,7 +1825,7 @@ mod tests {
 		fs::write(inner.join("file"), "edited after the update\n").expect("written");
 		let start = sandbox.snapshot(&inner);
 		let refused = sandbox.apply(&outer, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&inner), start);
 		// a new file is in nobody's way and is still there after the undo
 		fs::write(inner.join("file"), "1\n").expect("written");
@@ -1852,7 +1845,7 @@ mod tests {
 		let update = Action::UpdateSubmodule(PathBuf::from("inner"));
 		sandbox.cut_off(&outer, update);
 		let left = sandbox.snapshot(&inner);
-		let refusal = GitError::UndoInterrupted(String::from("Update submodule inner"));
+		let refusal = Failure::UndoInterrupted(String::from("Update submodule inner"));
 		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(refusal));
 		assert_eq!(sandbox.snapshot(&inner), left);
 	}
@@ -1877,7 +1870,7 @@ mod tests {
 		let start = sandbox.snapshot(&inner);
 		assert_eq!(
 			sandbox.apply(&outer, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Update submodule inner")))
+			Err(Failure::UndoInterrupted(String::from("Update submodule inner")))
 		);
 		assert_eq!(sandbox.snapshot(&inner), start);
 		assert_eq!(sandbox.undoable(&outer), Ok(None));
@@ -1894,7 +1887,7 @@ mod tests {
 			.expect("written");
 		sandbox.git(&outer, &["submodule", "--quiet", "init"]);
 		let settings = sandbox.local_settings(&outer);
-		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(GitError::UndoInterrupted(title.clone())));
+		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(Failure::UndoInterrupted(title.clone())));
 		assert_eq!(sandbox.local_settings(&outer), settings);
 		// an address that i changed after initializing is not taken out with the rest
 		sandbox.git(&outer, &["submodule", "--quiet", "deinit", "--all"]);
@@ -1902,7 +1895,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&outer, initialize), Ok(Done::Initialized(sandbox.entry(&outer))));
 		sandbox.git(&outer, &["config", "submodule.inner.url", "../a fork of mine"]);
 		let settings = sandbox.local_settings(&outer);
-		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(GitError::UndoStale(title)));
+		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(Failure::UndoStale(title)));
 		assert_eq!(sandbox.local_settings(&outer), settings);
 	}
 
@@ -1924,7 +1917,7 @@ mod tests {
 			let initialize = Action::InitializeSubmodule(PathBuf::from("inner"));
 			assert_eq!(sandbox.apply(&outer, initialize), Ok(Done::Initialized(sandbox.entry(&outer))), "{fails}");
 			let refused = sandbox.apply(&outer, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{fails}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{fails}: {refused:?}");
 			assert_ne!(sandbox.local_settings(&outer), settings, "{fails}");
 			assert_eq!(
 				sandbox.apply(&outer, Action::Undo(None)),
@@ -1947,7 +1940,7 @@ mod tests {
 		fs::write(&hook, format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", ran.display())).expect("written");
 		Sandbox::make_executable(&hook);
 		let refused = sandbox.update(&outer);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(fs::read(&ran).expect("the hook ran"), b"ran\n");
 		assert_eq!(sandbox.state(&outer), SubmoduleState::AtRecordedCommit);
 		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Ok(Done::Undone(String::from("Update submodule inner"))));
@@ -1968,14 +1961,14 @@ mod tests {
 		let waiting = outer.join(".git/modules/inner/MERGE_HEAD");
 		assert!(waiting.exists());
 		let start = sandbox.snapshot(&inner);
-		assert_eq!(sandbox.update(&outer), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.update(&outer), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.snapshot(&inner), start);
 		assert!(waiting.exists());
 		// and an undo doesn't walk away from one either
 		sandbox.git(&inner, &["merge", "--abort"]);
 		assert_eq!(sandbox.update(&outer), Ok(Done::Updated(sandbox.entry(&outer))));
 		sandbox.git(&inner, &["merge", "--quiet", "--no-commit", "--no-ff", "--strategy=ours", "side"]);
-		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Err(Failure::OperationInProgress));
 		assert!(waiting.exists());
 	}
 
@@ -2097,7 +2090,7 @@ mod tests {
 		sandbox.git(&outer, &["config", "extensions.submodulePathConfig", "true"]);
 		sandbox.git(&outer, &["config", "submodule.inner.gitdir", ".git/modules/elsewhere"]);
 		let refused = sandbox.update(&outer);
-		let Err(GitError::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
+		let Err(Failure::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
 		assert_eq!(asked.folder, inner);
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		let allowed = sandbox.opened_with(&outer, &[asked]);
@@ -2115,7 +2108,7 @@ mod tests {
 		let ran = sandbox.plant_program(&inner);
 		fs::remove_dir_all(&inner).expect("removed");
 		let refused = sandbox.update(&outer);
-		let Err(GitError::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
+		let Err(Failure::NamesPrograms(asked)) = refused else { panic!("the program needs permission: {refused:?}") };
 		assert!(!ran.exists(), "the program ran before anybody was asked");
 		let allowed = sandbox.opened_with(&outer, &[asked]);
 		assert_eq!(smol::block_on(allowed.apply(Action::UpdateSubmodule(PathBuf::from("inner")))), Ok(Done::Quietly));
@@ -2132,7 +2125,7 @@ mod tests {
 			sandbox.git(&inner, &["update-index", mark, "file"]);
 			fs::write(inner.join("file"), "work of mine\n").expect("written");
 			assert_eq!(sandbox.state(&outer), SubmoduleState::AtAnotherCommit(Some(tip.clone())), "{mark}");
-			assert_eq!(sandbox.update(&outer), Err(GitError::HiddenInTheWay(PathBuf::from("file"))), "{mark}");
+			assert_eq!(sandbox.update(&outer), Err(Failure::HiddenInTheWay(PathBuf::from("file"))), "{mark}");
 			assert_eq!(fs::read(inner.join("file")).expect("still there"), b"work of mine\n", "{mark}");
 			assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), tip, "{mark}");
 			assert_eq!(sandbox.undoable(&outer), Ok(None), "{mark}");
@@ -2149,7 +2142,7 @@ mod tests {
 			assert_eq!(sandbox.state(&outer), SubmoduleState::MissingFromDisk, "{taken}");
 			assert_eq!(
 				sandbox.apply(&outer, Action::UpdateSubmodule(PathBuf::from("deep/inner"))),
-				Err(GitError::UntrackedInTheWay(PathBuf::from(in_the_way))),
+				Err(Failure::UntrackedInTheWay(PathBuf::from(in_the_way))),
 				"{taken}"
 			);
 			assert_eq!(fs::read(outer.join(taken)).expect("still there"), b"nowhere else\n", "{taken}");
@@ -2247,7 +2240,7 @@ mod tests {
 		let lock = outer.join(".git/modules/inner/HEAD.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.update(&outer);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(lock.exists(), "a lock is nobody's to remove");
 		assert_eq!(sandbox.snapshot(&inner), start);
 		assert_eq!(sandbox.undoable(&outer), Ok(None));
@@ -2264,7 +2257,7 @@ mod tests {
 		let lock = outer.join(".git/modules/inner/HEAD.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&outer, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(lock.exists(), "a lock is nobody's to remove");
 		assert_eq!(sandbox.snapshot(&inner), start);
 		// once whoever left the lock took it away, the way back is still known
@@ -2287,7 +2280,7 @@ mod tests {
 		fs::write(&lock, b"").expect("a lock");
 		fs::write(&flag, b"").expect("a flag");
 		let refused = sandbox.update(&outer);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		let halfway = sandbox.snapshot(&inner);
 		assert_eq!(halfway.head, start.head);
 		assert_ne!(halfway.index, start.index);
@@ -2336,7 +2329,7 @@ mod tests {
 			let start = sandbox.snapshot(&inner);
 			assert_eq!(
 				sandbox.apply(&outer, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Update submodule inner"))),
+				Err(Failure::UndoStale(String::from("Update submodule inner"))),
 				"{gone}"
 			);
 			assert_eq!(sandbox.snapshot(&inner), start, "{gone}");
@@ -2441,7 +2434,7 @@ mod tests {
 			let start = sandbox.snapshot(&inner);
 			assert_eq!(
 				sandbox.apply(&outer, Action::Undo(None)),
-				Err(GitError::IgnoredInTheWay(PathBuf::from("extra"))),
+				Err(Failure::IgnoredInTheWay(PathBuf::from("extra"))),
 				"{checkout:?}"
 			);
 			assert_eq!(sandbox.snapshot(&inner), start, "{checkout:?}");
@@ -2481,7 +2474,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&outer, Action::Pull(PullFrom::default())), Ok(Done::Pulled(sandbox.entry(&outer))));
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), mine);
 		assert_eq!(sandbox.staged(&inner, "file"), b"staged\n");
-		assert_eq!(sandbox.update_moved(&outer), Err(GitError::WorkInFormerFolder(PathBuf::from("inner"))));
+		assert_eq!(sandbox.update_moved(&outer), Err(Failure::WorkInFormerFolder(PathBuf::from("inner"))));
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), mine);
 		assert_eq!(sandbox.staged(&inner, "file"), b"staged\n");
 	}
@@ -2523,7 +2516,7 @@ mod tests {
 		assert!(!settings.contains("submodule.inner"), "{settings}");
 		assert_eq!(
 			sandbox.apply(&outer, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Initialize submodule inner")))
+			Err(Failure::UndoStale(String::from("Initialize submodule inner")))
 		);
 		assert_eq!(sandbox.local_settings(&outer), settings);
 	}
@@ -2539,7 +2532,7 @@ mod tests {
 		let initialize = Action::InitializeSubmodule(PathBuf::from("inner"));
 		let refused = sandbox.apply(&outer, initialize);
 		assert!(
-			matches!(refused, Err(GitError::NamesPrograms(_))),
+			matches!(refused, Err(Failure::NamesPrograms(_))),
 			"{refused:?} registered {}",
 			sandbox.local_settings(&outer)
 		);
@@ -2603,7 +2596,7 @@ mod tests {
 			assert_eq!(self.apply(outer, Action::Pull(PullFrom::default())), Ok(Done::Pulled(self.entry(outer))));
 		}
 
-		fn update_moved(&self, outer: &Path) -> Result<Done, GitError> {
+		fn update_moved(&self, outer: &Path) -> Result<Done, Failure> {
 			self.apply(outer, Action::UpdateSubmodule(PathBuf::from("moved")))
 		}
 
@@ -2638,7 +2631,7 @@ mod tests {
 			}
 			sandbox.pull_a_move(&outer);
 			let start = sandbox.snapshot(&inner);
-			assert_eq!(sandbox.update_moved(&outer), Err(GitError::WorkInFormerFolder(PathBuf::from("inner"))), "{work}");
+			assert_eq!(sandbox.update_moved(&outer), Err(Failure::WorkInFormerFolder(PathBuf::from("inner"))), "{work}");
 			assert_eq!(sandbox.snapshot(&inner), start, "{work}");
 			// what the message asks for is enough
 			sandbox.git(&inner, &["checkout", "--quiet", "-b", "work"]);
@@ -2729,7 +2722,7 @@ mod tests {
 		let lock = outer.join(".git/config.lock");
 		fs::write(&lock, b"").expect("a lock");
 		let refused = sandbox.apply(&outer, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert!(lock.exists(), "a lock is nobody's to remove");
 		// once whoever left the lock took it away, the way back is still known
 		fs::remove_file(&lock).expect("removed");
@@ -2755,7 +2748,7 @@ mod tests {
 				program: String::from("work::command"),
 			}],
 		};
-		assert_eq!(sandbox.apply(&outer, initialize.clone()), Err(GitError::NamesPrograms(asked.clone())));
+		assert_eq!(sandbox.apply(&outer, initialize.clone()), Err(Failure::NamesPrograms(asked.clone())));
 		assert_eq!(sandbox.local_settings(&outer), settings);
 		let allowed = sandbox.opened_with(&outer, &[asked]);
 		assert_eq!(smol::block_on(allowed.apply(initialize)), Ok(Done::Initialized(sandbox.entry(&outer))));
@@ -2815,7 +2808,7 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(50));
 		}
 		assert!(running.is_finished(), "the update waits for its own lock");
-		assert_eq!(running.join().expect("no panic"), Err(GitError::WorkingTreeElsewhere));
+		assert_eq!(running.join().expect("no panic"), Err(Failure::WorkingTreeElsewhere));
 	}
 
 	#[test]
@@ -2829,7 +2822,7 @@ mod tests {
 		sandbox.put_setting(&inner, "filter.strip.clean", strip);
 		fs::write(directory.join("info/attributes"), "file filter=strip\n").expect("written");
 		let asked = sandbox.submodules(&outer).remove(0).state;
-		let SubmoduleState::CanNotBeRead(GitError::NamesPrograms(allowed)) = asked else {
+		let SubmoduleState::CanNotBeRead(Failure::NamesPrograms(allowed)) = asked else {
 			panic!("the program needs permission: {asked:?}")
 		};
 		let repository = sandbox.opened_with(&outer, &[allowed]);
@@ -2837,7 +2830,7 @@ mod tests {
 		let update = || Action::UpdateSubmodule(PathBuf::from("inner"));
 		// no copy of it is kept, and an undo that said it is done would have lost the second line
 		fs::write(inner.join("file"), "2\nnowhere else\n").expect("written");
-		let hidden = GitError::HiddenInTheWay(PathBuf::from("file"));
+		let hidden = Failure::HiddenInTheWay(PathBuf::from("file"));
 		assert_eq!(apply(update()), Err(hidden.clone()));
 		assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), tip);
 		assert_eq!(sandbox.undoable(&outer), Ok(None));
@@ -2868,7 +2861,7 @@ mod tests {
 		let flag = sandbox.root().join("home/fails");
 		fs::write(&flag, b"").expect("a flag");
 		let refused = sandbox.apply(&outer, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&inner), updated);
 		fs::remove_file(&flag).expect("removed");
 		assert_eq!(sandbox.apply(&outer, Action::Undo(None)), Ok(Done::Undone(String::from("Update submodule inner"))));
@@ -2883,9 +2876,9 @@ mod tests {
 		fs::write(outer.join("inner/.git"), "gitdir: ../.GIT\n").expect("written");
 		let state = sandbox.state(&outer);
 		if outer.join(".GIT").exists() {
-			assert_eq!(state, SubmoduleState::CanNotBeRead(GitError::WorkingTreeElsewhere));
+			assert_eq!(state, SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere));
 		} else {
-			assert!(matches!(state, SubmoduleState::CanNotBeRead(GitError::Refused(_))), "{state:?}");
+			assert!(matches!(state, SubmoduleState::CanNotBeRead(Failure::Refused(_))), "{state:?}");
 		}
 	}
 

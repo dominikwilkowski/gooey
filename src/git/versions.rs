@@ -1,5 +1,5 @@
 use {
-	super::{Field, GitError, Repository, Version, VersionContent, Warnings},
+	super::{Failure, Field, Repository, Version, VersionContent, Warnings},
 	crate::command::{Effect, Invocation, Passage},
 	smol::fs,
 	std::{ffi::OsStr, io::ErrorKind, os::unix::ffi::OsStrExt},
@@ -7,12 +7,12 @@ use {
 
 impl Repository {
 	/// one version of a file, byte for byte
-	pub async fn content(&self, version: &Version) -> Result<VersionContent, GitError> {
+	pub async fn content(&self, version: &Version) -> Result<VersionContent, Failure> {
 		self.content_up_to(version, Passage::LIMIT).await
 	}
 
 	/// a larger one is only measured, because git would write all of it to the drive first
-	pub async fn content_up_to(&self, version: &Version, limit: usize) -> Result<VersionContent, GitError> {
+	pub async fn content_up_to(&self, version: &Version, limit: usize) -> Result<VersionContent, Failure> {
 		let limit = limit as u64;
 		match version {
 			Version::Stored(hash) => {
@@ -20,29 +20,29 @@ impl Repository {
 				let size = size.operand(hash)?;
 				let size = Self::read(&self.runner, size, Warnings::SpoilTheAnswer).await?;
 				let size = Field::number(size.trim_ascii_end());
-				let size = size.ok_or(GitError::FileUnreadable(ErrorKind::InvalidData))? as u64;
+				let size = size.ok_or(Failure::FileUnreadable(ErrorKind::InvalidData))? as u64;
 				if size > limit {
 					return Ok(VersionContent::TooLarge(size));
 				}
 				let passage = self.runner.passage();
-				let passage = passage.map_err(GitError::unwritable)?;
+				let passage = passage.map_err(Failure::unwritable)?;
 				let into = passage.folder();
 				let unpack = Invocation::unpack(&self.folder, &self.git_directory, into, hash)?;
 				let name = Self::read(&self.runner, unpack, Warnings::SpoilTheAnswer).await?;
 				let file = into.join(OsStr::from_bytes(name.trim_ascii_end()));
-				Ok(VersionContent::Bytes(fs::read(file).await.map_err(GitError::unreadable)?))
+				Ok(VersionContent::Bytes(fs::read(file).await.map_err(Failure::unreadable)?))
 			}
 			Version::OnDisk { path, .. } => {
 				let (file, metadata) = self.file_on_disk(path).await?;
 				if metadata.is_symlink() {
 					// git stores a link as the path it points to
-					let target = fs::read_link(&file).await.map_err(GitError::unreadable)?;
+					let target = fs::read_link(&file).await.map_err(Failure::unreadable)?;
 					let target = target.into_os_string().into_encoded_bytes();
 					return Ok(VersionContent::Bytes(target));
 				}
 				if !metadata.is_file() {
 					// reading a pipe or a device would wait forever or never end
-					return Err(GitError::FileUnreadable(ErrorKind::InvalidInput));
+					return Err(Failure::FileUnreadable(ErrorKind::InvalidInput));
 				}
 				if metadata.len() > limit {
 					return Ok(VersionContent::TooLarge(metadata.len()));
@@ -59,7 +59,7 @@ mod tests {
 		super::{Version, VersionContent},
 		crate::{
 			command::Passage,
-			git::{FileDiff, GitError, Side},
+			git::{Failure, FileDiff, Side},
 			sandbox::Sandbox,
 			vcs::Versions,
 		},
@@ -73,7 +73,7 @@ mod tests {
 	};
 
 	impl Sandbox {
-		fn version_content(&self, folder: &Path, version: &Version) -> Result<VersionContent, GitError> {
+		fn version_content(&self, folder: &Path, version: &Version) -> Result<VersionContent, Failure> {
 			smol::block_on(self.open(folder).content(version))
 		}
 	}
@@ -119,11 +119,11 @@ mod tests {
 		assert_eq!(read, Ok(VersionContent::Bytes(Vec::new())));
 		let missing = Version::Stored("1".repeat(40));
 		let read = sandbox.version_content(&folder, &missing);
-		assert!(matches!(read, Err(GitError::Refused(_))), "{read:?}");
+		assert!(matches!(read, Err(Failure::Refused(_))), "{read:?}");
 		// a commit is no file, and is what a diff names for a submodule
 		let commit = Version::Stored(sandbox.text(&folder, &["rev-parse", "HEAD"]));
 		let read = sandbox.version_content(&folder, &commit);
-		assert!(matches!(read, Err(GitError::Refused(_))), "{read:?}");
+		assert!(matches!(read, Err(Failure::Refused(_))), "{read:?}");
 		assert_eq!(sandbox.left_behind(), 0);
 	}
 
@@ -203,7 +203,7 @@ mod tests {
 		assert!(made.expect("mkfifo runs").success());
 		let read = |path: &str| sandbox.version_content(&folder, &Version::on_disk(path));
 		assert_eq!(read("link"), Ok(VersionContent::Bytes(Vec::from("../secret/image"))));
-		let unreadable = |kind| Err(GitError::FileUnreadable(kind));
+		let unreadable = |kind| Err(Failure::FileUnreadable(kind));
 		assert_eq!(read("folder/image"), unreadable(ErrorKind::NotADirectory));
 		assert_eq!(read("../secret/image"), unreadable(ErrorKind::InvalidInput));
 		assert_eq!(read("pipe"), unreadable(ErrorKind::InvalidInput));

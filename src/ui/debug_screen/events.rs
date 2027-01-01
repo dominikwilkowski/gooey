@@ -3,7 +3,6 @@ use {
 	crate::{
 		activities::{Activities, Job, Stops, Work},
 		command::{LogError, Subject},
-		git::GitError,
 		github::Unanswered,
 		settings::{SettingsError, SettingsFile},
 		ui::{
@@ -15,6 +14,7 @@ use {
 			updates::{Updates, pretend::Pretended as Update},
 		},
 		update::UpdateError,
+		vcs::Failure,
 	},
 	gpui::{App, AppContext, Div, Global, ParentElement, Window, div},
 	gpui_kit_assets::IconName,
@@ -174,7 +174,7 @@ impl Events {
 	}
 
 	/// has every view of the open repository look as if git gave this answer
-	fn answer(label: &'static str, about: &'static str, error: fn() -> Option<GitError>, cx: &App) -> Div {
+	fn answer(label: &'static str, about: &'static str, error: fn() -> Option<Failure>, cx: &App) -> Div {
 		let button = DebugWindow::button(label, move |_, cx| {
 			DebugWindow::in_repository(cx, |session, _, cx| {
 				session.update(cx, |session, cx| session.pretend_answer(error().as_ref(), cx));
@@ -298,7 +298,7 @@ impl Events {
 					.child(Self::state(
 						"Asks for Permission",
 						"A repository that names a program",
-						|| State::NotOpened(GitError::NamesPrograms(Samples::allowed())),
+						|| State::NotOpened(Failure::NamesPrograms(Samples::allowed())),
 						cx,
 					))
 					.child(Self::state(

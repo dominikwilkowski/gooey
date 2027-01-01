@@ -1,6 +1,9 @@
 use {
 	super::{copied::CopiedLine, off::Off, open_menu::DropdownMenu, preferences::Preferences},
-	crate::git::{GitError, NewKey, Signing},
+	crate::{
+		git::{NewKey, Signing},
+		vcs::Failure,
+	},
 	gpui::{
 		App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled, Task,
 		Text, Window, div, prelude::*,
@@ -23,14 +26,14 @@ pub struct Ended;
 pub struct KeyCreation {
 	signing: Signing,
 	/// what the installed openssh can make, and nothing until it was asked
-	kinds: Option<Result<Vec<String>, GitError>>,
+	kinds: Option<Result<Vec<String>, Failure>>,
 	kind: usize,
 	name: Entity<InputState>,
 	comment: Entity<InputState>,
 	/// the last file that was seen to be free, so that a key which appears there is the new one
 	free: Option<PathBuf>,
 	is_taken: bool,
-	failure: Option<GitError>,
+	failure: Option<Failure>,
 	_asking: Task<()>,
 	watching: Task<()>,
 }

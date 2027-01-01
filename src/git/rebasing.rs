@@ -1,6 +1,6 @@
 use {
 	super::{
-		Done, Field, GitError, InProgress, Repository, StagedPath, Status, Stopped, Warnings, branches::Listed,
+		Done, Failure, Field, InProgress, Repository, StagedPath, Status, Stopped, Warnings, branches::Listed,
 		picking::Replay,
 	},
 	crate::{
@@ -61,15 +61,15 @@ impl Repository {
 	/// makes the commits of what is checked out anew on top of a branch, a tag or a commit, where a branch is named
 	/// in full as in `refs/heads/main`
 	/// the commits that it replaces are kept for as long as the undo entry lives
-	pub(super) async fn rebase(&self, revision: &OsStr, asked: Risk) -> Result<Done, GitError> {
+	pub(super) async fn rebase(&self, revision: &OsStr, asked: Risk) -> Result<Done, Failure> {
 		// what waits for its end is said first, because there is nothing to ask about a rebase that can't begin
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// a rebase waits for its turn behind a switch or a push, so by now it can reach what others have, where it
 		// did not when i was asked about it
 		if self.rebase_risk(revision).await? > asked {
-			return Err(GitError::RebasesAnother);
+			return Err(Failure::RebasesAnother);
 		}
 		let onto = OsStr::from_bytes(Self::short_with_remote(revision.as_bytes()));
 		let title = format!("{}{}", Self::ONTO, onto.display());
@@ -86,14 +86,14 @@ impl Repository {
 		fork_point: Option<&str>,
 		merges: Merges,
 		title: String,
-	) -> Result<Option<u64>, GitError> {
+	) -> Result<Option<u64>, Failure> {
 		// a merge, a pick or a rebase that waits for its end would lose its place
 		if self.concludes_something().await? {
-			return Err(GitError::OperationInProgress);
+			return Err(Failure::OperationInProgress);
 		}
 		// git gets the other side by its hash, so that no word of mine is read as something else than a commit
 		let onto = self.resolved(revision).await?;
-		let mine = self.commit_id().await?.ok_or(GitError::NoSuchCommit)?;
+		let mine = self.commit_id().await?.ok_or(Failure::NoSuchCommit)?;
 		// a fork point that the other side still holds says no more than the other side itself
 		let fork_point = match fork_point {
 			Some(fork_point) if !self.is_built_on(&onto, fork_point).await? => Some(fork_point),
@@ -130,10 +130,10 @@ impl Repository {
 
 	/// goes on with a rebase that waits, whoever started it, if everything about it is still as it was shown
 	/// once it is through, its undo goes back to before the rebase, and where it stops again there is the abort
-	pub(super) async fn continue_rebase(&self, shown: &InProgress) -> Result<Done, GitError> {
+	pub(super) async fn continue_rebase(&self, shown: &InProgress) -> Result<Done, Failure> {
 		let now = self.in_progress(&self.status().await?).await?;
 		if now.as_ref() != Some(shown) {
-			return Err(GitError::NoLongerInProgress);
+			return Err(Failure::NoLongerInProgress);
 		}
 		let go_on = match shown.stopped {
 			Stopped::Empty => "--skip",
@@ -149,12 +149,12 @@ impl Repository {
 		let branch = branch.trim_ascii_end();
 		let commit = self.commit_in(state).await?;
 		// the commits that are still to come write their files on top of what is staged now
-		let here = self.index_tree().await?.ok_or(GitError::InConflict)?;
+		let here = self.index_tree().await?.ok_or(Failure::InConflict)?;
 		let to_come = self.still_to_come().await?;
 		let (trees, _) = self.trial_replay(Replay::Pick, &to_come, &here).await?;
 		let trees = trees.iter().map(String::as_str).collect::<Vec<_>>();
 		let State::Head { branch: checked_out, copies, .. } = self.leaving_for(&here, &trees).await? else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// my own settings can have a rebase from a terminal move other branches along, which git lists here, and a
 		// branch that was checked out since gets every commit until the end
@@ -192,7 +192,7 @@ impl Repository {
 	}
 
 	/// the commits that a rebase which waits has still to make anew, by either of git's two ways to rebase
-	async fn still_to_come(&self) -> Result<Vec<String>, GitError> {
+	async fn still_to_come(&self) -> Result<Vec<String>, Failure> {
 		let todo = self.kept("rebase-merge/git-rebase-todo").await?;
 		let mut steps = todo.unwrap_or_default();
 		let next = self.kept("rebase-apply/next").await?.unwrap_or_default();
@@ -220,7 +220,7 @@ impl Repository {
 	}
 
 	/// runs a command that starts a rebase or goes on with one, which can stop on its way
-	async fn run_rebase(&self, title: String, before: State, rebase: Invocation) -> Result<Option<u64>, GitError> {
+	async fn run_rebase(&self, title: String, before: State, rebase: Invocation) -> Result<Option<u64>, Failure> {
 		let mut refusal = None;
 		let rebase = async {
 			match self.succeed(rebase).await {
@@ -246,7 +246,7 @@ impl Repository {
 			self.journal().retire(id)?;
 		}
 		let conflicts = self.index_paths(&StagedPath::CONFLICTS).await?;
-		Err(if conflicts.is_empty() { GitError::RebaseStopped(Box::new(refusal)) } else { GitError::InConflict })
+		Err(if conflicts.is_empty() { Failure::RebaseStopped(Box::new(refusal)) } else { Failure::InConflict })
 	}
 
 	/// takes back a rebase that stopped on its way, whoever started it
@@ -254,7 +254,7 @@ impl Repository {
 	/// this can't be taken back
 	/// a commit that was made since the rebase stopped, by me or by a step that went on, leaves the branch too,
 	/// and is kept for as long as an undo entry lives
-	pub(super) async fn abort_rebase(&self, shown: &InProgress, status: &Status) -> Result<Done, GitError> {
+	pub(super) async fn abort_rebase(&self, shown: &InProgress, status: &Status) -> Result<Done, Failure> {
 		let abort = Invocation::git(Effect::Writes, &self.folder, &["rebase", "--abort"]);
 		let Some(state) = self.waiting_rebase()? else {
 			// a git that was killed can leave a folder behind that lacks the start of the rebase, and only git can say more
@@ -264,7 +264,7 @@ impl Repository {
 		// and git's way back would move a branch back over the commits that it got since
 		let before = self.checked_out().await?;
 		if matches!(&before, State::Head { branch: Some(_), .. }) {
-			return Err(GitError::LeftWhileStopped);
+			return Err(Failure::LeftWhileStopped);
 		}
 		// i was asked about these by their names, and git puts them back as the branch had them
 		// a repository of its own goes with every commit in it, which its name alone doesn't say
@@ -281,22 +281,22 @@ impl Repository {
 		let named = named.flatten().collect::<BTreeSet<_>>();
 		let mut hidden = self.hidden().await?.into_iter().map(|name| Self::path(&name));
 		if let Some(path) = hidden.find(|path| !named.contains(path)) {
-			return Err(GitError::CanNotBeSaved(path));
+			return Err(Failure::CanNotBeSaved(path));
 		}
 		// git goes by the times of the files on the way back, and would write one anew that it sees no change in, with
 		// what a filter or the rules for line ends hide from it
 		self.refresh_index().await?;
 		let started = self.commit_in(state).await?;
 		let State::Head { commit: Some(here), .. } = &before else {
-			return Err(GitError::NoSuchCommit);
+			return Err(Failure::NoSuchCommit);
 		};
 		// what git would write over without a word and nobody was asked about stays
-		let is_named = |refusal: &GitError| {
+		let is_named = |refusal: &Failure| {
 			matches!(
 				refusal,
-				GitError::HiddenInTheWay(path)
-					| GitError::IgnoredInTheWay(path)
-					| GitError::UntrackedInTheWay(path) if named.contains(path)
+				Failure::HiddenInTheWay(path)
+					| Failure::IgnoredInTheWay(path)
+					| Failure::UntrackedInTheWay(path) if named.contains(path)
 			)
 		};
 		let overlooked = self.overlooked(here, &[&started]).await?;
@@ -304,7 +304,7 @@ impl Repository {
 			return Err(refusal);
 		}
 		if let Some(path) = shown.lost.iter().find(|path| Self::is_git_directory(path)) {
-			return Err(GitError::UntrackedInTheWay(path.clone()));
+			return Err(Failure::UntrackedInTheWay(path.clone()));
 		}
 		// what git wrote over since the rebase began comes back from the entry of the rebase, which is not the newest
 		// one where something was staged since
@@ -316,7 +316,7 @@ impl Repository {
 		let entry = self.change(Kind::Moved, title, before, async {
 			// git writes over every file that it tracks, so one that was saved since is looked for right before
 			if self.status().await?.files != status.files {
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			self.succeed(abort).await
 		});
@@ -327,13 +327,13 @@ impl Repository {
 		self.retire_on_the_way(began).ok();
 		let given_back = self.give_back_from(of_the_rebase).await;
 		// by then the rebase is aborted, which the refusal alone would not say
-		given_back.map_err(|refusal| GitError::AbortedInPart(Box::new(refusal)))?;
+		given_back.map_err(|refusal| Failure::AbortedInPart(Box::new(refusal)))?;
 		Ok(Done::Quietly)
 	}
 
 	/// the entry of the last step of the rebase that waits, and none where the app had no part in it so far
 	/// an older entry can be about the same branch, and was written before git made its folder for this rebase
-	pub(super) fn last_of_the_rebase(&self) -> Result<Option<u64>, GitError> {
+	pub(super) fn last_of_the_rebase(&self) -> Result<Option<u64>, Failure> {
 		Ok(match self.rebase_began()? {
 			Some(began) => self.journal().last_since(Kind::Moved, began)?,
 			None => None,
@@ -341,7 +341,7 @@ impl Repository {
 	}
 
 	/// the name of what the rebase that waits is onto, where it was picked in the app
-	pub(super) fn picked_onto(&self) -> Result<Option<OsString>, GitError> {
+	pub(super) fn picked_onto(&self) -> Result<Option<OsString>, Failure> {
 		let start = self.last_of_the_rebase()?;
 		let start = self.journal().start_of_the_rebase(start);
 		let onto = start.as_ref();
@@ -350,18 +350,18 @@ impl Repository {
 	}
 
 	/// when git began the rebase that waits
-	fn rebase_began(&self) -> Result<Option<SystemTime>, GitError> {
+	fn rebase_began(&self) -> Result<Option<SystemTime>, Failure> {
 		let Some(state) = self.waiting_rebase()? else {
 			return Ok(None);
 		};
 		let folder = self.git_directory.join(state).metadata();
 		let began = folder.and_then(|folder| folder.created());
-		began.map(Some).map_err(GitError::unreadable)
+		began.map(Some).map_err(Failure::unreadable)
 	}
 
 	/// takes out of what can be undone what was staged and committed while a rebase waited that is over by now
 	/// the rebase took all of it along, so an undo of it could only be refused, in the way of everything before it
-	fn retire_on_the_way(&self, began: Option<SystemTime>) -> Result<(), GitError> {
+	fn retire_on_the_way(&self, began: Option<SystemTime>) -> Result<(), Failure> {
 		let journal = self.journal();
 		let ids = journal.ids()?.into_iter();
 		for id in ids.take_while(|id| began.is_some_and(|began| Journal::moment(*id) >= began)) {
@@ -376,7 +376,7 @@ impl Repository {
 
 	/// gives back the files that a rebase wrote over, by the entry of its last step, once everything else is as it
 	/// was before the rebase
-	pub(super) async fn give_back_from(&self, last: Option<u64>) -> Result<(), GitError> {
+	pub(super) async fn give_back_from(&self, last: Option<u64>) -> Result<(), Failure> {
 		for entry in &self.journal().of_the_rebase(last) {
 			let now = self.current(&entry.before).await?;
 			if now != entry.before && now.has_the_index_of(&entry.before) {
@@ -387,20 +387,20 @@ impl Repository {
 	}
 
 	/// the commit that git noted down as the start of a rebase, in the folder that it keeps for one
-	async fn commit_in(&self, state: &str) -> Result<String, GitError> {
+	async fn commit_in(&self, state: &str) -> Result<String, Failure> {
 		let note = self.kept(&format!("{state}/orig-head")).await?;
 		let note = note.unwrap_or_default();
-		Field::hash(note.trim_ascii_end()).ok_or(GitError::NoSuchCommit)
+		Field::hash(note.trim_ascii_end()).ok_or(Failure::NoSuchCommit)
 	}
 
 	/// what a rebase of what is checked out onto a branch, a tag or a commit means for others, where a branch is
 	/// named in full
 	/// only what the remote branches of this repository show can be told, and where that is not enough, the
 	/// higher risk is the answer
-	pub async fn rebase_risk(&self, revision: &OsStr) -> Result<Risk, GitError> {
+	pub async fn rebase_risk(&self, revision: &OsStr) -> Result<Risk, Failure> {
 		let onto = self.resolved(revision).await?;
 		let State::Head { branch, commit: Some(mine), .. } = self.head().await? else {
-			return Err(GitError::NoSuchCommit);
+			return Err(Failure::NoSuchCommit);
 		};
 		// where git leaves every commit as it is, nobody sees a thing
 		let replayed = self.replayed(&mine, &onto, None, Merges::LeftOut);
@@ -411,7 +411,7 @@ impl Repository {
 	}
 
 	/// what a reset of what is checked out to a commit means for others, by the same rules
-	pub async fn reset_risk(&self, revision: &OsStr) -> Result<Risk, GitError> {
+	pub async fn reset_risk(&self, revision: &OsStr) -> Result<Risk, Failure> {
 		let to = self.resolved(revision).await?;
 		match self.head().await? {
 			State::Head { branch, commit: Some(mine), .. } => self.risk_of_leaving(branch.as_deref(), &mine, &to).await,
@@ -421,7 +421,7 @@ impl Repository {
 	}
 
 	/// what it means for others that a branch, or a checkout without one, goes from one commit to another one
-	async fn risk_of_leaving(&self, branch: Option<&[u8]>, mine: &str, to: &str) -> Result<Risk, GitError> {
+	async fn risk_of_leaving(&self, branch: Option<&[u8]>, mine: &str, to: &str) -> Result<Risk, Failure> {
 		// every commit between the two leaves the branch
 		let between = format!("{to}..{mine}");
 		let leaving = self.commits_in(&["rev-list"], between.clone()).await?;
@@ -459,7 +459,7 @@ impl Repository {
 
 	/// whether one of these is the name of a branch that the table of risks sets apart: main, or the branch that a
 	/// remote names as its default
-	pub(super) async fn has_a_main_branch(&self, names: &[&[u8]]) -> Result<bool, GitError> {
+	pub(super) async fn has_a_main_branch(&self, names: &[&[u8]]) -> Result<bool, Failure> {
 		// this disk keeps a branch under the same name in upper and in lower case
 		if names.iter().any(|name| name.eq_ignore_ascii_case(b"main")) {
 			return Ok(true);
@@ -512,7 +512,7 @@ impl Repository {
 		onto: &str,
 		fork_point: Option<&str>,
 		merges: Merges,
-	) -> Result<Option<Vec<String>>, GitError> {
+	) -> Result<Option<Vec<String>>, Failure> {
 		let any_merge = ["rev-list", "--max-count=1", "--merges"];
 		if fork_point.is_none()
 			&& self.is_built_on(mine, onto).await?
@@ -527,7 +527,7 @@ impl Repository {
 	}
 
 	/// whether a commit has another one among the commits before it, or is that very one
-	async fn is_built_on(&self, commit: &str, other: &str) -> Result<bool, GitError> {
+	async fn is_built_on(&self, commit: &str, other: &str) -> Result<bool, Failure> {
 		let options = ["merge-base", "--is-ancestor"];
 		let asked = Invocation::git(Effect::Reads, &self.folder, &options);
 		let answer = self.optional(asked.operand(other)?.operand(commit)?).await?;
@@ -535,7 +535,7 @@ impl Repository {
 	}
 
 	/// the commits that git lists for a range between two hashes
-	async fn commits_in(&self, options: &[&'static str], range: String) -> Result<Vec<String>, GitError> {
+	async fn commits_in(&self, options: &[&'static str], range: String) -> Result<Vec<String>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, options).operand(range)?;
 		let listed = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
 		let commits = listed.split(|byte| *byte == b'\n').filter_map(Field::hash);
@@ -545,7 +545,7 @@ impl Repository {
 	/// the folder in which git keeps a rebase that has not ended, by either of its two ways to rebase
 	/// only a rebase has the note of where it started in there, while the folder is also where git keeps patches
 	/// that it is applying
-	pub(super) fn waiting_rebase(&self) -> Result<Option<&'static str>, GitError> {
+	pub(super) fn waiting_rebase(&self) -> Result<Option<&'static str>, Failure> {
 		for state in ["rebase-merge", "rebase-apply"] {
 			if self.has(&format!("{state}/orig-head"))? {
 				return Ok(Some(state));
@@ -562,7 +562,7 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation, InvocationError},
 			git::{
-				Action, Back, Done, FileState, GitError, Hooks, NewBranch, NewTag, Operation, PullFrom, Repository, SignOff,
+				Action, Back, Done, Failure, FileState, Hooks, NewBranch, NewTag, Operation, PullFrom, Repository, SignOff,
 				Stopped, Unreadable,
 			},
 			sandbox::{Sandbox, Snapshot},
@@ -630,7 +630,7 @@ mod tests {
 			fs::write(folder.join("kept"), b"kept\n").expect("the file is written");
 			self.commit(&folder, "file", "1\n");
 			self.grows_a_topic_in_conflict(&folder);
-			assert_eq!(self.apply(&folder, Self::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(self.apply(&folder, Self::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			folder
 		}
 
@@ -753,7 +753,7 @@ mod tests {
 			self.git(folder, &["gc", "--quiet", "--prune=now"]);
 		}
 
-		fn rebase_risk(&self, folder: &Path, onto: &str) -> Result<Risk, GitError> {
+		fn rebase_risk(&self, folder: &Path, onto: &str) -> Result<Risk, Failure> {
 			smol::block_on(self.open(folder).rebase_risk(OsStr::new(onto)))
 		}
 	}
@@ -807,7 +807,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("conflict");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		assert!(Sandbox::rebase_waits_in(&folder));
 		assert!(matches!(Sandbox::state_in(&sandbox.open(&folder), "file"), FileState::Conflicted(_)));
 		// a rebase that stopped is continued or taken back, and is no step that an undo could take
@@ -828,10 +828,10 @@ mod tests {
 		sandbox.git(&folder, &["add", "later"]);
 		let committed = sandbox.apply(&folder, Action::Commit(String::from("Later"), SignOff::No, Hooks::Run));
 		assert!(matches!(committed, Ok(Done::Committed(_))), "{committed:?}");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// what is checked out is on its way, so the commit only looks like one that can never be taken back
 		let waiting = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 		assert_eq!(sandbox.snapshot(&folder), waiting);
 		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly));
 		assert_eq!(
@@ -845,7 +845,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("ended elsewhere");
 		let old = sandbox.text(&folder, &["rev-parse", "HEAD"]);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		fs::write(folder.join("file"), b"solved\n").expect("the file is written");
 		sandbox.git(&folder, &["add", "file"]);
 		sandbox.git(&folder, &["rebase", "--continue"]);
@@ -876,7 +876,7 @@ mod tests {
 			assert_eq!(stopped.0.iter().filter(|mark| **mark).count(), 1, "{waiting}");
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")),
-				Err(GitError::OperationInProgress),
+				Err(Failure::OperationInProgress),
 				"{waiting}"
 			);
 			assert_eq!(marks(), stopped, "{waiting}");
@@ -897,7 +897,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "staged {staged}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "staged {staged}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "staged {staged}");
 			assert!(!Sandbox::rebase_waits_in(&folder), "staged {staged}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "staged {staged}");
@@ -911,7 +911,7 @@ mod tests {
 		fs::write(folder.join("m"), b"nowhere else\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert!(!Sandbox::rebase_waits_in(&folder));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -927,7 +927,7 @@ mod tests {
 		fs::write(folder.join("t1"), b"nowhere else\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(stopped, Err(GitError::RebaseStopped(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::RebaseStopped(_))), "{stopped:?}");
 		assert_eq!(fs::read(folder.join("t1")).expect("still there"), b"nowhere else\n");
 		assert!(Sandbox::rebase_waits_in(&folder));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1007,10 +1007,10 @@ mod tests {
 				match in_the_way {
 					Some([filled, bare]) => assert_eq!(
 						refused,
-						Err(GitError::UntrackedInTheWay(PathBuf::from(if is_filled { filled } else { bare }))),
+						Err(Failure::UntrackedInTheWay(PathBuf::from(if is_filled { filled } else { bare }))),
 						"{arriving}, filled {is_filled}"
 					),
-					None => assert!(matches!(refused, Err(GitError::Refused(_))), "{arriving}, filled {is_filled}: {refused:?}"),
+					None => assert!(matches!(refused, Err(Failure::Refused(_))), "{arriving}, filled {is_filled}: {refused:?}"),
 				}
 				assert_eq!(sandbox.snapshot(&folder), start, "{arriving}, filled {is_filled}");
 				assert_eq!(inner.join(".git").is_dir(), is_filled, "{arriving}, filled {is_filled}");
@@ -1084,7 +1084,7 @@ mod tests {
 			};
 			let work = |folder: &Path| fs::read(folder.join("file")).ok();
 			let hidden = Some(b"work that git does not see\n".to_vec());
-			let can_not_be_saved = Err(GitError::CanNotBeSaved(PathBuf::from("file")));
+			let can_not_be_saved = Err(Failure::CanNotBeSaved(PathBuf::from("file")));
 			// a file that only a commit on the way writes, and a later one writes back, and a file that no commit
 			// writes at all, which is refused all the same, as a merge is
 			for folder in [sandbox.with_a_change_and_its_opposite("on the way"), sandbox.with_a_topic("beside")] {
@@ -1106,7 +1106,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
 			assert_eq!(work(&folder), hidden, "{mark}: {refused:?}");
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{mark}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{mark}: {refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{mark}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{mark}");
 			// and a file that moving forward does not write is in the way of nothing
@@ -1188,7 +1188,7 @@ mod tests {
 			assert_eq!(sandbox.changes_that_git_sees(&folder), " M file\n");
 			let start = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), start);
 			assert!(!Sandbox::rebase_waits_in(&folder));
 			assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -1241,7 +1241,7 @@ mod tests {
 				b"work that git does not see\n",
 				"{mark}: {refused:?}"
 			);
-			assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("file"))), "{mark}");
+			assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("file"))), "{mark}");
 			assert_eq!(sandbox.snapshot(&folder), waiting, "{mark}");
 			assert!(Sandbox::rebase_waits_in(&folder), "{mark}");
 			// with the mark taken off, as the refusal says how, the file is one with a change of mine
@@ -1271,17 +1271,17 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("words");
 		// a rebase that stopped, which the words below would end, skip or throw away
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		let waiting = sandbox.snapshot(&folder);
 		for word in ["--abort", "--quit", "--skip", "--continue"] {
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto(word)), Err(GitError::OperationInProgress), "{word}");
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto(word)), Err(Failure::OperationInProgress), "{word}");
 			assert_eq!(sandbox.snapshot(&folder), waiting, "{word}");
 			assert!(Sandbox::rebase_waits_in(&folder), "{word}");
 		}
 		// and where nothing waits, the same words are still no commits
 		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly));
 		let clean = sandbox.snapshot(&folder);
-		let like_an_option = GitError::Invocation(InvocationError::OperandLooksLikeOption);
+		let like_an_option = Failure::Invocation(InvocationError::OperandLooksLikeOption);
 		for (word, refusal) in [
 			("--abort", like_an_option.clone()),
 			("--quit", like_an_option.clone()),
@@ -1290,13 +1290,13 @@ mod tests {
 			("--root", like_an_option.clone()),
 			("-i", like_an_option.clone()),
 			("-", like_an_option),
-			("", GitError::NoSuchCommit),
-			("nothing of that name", GitError::NoSuchCommit),
-			("HEAD~99", GitError::NoSuchCommit),
-			("main..topic", GitError::NoSuchCommit),
-			("main topic", GitError::NoSuchCommit),
-			("^main", GitError::NoSuchCommit),
-			("main^{tree}", GitError::NoSuchCommit),
+			("", Failure::NoSuchCommit),
+			("nothing of that name", Failure::NoSuchCommit),
+			("HEAD~99", Failure::NoSuchCommit),
+			("main..topic", Failure::NoSuchCommit),
+			("main topic", Failure::NoSuchCommit),
+			("^main", Failure::NoSuchCommit),
+			("main^{tree}", Failure::NoSuchCommit),
 		] {
 			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto(word)), Err(refusal.clone()), "{word:?}");
 			assert_eq!(sandbox.rebase_risk(&folder, word), Err(refusal), "{word:?}");
@@ -1340,15 +1340,15 @@ mod tests {
 		let empty = sandbox.repository("empty");
 		fs::write(empty.join("file"), b"work of mine\n").expect("the file is written");
 		let start = sandbox.snapshot(&empty);
-		assert_eq!(sandbox.apply(&empty, Sandbox::rebase_onto("HEAD")), Err(GitError::NoSuchCommit));
+		assert_eq!(sandbox.apply(&empty, Sandbox::rebase_onto("HEAD")), Err(Failure::NoSuchCommit));
 		assert_eq!(sandbox.snapshot(&empty), start);
 		// a branch without a commit beside one that has some, with everything staged and a new file
 		let folder = sandbox.with_a_topic("no commit yet");
 		sandbox.git(&folder, &["checkout", "--quiet", "--orphan", "fresh"]);
 		fs::write(folder.join("m"), b"work of mine\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::NoSuchCommit));
-		assert_eq!(sandbox.rebase_risk(&folder, "refs/heads/main"), Err(GitError::NoSuchCommit));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::NoSuchCommit));
+		assert_eq!(sandbox.rebase_risk(&folder, "refs/heads/main"), Err(Failure::NoSuchCommit));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -1367,7 +1367,7 @@ mod tests {
 		let opened = Repository::open(&linked, Arc::clone(sandbox.runner()), &[]);
 		let repository = smol::block_on(opened).expect("opens");
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(smol::block_on(repository.apply(rebase)), Err(GitError::InConflict));
+		assert_eq!(smol::block_on(repository.apply(rebase)), Err(Failure::InConflict));
 		assert_ne!(sandbox.snapshot(&linked), start);
 		assert_eq!(sandbox.snapshot(&folder), main_tree);
 		assert_eq!(smol::block_on(repository.apply(Action::Abort(sandbox.waiting(&linked)))), Ok(Done::Quietly));
@@ -1442,7 +1442,7 @@ mod tests {
 		Sandbox::with_hook(&folder, "pre-rebase", "echo 'not today' >&2\nexit 1");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		let Err(GitError::Refused(said)) = refused else { panic!("the hook was skipped: {refused:?}") };
+		let Err(Failure::Refused(said)) = refused else { panic!("the hook was skipped: {refused:?}") };
 		assert!(said.errors.starts_with(b"not today\n"), "{}", String::from_utf8_lossy(&said.errors));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert!(!Sandbox::rebase_waits_in(&folder));
@@ -1462,7 +1462,7 @@ mod tests {
 		let old = sandbox.text(&folder, &["rev-parse", "topic"]);
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		let Err(GitError::RebaseStopped(refusal)) = stopped else {
+		let Err(Failure::RebaseStopped(refusal)) = stopped else {
 			panic!("the hook was skipped, or its refusal is not said as a rebase that waits: {stopped:?}")
 		};
 		assert!(refusal.to_string().starts_with("not this branch\n"), "{refusal}");
@@ -1489,7 +1489,7 @@ mod tests {
 			let now = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Rebase onto main"))),
+				Err(Failure::UndoStale(String::from("Rebase onto main"))),
 				"{since}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), now, "{since}");
@@ -1507,7 +1507,7 @@ mod tests {
 		fs::write(folder.join("m"), b"changed since\n").expect("the file is written");
 		let now = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), now);
 		// without it, and with a change that is in nobody's way
 		fs::write(folder.join("m"), b"m\n").expect("the file is written");
@@ -1608,7 +1608,7 @@ mod tests {
 		fs::write(&lock, b"").expect("a lock");
 		// git moves the files to the other branch and then finds that it can't move what is checked out
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::Refused(_))), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::Refused(_))), "{rebased:?}");
 		assert!(!Sandbox::rebase_waits_in(&folder));
 		fs::remove_file(&lock).expect("the test's own lock");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -1631,7 +1631,7 @@ mod tests {
 			let rebase = Invocation::git(Effect::Writes, &folder, &["rebase", way, "main"]);
 			assert!(!sandbox.run(rebase).succeeded(), "{way}");
 			let waiting = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(title)), "{way}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(title)), "{way}");
 			assert_eq!(sandbox.snapshot(&folder), waiting, "{way}");
 			assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly), "{way}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{way}");
@@ -1644,15 +1644,12 @@ mod tests {
 			"case \"$*\" in 'rebase --abort') echo t2 > t2; : > ../dead; exec sleep 20;; esac\nexec git \"$@\"",
 		);
 		let folder = sandbox.with_a_topic_in_conflict("cut off");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		let waiting = sandbox.snapshot(&folder);
 		let abort = Action::Abort(sandbox.waiting(&folder));
 		sandbox.cut_off(&folder, abort);
 		assert_ne!(sandbox.snapshot(&folder), waiting);
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoInterrupted(String::from("Abort rebase")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(String::from("Abort rebase"))));
 	}
 
 	#[test]
@@ -1667,7 +1664,7 @@ mod tests {
 		sandbox.stops(&folder, &["rebase", "main"]);
 		let abort = Action::Abort(sandbox.waiting(&folder));
 		fs::write(sandbox.root().join("saves"), "").expect("written");
-		assert_eq!(sandbox.apply(&folder, abort), Err(GitError::ChangedSince));
+		assert_eq!(sandbox.apply(&folder, abort), Err(Failure::ChangedSince));
 		let saved = fs::read_to_string(folder.join("untouched"));
 		assert_eq!(saved.expect("readable"), "saved\n");
 		// the next question names the file, and a yes to that one goes through
@@ -1686,7 +1683,7 @@ mod tests {
 		let shown = sandbox.waiting(&folder);
 		sandbox.git(&folder, &["rebase", "--abort"]);
 		let abort = || sandbox.apply(&folder, Action::Abort(shown.clone()));
-		let is_over = || Err(GitError::NoLongerInProgress);
+		let is_over = || Err(Failure::NoLongerInProgress);
 		assert_eq!(abort(), is_over());
 		assert_eq!(sandbox.snapshot(&folder), clean);
 		// a merge that waits is no rebase
@@ -1714,7 +1711,7 @@ mod tests {
 			let sandbox = Sandbox::new();
 			let folder = sandbox.with_a_topic_in_conflict("comes back");
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			// the rebase stopped at my first commit, so the file of the second one is not there, and i put one of
 			// my own in its place
 			if ignored {
@@ -1734,7 +1731,7 @@ mod tests {
 			assert_eq!(shown.lost, Vec::<PathBuf>::new());
 			let refused = sandbox.apply(&folder, Action::Abort(shown));
 			assert_eq!(fs::read(folder.join("t2")).expect("still there"), b"nowhere else\n", "{refused:?}");
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(sandbox.snapshot(&folder), waiting);
 			assert!(Sandbox::rebase_waits_in(&folder));
 			// and once the file is out of the way, the way out is open again
@@ -1748,7 +1745,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("letters");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		Sandbox::ignoring(&folder, "T2\n");
 		fs::write(folder.join("T2"), b"nowhere else\n").expect("the file is written");
 		let shown = sandbox.waiting(&folder);
@@ -1765,7 +1762,7 @@ mod tests {
 			let folder = sandbox.with_a_topic_in_conflict("signs");
 			sandbox.adds(&folder, theirs);
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			Sandbox::ignoring(&folder, &format!("{mine}\n{theirs}\n"));
 			fs::write(folder.join(mine), b"nowhere else\n").expect("the file is written");
 			let shown = sandbox.waiting(&folder);
@@ -1791,7 +1788,7 @@ mod tests {
 		sandbox.commit(&folder, "two/inside", "2\n");
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		sandbox.hides_bytes_in(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		let hidden = b"2\noutput of a long night\n";
 		fs::write(folder.join("two/inside"), hidden).expect("the file is written");
 		fs::remove_dir_all(folder.join("one")).expect("removed");
@@ -1801,7 +1798,7 @@ mod tests {
 		assert_eq!(shown.lost, [Path::new("one"), Path::new("one/inside")]);
 		let refused = sandbox.apply(&folder, Action::Abort(shown));
 		assert_eq!(fs::read(folder.join("two/inside")).expect("still there"), hidden, "{refused:?}");
-		assert_eq!(refused, Err(GitError::HiddenInTheWay(PathBuf::from("two/inside"))));
+		assert_eq!(refused, Err(Failure::HiddenInTheWay(PathBuf::from("two/inside"))));
 		assert_eq!(sandbox.snapshot(&folder), waiting);
 		assert!(Sandbox::rebase_waits_in(&folder));
 	}
@@ -1819,7 +1816,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		let made = || sandbox.lost_commits(&folder);
 		let rebase = Action::Rebase(OsString::from("refs/heads/main"), Risk::NeverPushed);
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		// the first commit went through as it was, and is still on the branch
 		assert_eq!(made(), [""; 0]);
 		sandbox.commit(&folder, "file", "solved\n");
@@ -1843,7 +1840,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		let start = sandbox.snapshot(&folder);
 		let stops = || {
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		};
 		stops();
 		// work on something else, which has nothing to do with the conflict
@@ -1895,7 +1892,7 @@ mod tests {
 		let waiting = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 		assert!(kept.join(".git").is_dir(), "{refused:?}");
-		assert_eq!(refused, Err(GitError::UntrackedInTheWay(PathBuf::from("kept/.git"))));
+		assert_eq!(refused, Err(Failure::UntrackedInTheWay(PathBuf::from("kept/.git"))));
 		assert_eq!(sandbox.snapshot(&folder), waiting);
 		assert!(Sandbox::rebase_waits_in(&folder));
 	}
@@ -1929,13 +1926,13 @@ mod tests {
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			sandbox.hides_bytes_in(&folder);
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			fs::write(folder.join("kept"), &hidden).expect("the file is written");
 			assert_eq!(sandbox.changes_that_git_sees(&folder), "UU file\n");
 			let waiting = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))),
-				Err(GitError::HiddenInTheWay(PathBuf::from("kept")))
+				Err(Failure::HiddenInTheWay(PathBuf::from("kept")))
 			);
 			assert_eq!(sandbox.snapshot(&folder), waiting);
 			assert!(Sandbox::rebase_waits_in(&folder));
@@ -1963,7 +1960,7 @@ mod tests {
 			sandbox.adds(&folder, "kept");
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			for file in staged {
 				fs::write(folder.join(file), b"work of mine\n").expect("the file is written");
 				sandbox.git(&folder, &["add", file]);
@@ -2033,7 +2030,7 @@ mod tests {
 			"[ \"$1\" = prepared ] || exit 0\nwhile read old new name; do\n\tif [ \"$name\" = refs/heads/topic ] && [ \"$new\" != \"$(git rev-parse refs/heads/topic)\" ]; then\n\t\texit 1\n\tfi\ndone\nexit 0",
 		);
 		let stopped = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(stopped, Err(GitError::RebaseStopped(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::RebaseStopped(_))), "{stopped:?}");
 		// a file of mine that holds what the commit of that branch would bring
 		fs::write(folder.join("brand new"), b"work of mine\n").expect("the file is written");
 		sandbox.git(&folder, &["add", "brand new"]);
@@ -2058,7 +2055,7 @@ mod tests {
 		sandbox.commit(&folder, "file", "main\n");
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		let old = sandbox.text(&folder, &["rev-parse", "HEAD"]);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// a commit in the submodule, whose folder git leaves alone when it puts the outer files back
 		sandbox.commit(&inner, "file", "second\n");
 		let moved_on = sandbox.text(&inner, &["rev-parse", "HEAD"]);
@@ -2089,7 +2086,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		sandbox.git(&inner, &["checkout", "--quiet", "main"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		assert_eq!(sandbox.changes_that_git_sees(&folder), "UU inner\nA  t1\n");
 		// git leaves the folder of a submodule alone when it puts the outer files back
 		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly));
@@ -2126,7 +2123,7 @@ mod tests {
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")),
-				Err(GitError::InConflict),
+				Err(Failure::InConflict),
 				"had {had:?}"
 			);
 			// the rebase stopped on top of the other branch, where i fill the submodule and work in it
@@ -2139,9 +2136,9 @@ mod tests {
 			assert_eq!(fs::read(inner.join("notes")).ok(), Some(b"nowhere else\n".to_vec()), "had {had:?}: {answered:?}");
 			assert_eq!(sandbox.text(&inner, &["rev-parse", "HEAD"]), commit, "had {had:?}");
 			match had {
-				Some("inner") => assert_eq!(answered, Err(GitError::UntrackedInTheWay(PathBuf::from("inner/.git")))),
+				Some("inner") => assert_eq!(answered, Err(Failure::UntrackedInTheWay(PathBuf::from("inner/.git")))),
 				// git refuses by itself to write over a file that it doesn't know
-				Some(_) => assert!(matches!(answered, Err(GitError::Refused(_))), "{answered:?}"),
+				Some(_) => assert!(matches!(answered, Err(Failure::Refused(_))), "{answered:?}"),
 				// where nothing comes back at that name, git leaves the folder alone
 				None => {
 					assert_eq!(answered, Ok(Done::Quietly));
@@ -2170,7 +2167,7 @@ mod tests {
 			sandbox.git(&folder, &["commit", "--quiet", "--message=gone"]);
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			let start = sandbox.snapshot(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			assert_eq!(sandbox.changes_that_git_sees(&folder), "DU inner\n");
 			// what the file became is a folder, which i put in its place and which git is told to leave alone
 			let inner = folder.join("inner");
@@ -2190,7 +2187,7 @@ mod tests {
 			let waiting = sandbox.snapshot(&folder);
 			let refused = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 			assert!(inner.join(".git").is_dir(), "{refused:?}");
-			assert_eq!(refused, Err(GitError::UntrackedInTheWay(PathBuf::from("inner/.git"))));
+			assert_eq!(refused, Err(Failure::UntrackedInTheWay(PathBuf::from("inner/.git"))));
 			assert_eq!(sandbox.snapshot(&folder), waiting);
 			assert!(Sandbox::rebase_waits_in(&folder));
 		}
@@ -2210,7 +2207,7 @@ mod tests {
 			sandbox.commit(&folder, "inner", "main\n");
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			let old = sandbox.text(&folder, &["rev-parse", "HEAD"]);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			assert_eq!(sandbox.changes_that_git_sees(&folder), "UU inner\n");
 			// a repository of its own in the place of the file, where git's way back has nothing to write
 			let inner = folder.join("inner");
@@ -2228,7 +2225,7 @@ mod tests {
 				assert_eq!(sandbox.text(&folder, &["rev-parse", "HEAD"]), old);
 			} else {
 				// and refuses in its own words to clear away what it does not know
-				assert!(matches!(answered, Err(GitError::Refused(_))), "{answered:?}");
+				assert!(matches!(answered, Err(Failure::Refused(_))), "{answered:?}");
 				assert!(Sandbox::rebase_waits_in(&folder));
 			}
 		}
@@ -2400,7 +2397,7 @@ mod tests {
 	fn abort_rebase_test_branch_that_moved_on_since_a_forgotten_rebase_keeps_its_commits() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("forgotten");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// left in a terminal by a checkout of the branch, on which work goes on
 		sandbox.git(&folder, &["checkout", "--quiet", "--force", "topic"]);
 		sandbox.adds(&folder, "later");
@@ -2414,7 +2411,7 @@ mod tests {
 	fn abort_rebase_test_commit_made_while_the_rebase_waits_survives_a_cleanup() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("solved and committed");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		sandbox.commit(&folder, "file", "solved with care\n");
 		let solved = sandbox.text(&folder, &["rev-parse", "HEAD"]);
 		let aborted = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
@@ -2460,7 +2457,7 @@ mod tests {
 			.expect("the settings are written");
 		let start = sandbox.snapshot(&folder);
 		let stopped = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(stopped, Err(GitError::RebaseStopped(_))), "{stopped:?}");
+		assert!(matches!(stopped, Err(Failure::RebaseStopped(_))), "{stopped:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -2493,9 +2490,9 @@ mod tests {
 			let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
 			assert_eq!(
 				rebased,
-				Err(GitError::WroteOver { refusal: Box::new(GitError::InConflict), files: vec![PathBuf::from("cache")] })
+				Err(Failure::WroteOver { refusal: Box::new(Failure::InConflict), files: vec![PathBuf::from("cache")] })
 			);
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::OperationInProgress));
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::OperationInProgress));
 			let undone = if in_the_app {
 				sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)))
 			} else {
@@ -2523,14 +2520,14 @@ mod tests {
 		Sandbox::ignoring(&folder, "cache\n");
 		fs::write(folder.join("cache"), b"nowhere else\n").expect("the file is written");
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert_eq!(rebased, Err(GitError::InConflict));
+		assert_eq!(rebased, Err(Failure::InConflict));
 		assert!(folder.join("cache").exists());
 		fs::write(folder.join("file"), b"solved\n").expect("written");
 		sandbox.git(&folder, &["add", "file"]);
 		sandbox.git(&folder, &["-c", "core.editor=true", "rebase", "--continue"]);
 		assert!(!folder.join("cache").exists());
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		let Err(GitError::CopiesKept { files, folder: copies, .. }) = undone else { panic!("{undone:?}") };
+		let Err(Failure::CopiesKept { files, folder: copies, .. }) = undone else { panic!("{undone:?}") };
 		assert_eq!(files, [PathBuf::from("cache")]);
 		let copy = fs::read(copies.join("0"));
 		assert_eq!(copy.ok(), Some(b"nowhere else\n".to_vec()));
@@ -2569,12 +2566,12 @@ mod tests {
 		let folder = sandbox.with_a_topic_in_conflict("left for a branch");
 		// a rebase of a commit that is checked out without a branch, which has no branch to go back to
 		sandbox.git(&folder, &["checkout", "--quiet", "--detach"]);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// left in a terminal by a checkout of another branch, on which work goes on
 		sandbox.git(&folder, &["checkout", "--quiet", "--force", "main"]);
 		sandbox.adds(&folder, "later");
 		let left = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Err(GitError::LeftWhileStopped));
+		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Err(Failure::LeftWhileStopped));
 		assert_eq!(sandbox.snapshot(&folder), left);
 		assert!(Sandbox::rebase_waits_in(&folder));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2617,7 +2614,7 @@ mod tests {
 			sandbox.commit(&folder, "file", "main\n");
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			sandbox.hides_bytes_in(&folder);
-			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 			// the rebase staged the file as my first commit has it, and git's way back writes it anew
 			fs::write(folder.join("kept"), &hidden).expect("the file is written");
 			assert_eq!(sandbox.changes_that_git_sees(&folder), "UU file\nM  kept\n");
@@ -2645,7 +2642,7 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		sandbox.hides_bytes_in(&folder);
 		fs::write(folder.join(".git/info/attributes"), "* text eol=crlf filter=strip\n").expect("the rules are written");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		let file = PathBuf::from("1:file");
 		let blob = sandbox.text(&folder, &["rev-parse", ":0:1:file"]);
 		let named = [(file.clone(), blob)];
@@ -2668,7 +2665,7 @@ mod tests {
 		// a change of mine stands in the way back, which git refuses to write over
 		fs::write(folder.join("m"), b"changed since\n").expect("the file is written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// no branch holds the old commits, and after a cleanup nothing of git's own does either
 		fs::write(folder.join("m"), b"m\n").expect("the file is written");
 		sandbox.cleans_up(&folder);
@@ -2717,7 +2714,7 @@ mod tests {
 		sandbox.adds(&folder, "inner/x");
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// git keeps my side of the file under a name that it makes of the commit, and that is all there is
 		let left = sandbox.changes_that_git_sees(&folder);
 		assert!(left.contains("inner~") && left.lines().count() == 1, "{left}");
@@ -2737,7 +2734,7 @@ mod tests {
 		fs::write(folder.join("cache"), b"nowhere else\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::WroteOver { .. })), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::WroteOver { .. })), "{rebased:?}");
 		// i solve the conflict, stage it in the app, and then give the rebase up in the app
 		fs::write(folder.join("file"), b"solved\n").expect("the file is written");
 		let staged = sandbox.apply(&folder, Action::Stage(vec![PathBuf::from("file")]));
@@ -2758,7 +2755,7 @@ mod tests {
 		Sandbox::ignoring(&folder, "cache\n");
 		fs::write(folder.join("cache"), b"before\n").expect("the file is written");
 		let action = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, action), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, action), Err(Failure::InConflict));
 		fs::write(folder.join("cache"), b"written while it waited\n").expect("written");
 		let aborted = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 		assert!(!Sandbox::rebase_waits_in(&folder), "{aborted:?}");
@@ -2779,7 +2776,7 @@ mod tests {
 		let rename = Action::RenameBranch { from: OsString::from("main"), to: OsString::from("trunk") };
 		assert_eq!(sandbox.apply(&folder, rename), Ok(Done::Quietly));
 		let action = Sandbox::rebase_onto("refs/heads/trunk");
-		assert_eq!(sandbox.apply(&folder, action), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, action), Err(Failure::InConflict));
 		fs::write(folder.join("cache"), b"written while it waited\n").expect("written");
 		sandbox.git(&folder, &["rebase", "--abort"]);
 		// the first undo may say that the rebase is nothing to take back anymore
@@ -2803,7 +2800,7 @@ mod tests {
 		fs::write(folder.join("cache"), b"nowhere else\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		let action = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, action), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, action), Err(Failure::InConflict));
 		fs::write(folder.join("file"), b"solved\n").expect("the file is written");
 		sandbox.git(&folder, &["add", "file"]);
 		let go_on = ["-c", "core.editor=true", "rebase", "--continue"];
@@ -2826,13 +2823,13 @@ mod tests {
 		Sandbox::ignoring(&folder, "cache\n");
 		fs::write(folder.join("cache"), b"first\n").expect("the file is written");
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::WroteOver { .. })), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::WroteOver { .. })), "{rebased:?}");
 		// given up in a terminal, which leaves its entry behind, and then a tool of mine makes the file anew
 		sandbox.git(&folder, &["rebase", "--abort"]);
 		fs::write(folder.join("cache"), b"second\n").expect("the file is written");
 		let start = sandbox.snapshot(&folder);
 		// this one writes no such file
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/other")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/other")), Err(Failure::InConflict));
 		assert_eq!(sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder))), Ok(Done::Quietly));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -2851,7 +2848,7 @@ mod tests {
 			self.apply(folder, stage).expect("staged");
 		}
 
-		fn goes_on(&self, folder: &Path) -> Result<Done, GitError> {
+		fn goes_on(&self, folder: &Path) -> Result<Done, Failure> {
 			self.apply(folder, Action::ContinueRebase(self.waiting(folder)))
 		}
 	}
@@ -2889,7 +2886,7 @@ mod tests {
 				let start = sandbox.snapshot(&folder);
 				if by_the_app {
 					let rebase = Sandbox::rebase_onto("refs/heads/main");
-					assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+					assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 				} else {
 					sandbox.stops(&folder, &["rebase", "main"]);
 				}
@@ -2927,9 +2924,9 @@ mod tests {
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 		let start = sandbox.snapshot(&folder);
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		sandbox.solves(&folder, "both\n");
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::InConflict));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::InConflict));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		let shown = sandbox.waiting(&folder);
 		assert!(!shown.can_go_on());
@@ -2948,10 +2945,10 @@ mod tests {
 		sandbox.commit(&folder, "file", "main\n");
 		sandbox.commit(&folder, "other", "main\n");
 		sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		// main is right, so nothing is left of the first commit, and the next one stops on the very same commit
 		sandbox.solves_in_the_app(&folder, "main\n");
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::InConflict));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::InConflict));
 		let waiting = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
@@ -2975,7 +2972,7 @@ mod tests {
 			sandbox.commit(&folder, "other", "main\n");
 			sandbox.git(&folder, &["checkout", "--quiet", "topic"]);
 			let rebase = Sandbox::rebase_onto("refs/heads/main");
-			assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+			assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 			// main is right, so nothing is left of the first commit, and the next one stops on the very same commit
 			sandbox.solves_in_the_app(&folder, "main\n");
 			let end = Invocation::git(Effect::Writes, &folder, &["rebase", ends]);
@@ -2983,7 +2980,7 @@ mod tests {
 			let ended = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(sandbox.snapshot(&folder), ended, "{ends}: {undone:?}");
-			assert_eq!(undone, Err(GitError::UndoStale(String::from("Stage file"))), "{ends}");
+			assert_eq!(undone, Err(Failure::UndoStale(String::from("Stage file"))), "{ends}");
 		}
 	}
 
@@ -2991,11 +2988,11 @@ mod tests {
 	fn continue_rebase_test_solution_that_a_hook_refused_to_commit_is_still_undone() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("refused");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		sandbox.solves_in_the_app(&folder, "both\n");
 		Sandbox::with_hook(&folder, "prepare-commit-msg", "exit 1");
 		let refused = sandbox.goes_on(&folder);
-		assert!(matches!(refused, Err(GitError::RebaseStopped(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::RebaseStopped(_))), "{refused:?}");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage file"))));
 		assert_eq!(sandbox.waiting(&folder).stopped, Stopped::Conflict);
 	}
@@ -3026,12 +3023,12 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("since");
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		sandbox.solves(&folder, "both\n");
 		let shown = sandbox.waiting(&folder);
 		sandbox.git(&folder, &["rm", "--quiet", "--cached", "file"]);
 		let now = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::ContinueRebase(shown)), Err(GitError::NoLongerInProgress));
+		assert_eq!(sandbox.apply(&folder, Action::ContinueRebase(shown)), Err(Failure::NoLongerInProgress));
 		assert_eq!(sandbox.snapshot(&folder), now);
 	}
 
@@ -3041,7 +3038,7 @@ mod tests {
 		let folder = sandbox.with_a_topic_in_conflict("empty");
 		let start = sandbox.snapshot(&folder);
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		sandbox.solves(&folder, "main\n");
 		assert!(sandbox.waiting(&folder).can_go_on());
 		assert!(matches!(sandbox.goes_on(&folder), Ok(Done::Rebased(_))));
@@ -3104,7 +3101,7 @@ mod tests {
 		fs::write(folder.join("cache"), b"nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::WroteOver { .. })), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::WroteOver { .. })), "{rebased:?}");
 		sandbox.solves(&folder, "both\n");
 		let went_on = sandbox.goes_on(&folder);
 		assert!(matches!(went_on, Ok(Done::Rebased(_))), "{went_on:?}");
@@ -3303,7 +3300,7 @@ mod tests {
 		fs::remove_file(&note).expect("removed");
 		let made = Command::new("mkfifo").arg(&note).status();
 		assert!(made.expect("mkfifo runs").success());
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::NoSuchCommit));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::NoSuchCommit));
 		assert!(Sandbox::rebase_waits_in(&folder));
 	}
 
@@ -3387,7 +3384,7 @@ mod tests {
 		);
 		let folder = sandbox.committed("no list", &[("file", b"1\n")]);
 		let asked = smol::block_on(sandbox.open(&folder).has_a_main_branch(&[b"topic"]));
-		assert_eq!(asked, Err(GitError::Unreadable(Unreadable::References)));
+		assert_eq!(asked, Err(Failure::Unreadable(Unreadable::References)));
 	}
 
 	#[test]
@@ -3467,7 +3464,7 @@ mod tests {
 			let branches = || sandbox.text(&folder, &["for-each-ref", "refs/heads"]);
 			let start = branches();
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{typed}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{typed}: {undone:?}");
 			assert_eq!(branches(), start, "{typed}");
 		}
 	}
@@ -3506,7 +3503,7 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_a_topic_in_conflict("cut off");
 		sandbox.commit(&folder, "file", "topic again\n");
-		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main")), Err(Failure::InConflict));
 		let picked = || sandbox.open(&folder).picked_onto();
 		let journal = Journal::new(&folder.join(".git"));
 		let start = journal.kept().expect("readable")[0];
@@ -3520,7 +3517,7 @@ mod tests {
 		fs::write(&file, &whole).expect("written");
 		// and the same once a later step leads back to it
 		sandbox.solves(&folder, "both\n");
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::InConflict));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::InConflict));
 		assert_ne!(journal.kept().expect("readable")[0], start);
 		assert_eq!(picked(), Ok(Some(OsString::from("main"))));
 		fs::write(&file, half).expect("written");
@@ -3544,9 +3541,8 @@ mod tests {
 			fs::write(folder.join(file), b"nowhere else\n").expect("written");
 		}
 		let start = sandbox.snapshot(&folder);
-		let named = |result: Result<Done, GitError>, file: &str| {
-			let wrote_over =
-				GitError::WroteOver { refusal: Box::new(GitError::InConflict), files: vec![PathBuf::from(file)] };
+		let named = |result: Result<Done, Failure>, file: &str| {
+			let wrote_over = Failure::WroteOver { refusal: Box::new(Failure::InConflict), files: vec![PathBuf::from(file)] };
 			assert_eq!(result, Err(wrote_over));
 		};
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
@@ -3570,9 +3566,9 @@ mod tests {
 		fs::write(folder.join("cache"), b"nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::WroteOver { .. })), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::WroteOver { .. })), "{rebased:?}");
 		sandbox.solves(&folder, "both\n");
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::InConflict));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::InConflict));
 		let aborted = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 		assert_eq!(aborted, Ok(Done::Quietly));
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -3581,7 +3577,7 @@ mod tests {
 	/// a topic that was rebased through the app, which went on after each of its two conflicts, was solved and staged
 	/// there, and wrote over one file at the start and over another one on the way
 	/// what was there before the rebase was asked for comes along, and how the last step went
-	fn went_on_twice(sandbox: &Sandbox) -> (PathBuf, (Snapshot, String), Result<Done, GitError>) {
+	fn went_on_twice(sandbox: &Sandbox) -> (PathBuf, (Snapshot, String), Result<Done, Failure>) {
 		let folder = sandbox.with_a_topic_in_conflict("went on");
 		sandbox.adds(&folder, "second");
 		sandbox.commit(&folder, "file", "topic again\n");
@@ -3711,11 +3707,11 @@ mod tests {
 		// stopped right before its end was reported
 		assert_eq!(
 			smol::block_on(repository.undo_stopped(&entries, 1)),
-			GitError::UndoneUpTo {
+			Failure::UndoneUpTo {
 				actions: 1,
 				last: String::from("Rebase"),
 				here_only: false,
-				refusal: Box::new(GitError::Stopped),
+				refusal: Box::new(Failure::Stopped),
 			}
 		);
 	}
@@ -3732,14 +3728,14 @@ mod tests {
 		fs::write(folder.join("second"), b"nowhere else\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		sandbox.solves(&folder, "both\n");
 		let went_on = sandbox.goes_on(&folder);
-		assert!(matches!(went_on, Err(GitError::WroteOver { .. })), "{went_on:?}");
+		assert!(matches!(went_on, Err(Failure::WroteOver { .. })), "{went_on:?}");
 		fs::write(folder.join("second"), "written since\n").expect("written");
 		let refused = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 		assert!(!Sandbox::rebase_waits_in(&folder));
-		assert!(matches!(refused, Err(GitError::AbortedInPart(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::AbortedInPart(_))), "{refused:?}");
 		// once it is out of the way, an undo brings back what is missing
 		fs::remove_file(folder.join("second")).expect("removed");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Rebase"))));
@@ -3800,9 +3796,9 @@ mod tests {
 		});
 		sandbox.apply(&folder, branch).expect("made");
 		let rebase = Sandbox::rebase_onto("refs/heads/main");
-		assert_eq!(sandbox.apply(&folder, rebase), Err(GitError::InConflict));
+		assert_eq!(sandbox.apply(&folder, rebase), Err(Failure::InConflict));
 		sandbox.solves_in_the_app(&folder, "both\n");
-		assert_eq!(sandbox.goes_on(&folder), Err(GitError::InConflict));
+		assert_eq!(sandbox.goes_on(&folder), Err(Failure::InConflict));
 		let aborted = sandbox.apply(&folder, Action::Abort(sandbox.waiting(&folder)));
 		assert_eq!(aborted, Ok(Done::Quietly));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Create branch before"))));
@@ -3819,7 +3815,7 @@ mod tests {
 		Sandbox::ignoring(&folder, "cache\n");
 		fs::write(folder.join("cache"), b"first\n").expect("written");
 		let rebased = sandbox.apply(&folder, Sandbox::rebase_onto("refs/heads/main"));
-		assert!(matches!(rebased, Err(GitError::WroteOver { .. })), "{rebased:?}");
+		assert!(matches!(rebased, Err(Failure::WroteOver { .. })), "{rebased:?}");
 		sandbox.git(&folder, &["rebase", "--abort"]);
 		fs::write(folder.join("cache"), b"second\n").expect("written");
 		let start = sandbox.snapshot(&folder);

@@ -21,9 +21,9 @@ use {
 		stashes::Stashes,
 	},
 	crate::{
-		git::{Action, GitError, NewPattern, PatternFile, Resolved, Side},
+		git::{Action, NewPattern, PatternFile, Resolved, Side},
 		settings::FileView,
-		vcs::{Body, Change, Conflict, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status},
+		vcs::{Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status},
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
@@ -382,7 +382,7 @@ impl WorkingCopy {
 				let mut tracked = repository.tracked().await?;
 				// a long list takes long enough to sort that it must not happen where the window is drawn
 				tracked.sort_by(|one, other| FileRow::in_tree(one, other));
-				Ok::<_, GitError>(tracked)
+				Ok::<_, Failure>(tracked)
 			};
 			let tracked = cx.background_spawn(read).await;
 			// the view may be gone by the time git answers, and then nobody needs the list
@@ -485,7 +485,7 @@ impl WorkingCopy {
 			// the view may be gone by the time git answers, and then nobody needs the diff
 			let must_read = this.update(cx, |this, cx| {
 				// a refresh runs into the same refusal and brings up the question, where the diff pane would be a dead end
-				if matches!(diff, Err(GitError::NamesPrograms(_))) {
+				if matches!(diff, Err(Failure::NamesPrograms(_))) {
 					this.session.update(cx, |session, cx| session.refresh(cx));
 				}
 				let Some(selection) = &mut this.selection else {
@@ -622,7 +622,7 @@ impl WorkingCopy {
 	}
 
 	/// asks, and hands what a yes starts to the session, or says at once why no answer could be acted on
-	fn ask(&mut self, question: Result<Option<Question>, GitError>, window: &mut Window, cx: &mut Context<Self>) {
+	fn ask(&mut self, question: Result<Option<Question>, Failure>, window: &mut Window, cx: &mut Context<Self>) {
 		match question {
 			Ok(Some(question)) => {
 				let this = cx.weak_entity();
@@ -1484,7 +1484,7 @@ mod tests {
 	use {
 		super::{ChangedImage, Picked, Resolving, Shown, ShownImage, WorkingCopy},
 		crate::{
-			git::{Action, Done, GitError, PushTo, Side},
+			git::{Action, Done, PushTo, Side},
 			sandbox::Sandbox,
 			settings::FileView,
 			ui::{
@@ -1494,7 +1494,7 @@ mod tests {
 				session::{Finished, Loaded, Opened, Refreshed, Session},
 				syntax::Shade,
 			},
-			vcs::{Body, FileDiff, LineId},
+			vcs::{Body, Failure, FileDiff, LineId},
 		},
 		gpui::{
 			AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
@@ -1573,7 +1573,7 @@ mod tests {
 
 		/// shows a file that git doesn't track, changes the disk behind the back of the app, clicks Stage Hunk and
 		/// says how that ended
-		fn chunk_staged_after(folder: &Path, sandbox: &Sandbox, change: &dyn Fn()) -> Result<Done, GitError> {
+		fn chunk_staged_after(folder: &Path, sandbox: &Sandbox, change: &dyn Fn()) -> Result<Done, Failure> {
 			let mut cx = TestAppContext::single();
 			let (view, session, cx) = Self::opened(folder, sandbox, &mut cx);
 			let shown = Shown { path: PathBuf::from("new"), untracked: true };
@@ -1995,7 +1995,7 @@ mod tests {
 			});
 			// either exactly what i saw is staged, or nothing is
 			assert_eq!(sandbox.snapshot(&folder).index, index, "{name}: {result:?}");
-			assert_eq!(result, Err(GitError::ChangedSince), "{name}");
+			assert_eq!(result, Err(Failure::ChangedSince), "{name}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{name}");
 		}
 	}

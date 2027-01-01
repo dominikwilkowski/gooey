@@ -154,8 +154,9 @@ mod tests {
 		super::OpenSshVersion,
 		crate::{
 			command::{ActivityLog, BinaryError, Effect, Invocation, Program, Runner},
-			git::{GitError, Signing},
+			git::Signing,
 			sandbox::{Random, Sandbox},
+			vcs::Failure,
 		},
 		std::{
 			env, fs,
@@ -332,6 +333,6 @@ mod tests {
 		}
 		let signing = Signing::new(runner, sandbox.root().to_path_buf());
 		let kinds = smol::block_on(signing.key_types());
-		assert_eq!(kinds, Err(GitError::NoOpenSsh(ErrorKind::NotFound)));
+		assert_eq!(kinds, Err(Failure::NoOpenSsh(ErrorKind::NotFound)));
 	}
 }

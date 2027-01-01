@@ -1,6 +1,6 @@
 use {
 	super::{
-		ActiveIdentity, Field, GitError, GpgKey, HostName, Login, PublicKey, Repository, Setting, Signing, SigningKey,
+		ActiveIdentity, Failure, Field, GpgKey, HostName, Login, PublicKey, Repository, Setting, Signing, SigningKey,
 		Unreadable,
 		signing::{ConfigFile, Wanted},
 	},
@@ -175,7 +175,7 @@ impl Committer {
 	}
 
 	/// whether git signs with gpg, asked without the name and the email, which no setup needs to know
-	pub(super) async fn signs_with_gpg(runner: &Runner, folder: &Path, apart: &[&'static str]) -> Result<bool, GitError> {
+	pub(super) async fn signs_with_gpg(runner: &Runner, folder: &Path, apart: &[&'static str]) -> Result<bool, Failure> {
 		let decided = Self::read(runner, folder, apart, None, &Setting::OF_A_KEY, None).await?;
 		let now = Self::of(decided);
 		Ok(matches!(now.signs_with(), Some(SignsWith::Gpg(_))))
@@ -188,7 +188,7 @@ impl Committer {
 		config: Option<PathBuf>,
 		settings: &[Setting],
 		host: Option<&HostName>,
-	) -> Result<Vec<(Wanted, Origin)>, GitError> {
+	) -> Result<Vec<(Wanted, Origin)>, Failure> {
 		let asked =
 			Invocation::git(Effect::Reads, folder, &[apart, &Self::ASKED].concat()).operand(Setting::pattern(settings))?;
 		// git needs no repository to read what my own config says for one with a remote on a host, and the short
@@ -227,7 +227,7 @@ impl Committer {
 			};
 			let mut settings = settings.iter().copied();
 			let setting = settings.find(|setting| setting.listed().as_bytes() == name);
-			let setting = setting.ok_or(GitError::Unreadable(Unreadable::Config))?;
+			let setting = setting.ok_or(Failure::Unreadable(Unreadable::Config))?;
 			decided.retain(|((decided, _), _)| *decided != setting);
 			decided.push(((setting, value), origin(scope, file)));
 		}
@@ -237,7 +237,7 @@ impl Committer {
 
 impl Repository {
 	/// under which name the next commit here is made, and what signs it
-	pub async fn committer(&self) -> Result<Committer, GitError> {
+	pub async fn committer(&self) -> Result<Committer, Failure> {
 		let config = Some(self.shared_directory().await?.join("config"));
 		let read = Committer::read(&self.runner, &self.folder, &[], config, &Committer::SETTINGS, None);
 		let ((identity, decided), login) = future::try_zip(future::try_zip(self.identity(), read), self.login()).await?;
@@ -247,14 +247,14 @@ impl Repository {
 
 impl Signing {
 	/// under which name a commit is made in every repository that says nothing of its own, and what signs it
-	pub async fn committer(&self) -> Result<Committer, GitError> {
+	pub async fn committer(&self) -> Result<Committer, Failure> {
 		let read = Committer::read(&self.runner, &self.folder, &Self::NO_REPOSITORY, None, &Committer::SETTINGS, None);
 		let (identity, decided) = future::try_zip(self.identity(), read).await?;
 		Ok(Committer { identity, decided, login: Login::Default })
 	}
 
 	/// what signs in a repository that has a remote on a host and says nothing of its own
-	pub(super) async fn host_committer(&self, host: &HostName) -> Result<Committer, GitError> {
+	pub(super) async fn host_committer(&self, host: &HostName) -> Result<Committer, Failure> {
 		let (apart, settings) = (&Self::NO_REPOSITORY, &Committer::SETTINGS);
 		let decided = Committer::read(&self.runner, &self.folder, apart, None, settings, Some(host));
 		Ok(Committer::of(decided.await?))

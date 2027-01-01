@@ -8,9 +8,12 @@ use {
 		setting_changes::{AtHome, SettingChanges},
 		signing_keys::SigningKeys,
 	},
-	crate::git::{
-		Action, Allowed, Committer, GitError, Login, LoginKey, NamedProgram, Origin, Repository, Setting, Setup,
-		SigningKey, SignsWith,
+	crate::{
+		git::{
+			Action, Allowed, Committer, Login, LoginKey, NamedProgram, Origin, Repository, Setting, Setup, SigningKey,
+			SignsWith,
+		},
+		vcs::Failure,
 	},
 	gpui::{
 		App, Context, Div, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, Styled,
@@ -56,7 +59,7 @@ impl RepositorySettings {
 		cx: &mut App,
 		ask: impl FnOnce(Repository) -> Asking,
 	) where
-		Asking: Future<Output = Result<Setup, GitError>> + Send + 'static,
+		Asking: Future<Output = Result<Setup, Failure>> + Send + 'static,
 	{
 		let acting = session.clone();
 		Session::look(session, "Repository Settings", window, cx, ask, move |setup, window, cx| {
@@ -292,13 +295,14 @@ mod tests {
 	use {
 		super::RepositorySettings,
 		crate::{
-			git::{Action, GitError, GpgKey, Identity, Login, Setting, SigningKey, SignsWith},
+			git::{Action, GpgKey, Identity, Login, Setting, SigningKey, SignsWith},
 			sandbox::Sandbox,
 			settings::SettingsFile,
 			ui::{
 				Gooey, announcement::Announcement, committer_menu::CommitterMenu, own_settings::OwnSettingsChanged,
 				preferences::Preferences, session::Session,
 			},
+			vcs::Failure,
 		},
 		gpui::{AppContext, TestAppContext, VisualTestContext, px, size},
 		gpui_component::{Root, WindowExt},
@@ -516,7 +520,7 @@ mod tests {
 			session.update(cx, |session, _| session.leave());
 		});
 		Preferences::until(cx, |cx| session.read_with(cx, |session, _| session.report.is_some()));
-		let said = GitError::NotAsked("Repository Settings");
+		let said = Failure::NotAsked("Repository Settings");
 		assert_eq!(Announcement::told(cx), [format!("left: {said}")]);
 		assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 	}

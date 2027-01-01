@@ -1,5 +1,5 @@
 use {
-	super::{GitError, KeyText, Login, Repository, host_keys::Identities},
+	super::{Failure, KeyText, Login, Repository, host_keys::Identities},
 	crate::command::{Effect, Invocation, Outcome, Program, Runner, ShellWord},
 	std::{
 		fmt::{self, Display, Formatter},
@@ -272,17 +272,17 @@ impl LoginFailure {
 
 	/// a refusal of git with what it says about the login, and any other error as it is
 	pub(super) async fn explain(
-		error: GitError,
+		error: Failure,
 		addresses: &[String],
 		login: impl Future<Output = Option<Login>>,
 		folder: &Path,
 		runner: &Runner,
-	) -> GitError {
-		let GitError::Refused(outcome) = &error else {
+	) -> Failure {
+		let Failure::Refused(outcome) = &error else {
 			return error;
 		};
 		match Self::of(outcome, addresses, login, folder, runner).await {
-			Some(failure) => GitError::LoginFailed { failure, refusal: Box::new(error) },
+			Some(failure) => Failure::LoginFailed { failure, refusal: Box::new(error) },
 			None => error,
 		}
 	}
@@ -351,9 +351,9 @@ impl Display for LoginFailure {
 
 impl Repository {
 	/// a refusal of git, with the host and the key in plain words where a login failed
-	pub(super) async fn explained(&self, outcome: Outcome) -> GitError {
+	pub(super) async fn explained(&self, outcome: Outcome) -> Failure {
 		if !LoginFailure::is_in(&outcome) {
-			return GitError::Refused(outcome);
+			return Failure::Refused(outcome);
 		}
 		// with the names that my own settings give to addresses already put in
 		let listed = Invocation::git(Effect::Reads, &self.folder, &["remote", "--verbose"]);
@@ -367,7 +367,7 @@ impl Repository {
 		});
 		let addresses = addresses.collect::<Vec<_>>();
 		let login = async { self.login().await.ok() };
-		let error = GitError::Refused(outcome);
+		let error = Failure::Refused(outcome);
 		LoginFailure::explain(error, &addresses, login, &self.folder, &self.runner).await
 	}
 }
@@ -378,7 +378,7 @@ mod tests {
 		super::{LoginFailure, OfferedKey, Refusal, Unusable},
 		crate::{
 			command::{Effect, Invocation, Program},
-			git::{Action, GitError, Repository, SigningKey},
+			git::{Action, Failure, Repository, SigningKey},
 			sandbox::Sandbox,
 		},
 		smol::future,
@@ -398,7 +398,7 @@ mod tests {
 		}
 
 		/// what comes of a fetch from this address
-		fn refused_at(&self, address: &str, words: &str, uses: &str) -> GitError {
+		fn refused_at(&self, address: &str, words: &str, uses: &str) -> Failure {
 			let folder = self.root().join("refused");
 			if !folder.exists() {
 				self.committed("refused", &[("file", b"1\n")]);
@@ -439,7 +439,7 @@ mod tests {
 				"{said}"
 			);
 			// git's own words are still there, and the address that git was given is the one that was asked about
-			assert!(refusal.is_from_git());
+			assert!(refusal.is_from_tool());
 			let asked = fs::read_to_string(sandbox.root().join("asked")).expect("asked");
 			let place = address.trim_end_matches("/me/repository.git");
 			let place = place.trim_end_matches(":me/repository.git");
@@ -465,7 +465,7 @@ mod tests {
 		] {
 			let sandbox = Sandbox::new();
 			let refusal = sandbox.refused_at("git@github.example:me/r.git", words, "");
-			assert!(matches!(refusal, GitError::Refused(_)), "{words:?}: {refusal:?}");
+			assert!(matches!(refusal, Failure::Refused(_)), "{words:?}: {refusal:?}");
 		}
 	}
 
@@ -652,7 +652,7 @@ mod tests {
 		let runner = sandbox.logging_in_with(&sandbox.refusing(REFUSED, uses));
 		let open = |allowed: &[_]| smol::block_on(Repository::open(&folder, runner.clone(), allowed));
 		let repository = match open(&[]) {
-			Err(GitError::NamesPrograms(asked)) => open(&[asked]),
+			Err(Failure::NamesPrograms(asked)) => open(&[asked]),
 			opened => opened,
 		};
 		let repository = repository.expect("opens");

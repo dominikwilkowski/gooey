@@ -1,6 +1,6 @@
 use {
 	super::{
-		Applied, Done, Field, FileDiff, GitError, IndexEntry, LineId, PartialError, Repository, Side, Take, Unreadable,
+		Applied, Done, Failure, Field, FileDiff, IndexEntry, LineId, PartialError, Repository, Side, Take, Unreadable,
 		Warnings,
 	},
 	crate::{
@@ -127,7 +127,7 @@ impl Repository {
 
 	/// throws away the changes of some files that git tracks
 	/// what the index and the files held is saved first, as trees that the undo entry keeps
-	pub(super) async fn discard(&self, paths: &[PathBuf], upto: Upto) -> Result<Done, GitError> {
+	pub(super) async fn discard(&self, paths: &[PathBuf], upto: Upto) -> Result<Done, Failure> {
 		if paths.is_empty() {
 			return Ok(Done::Quietly);
 		}
@@ -135,7 +135,7 @@ impl Repository {
 		self.to_save_in().await?;
 		let (written, in_the_way) = self.cleared_by(paths, upto).await?;
 		if let Some(path) = in_the_way.into_iter().next() {
-			return Err(GitError::UntrackedInTheWay(path));
+			return Err(Failure::UntrackedInTheWay(path));
 		}
 		// saved after the checks, so that it holds what an editor wrote while they ran
 		let saved = self.working_copy().await?;
@@ -181,8 +181,8 @@ impl Repository {
 				match as_saved.await {
 					// nothing is thrown away yet, so there is nothing to undo, and an entry would keep as the
 					// work of the discard what somebody else wrote
-					Err(GitError::WrittenMeanwhile(_) | GitError::UntrackedInTheWay(_)) if !follows => {
-						return Err(GitError::ChangedSince);
+					Err(Failure::WrittenMeanwhile(_) | Failure::UntrackedInTheWay(_)) if !follows => {
+						return Err(Failure::ChangedSince);
 					}
 					// after a round the discard stops with the rules gone and every other file as it is
 					as_saved => as_saved?,
@@ -236,7 +236,7 @@ impl Repository {
 
 	/// the files that differ from what is staged, or from a commit, among some paths or among all files, and with
 	/// two trees named what differs between those
-	pub(super) async fn differing_from(&self, against: &[&str], paths: &[PathBuf]) -> Result<Vec<Differing>, GitError> {
+	pub(super) async fn differing_from(&self, against: &[&str], paths: &[PathBuf]) -> Result<Vec<Differing>, Failure> {
 		let mut differing = Invocation::git(Effect::Reads, &self.folder, &Self::DIFFERING);
 		for tree in against {
 			differing = differing.operand(*tree)?;
@@ -259,7 +259,7 @@ impl Repository {
 			let modes = words.by_ref().take(2).filter(|mode| Field::mode(mode).is_some());
 			let modes = modes.collect::<Vec<_>>();
 			let (&[before, after], Some(blob)) = (&modes[..], words.next().and_then(Field::hash)) else {
-				return Err(GitError::Unreadable(Unreadable::Diff));
+				return Err(Failure::Unreadable(Unreadable::Diff));
 			};
 			files.push(Differing { before: before.to_vec(), after: after.to_vec(), blob, path: Self::path(name) });
 		}
@@ -267,7 +267,7 @@ impl Repository {
 	}
 
 	/// the files that a discard of some paths writes
-	async fn written_by(&self, paths: &[PathBuf], upto: Upto) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn written_by(&self, paths: &[PathBuf], upto: Upto) -> Result<BTreeSet<PathBuf>, Failure> {
 		let against = match upto {
 			Upto::Index => &[][..],
 			Upto::Commit => &["HEAD"],
@@ -279,7 +279,7 @@ impl Repository {
 				let is_written = some.contains(&file.path) || file.is_swapped_with_a_submodule();
 				match (file.is_submodule(), is_written) {
 					// what a submodule holds is in a repository of its own, where this discard changes nothing
-					(true, true) => return Err(GitError::CanNotBeSaved(file.path)),
+					(true, true) => return Err(Failure::CanNotBeSaved(file.path)),
 					(true, false) => {}
 					(false, _) => {
 						written.insert(file.path);
@@ -296,7 +296,7 @@ impl Repository {
 		&self,
 		paths: &[PathBuf],
 		upto: Upto,
-	) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>), GitError> {
+	) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>), Failure> {
 		self.looks_at(paths).await?;
 		let written = self.written_by(paths, upto).await?;
 		// git clears what stands in the way of a file it writes: a folder where the file was, with all it holds,
@@ -313,7 +313,7 @@ impl Repository {
 
 	/// every file in the index with git's mark for it: a small letter where git was told to take the file for
 	/// unchanged, and an `S` where it was told to skip it
-	pub(super) async fn marked(&self) -> Result<Vec<(u8, Vec<u8>)>, GitError> {
+	pub(super) async fn marked(&self) -> Result<Vec<(u8, Vec<u8>)>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, &Self::MARKS);
 		let marks = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
 		// a mark, a space and the name
@@ -323,7 +323,7 @@ impl Repository {
 
 	/// the files that git was told not to look at: to take for unchanged, or to skip
 	/// git overwrites such a file like any other, and what it holds was never looked at when the files were saved
-	pub(super) async fn hidden(&self) -> Result<Vec<Vec<u8>>, GitError> {
+	pub(super) async fn hidden(&self) -> Result<Vec<Vec<u8>>, Failure> {
 		let marked = self.marked().await?.into_iter();
 		let hidden = marked.filter(|(mark, name)| {
 			// a file that is skipped and not there is how a checkout of a part of a repository looks, and there is
@@ -339,7 +339,7 @@ impl Repository {
 
 	/// refuses unless git looks at every file that stands where some files are about to be written: under the
 	/// name of one of them, in a folder of that name, or as a file where the name needs a folder
-	pub(super) async fn looks_at(&self, paths: &[PathBuf]) -> Result<(), GitError> {
+	pub(super) async fn looks_at(&self, paths: &[PathBuf]) -> Result<(), Failure> {
 		// a name can start with the folder it is in, written as a dot, and the dot alone means every file
 		let plain = |path: &PathBuf| {
 			let parts = path.components();
@@ -387,7 +387,7 @@ impl Repository {
 			})
 		};
 		match by_name.or_else(by_place) {
-			Some(name) => Err(GitError::CanNotBeSaved(Self::path(name))),
+			Some(name) => Err(Failure::CanNotBeSaved(Self::path(name))),
 			None => Ok(()),
 		}
 	}
@@ -409,17 +409,17 @@ impl Repository {
 	}
 
 	/// refuses unless git looks at every file it tracks
-	pub(super) async fn looks_at_everything(&self) -> Result<(), GitError> {
+	pub(super) async fn looks_at_everything(&self) -> Result<(), Failure> {
 		self.looks_at(&[PathBuf::from(".")]).await
 	}
 
 	/// takes a discard back: the files get what the saved trees hold, and then the index does
 	/// the caller has judged that the index is one that the undo may replace
-	pub(super) async fn put_working_copy_back(&self, entry: &Entry, after: &State, now: &State) -> Result<(), GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_working_copy_back(&self, entry: &Entry, after: &State, now: &State) -> Result<(), Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::WorkingCopy(saved), State::WorkingCopy(ended), State::WorkingCopy(found)) = (&entry.before, after, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let WorkingCopy { index, files, copies, .. } = saved;
 		let (index_left, files_left, copies_left) = (&ended.index, &ended.files, &ended.copies);
@@ -510,9 +510,9 @@ impl Repository {
 			// said in the words for a file that git ignores where it is one
 			let ignored = self.ignored_in_the_way(OsStr::new(index)).await?;
 			return Err(if ignored.as_ref() == Some(&path) {
-				GitError::IgnoredInTheWay(path)
+				Failure::IgnoredInTheWay(path)
 			} else {
-				GitError::UntrackedInTheWay(path)
+				Failure::UntrackedInTheWay(path)
 			});
 		}
 		// the last look at the files that git tracks, because an editor can have saved one while all of the above
@@ -530,7 +530,7 @@ impl Repository {
 		// it, and while nothing stands there no command of git runs for that
 		// each round then holds what the disk says about its names against the time that its own look takes
 		if let Some(path) = self.in_the_way_of(&known, &needed, &written, &unseen).await? {
-			return Err(GitError::UntrackedInTheWay(path));
+			return Err(Failure::UntrackedInTheWay(path));
 		}
 		// every file is written once, by one command and after the rules that shape it, and gets its bytes
 		// git would take a name away after it wrote the same file under its other one, so those that go do so first
@@ -560,7 +560,7 @@ impl Repository {
 		copies: &[(usize, &FileCopy)],
 		written: &BTreeSet<PathBuf>,
 		left: &BTreeSet<PathBuf>,
-	) -> Result<Option<PathBuf>, GitError> {
+	) -> Result<Option<PathBuf>, Failure> {
 		let names = Self::names(left);
 		let untracked = self.untracked_at(names).await?;
 		// a disk that has one name for `File` and `file` shows a file that git tracks under the other name too,
@@ -610,12 +610,12 @@ impl Repository {
 		left: &WorkingCopy,
 		found: &WorkingCopy,
 		written: &BTreeSet<PathBuf>,
-	) -> Result<BTreeSet<PathBuf>, GitError> {
+	) -> Result<BTreeSet<PathBuf>, Failure> {
 		let (files, copies) = (&before.files, &before.copies);
 		let (commit_left, files_left, copies_left) = (&left.commit, &left.files, &left.copies);
 		let (commit_found, files_found, copies_found) = (&found.commit, &found.files, &found.copies);
 		if commit_found != commit_left {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let [bytes_left, bytes_before, bytes_found] = [copies_left, copies, copies_found].map(|copies| {
 			let copies = copies.iter();
@@ -665,7 +665,7 @@ impl Repository {
 		tree: impl Into<OsString>,
 		other: impl Into<OsString>,
 		only: &[&'static str],
-	) -> Result<Vec<u8>, GitError> {
+	) -> Result<Vec<u8>, Failure> {
 		// a file of the repository can tell git to leave a submodule out, and a caller that wants that says so in the
 		// last word, which is the one that counts
 		let options = ["diff-tree", "-r", "--name-only", "--no-renames", "-z", "--ignore-submodules=none"];
@@ -677,7 +677,7 @@ impl Repository {
 	}
 
 	/// throws away the picked lines of a diff of what is not staged, in the working file alone
-	pub(super) async fn discard_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<Done, GitError> {
+	pub(super) async fn discard_lines(&self, diff: &FileDiff, picked: &BTreeSet<LineId>) -> Result<Done, Failure> {
 		let (path, hunks) = Self::lines_of(diff)?;
 		self.still_shows(Side::Unstaged, diff).await?;
 		let blobs = diff.blobs.as_ref();
@@ -694,11 +694,11 @@ impl Repository {
 				// the one that took its name was not picked
 				let taken = self.folder.join(path).symlink_metadata();
 				if diff.new_path.is_none() && taken.is_ok_and(|taken| !taken.is_dir()) {
-					return Err(GitError::OnlyAsAWhole);
+					return Err(Failure::OnlyAsAWhole);
 				}
 				return self.discard(&[path.to_path_buf()], Upto::Index).await;
 			}
-			_ => return Err(GitError::OnlyAsAWhole),
+			_ => return Err(Failure::OnlyAsAWhole),
 		};
 		// what git would keep of the file once the picked changes are gone
 		let kept = Applied::new(hunks, &self.blob(old).await?, picked, Take::Rest)?.content;
@@ -714,15 +714,15 @@ impl Repository {
 				// that is the work of a filter, unless an editor saved the file right after the look at the diff,
 				// which is said as what it is
 				self.still_shows(Side::Unstaged, diff).await?;
-				return Err(GitError::OnlyAsAWhole);
+				return Err(Failure::OnlyAsAWhole);
 			}
-			Err(other) => return Err(GitError::from(other)),
+			Err(other) => return Err(Failure::from(other)),
 		};
 		let write = async {
 			// an editor can have saved the file while git was asked all of this, and the lines were taken out of
 			// what it held before, and a file that can't be read anymore was put away or swapped for a link
 			if Self::content_of(&file).await.ok() != Some(read) {
-				return Err(GitError::ChangedSince);
+				return Err(Failure::ChangedSince);
 			}
 			Self::overwrite(file, written).await
 		};
@@ -736,7 +736,7 @@ impl Repository {
 	/// whether git makes of some content at a path what it should keep there, which is stored under a hash
 	/// git answers without a look at the line ends that the index holds, which it leaves alone where they are
 	/// those of windows, so its answer can also be what it should keep with every line end made a plain one
-	async fn keeps(&self, path: &Path, content: &[u8], kept: &[u8], stored: &str) -> Result<bool, GitError> {
+	async fn keeps(&self, path: &Path, content: &[u8], kept: &[u8], stored: &str) -> Result<bool, Failure> {
 		let made = Invocation::git(Effect::Reads, &self.folder, &["hash-object", "--stdin"])
 			.option("--path", path)
 			.input(content.to_vec());
@@ -759,29 +759,29 @@ impl Repository {
 
 	/// what a file holds, where a link that somebody put in its place, or in the place of a folder on the way to
 	/// it, is not followed
-	pub(super) async fn content_of(file: &Path) -> Result<Vec<u8>, GitError> {
+	pub(super) async fn content_of(file: &Path) -> Result<Vec<u8>, Failure> {
 		let mut open = OpenOptions::new();
 		let opened = open.read(true).custom_flags(Self::NO_FOLLOW).open(file).await;
 		let mut content = Vec::new();
-		let mut file = opened.map_err(GitError::unreadable)?;
-		file.read_to_end(&mut content).await.map_err(GitError::unreadable)?;
+		let mut file = opened.map_err(Failure::unreadable)?;
+		file.read_to_end(&mut content).await.map_err(Failure::unreadable)?;
 		Ok(content)
 	}
 
 	/// gives a file that is there new content, which keeps what the file may do
 	/// a link that somebody put in its place since, or in the place of a folder on the way to it, is not followed,
 	/// and a file that is gone is not made anew
-	async fn overwrite(file: PathBuf, content: Vec<u8>) -> Result<(), GitError> {
+	async fn overwrite(file: PathBuf, content: Vec<u8>) -> Result<(), Failure> {
 		let mut open = OpenOptions::new();
-		let mut file = open.write(true).custom_flags(Self::NO_FOLLOW).open(file).await.map_err(GitError::unwritable)?;
+		let mut file = open.write(true).custom_flags(Self::NO_FOLLOW).open(file).await.map_err(Failure::unwritable)?;
 		// the same file under another name, anywhere on this disk, would get the new content too, where git
 		// puts a new file in the place of the old one
-		if file.metadata().await.map_err(GitError::unwritable)?.nlink() > 1 {
-			return Err(GitError::HardLinked);
+		if file.metadata().await.map_err(Failure::unwritable)?.nlink() > 1 {
+			return Err(Failure::HardLinked);
 		}
-		file.set_len(0).await.map_err(GitError::unwritable)?;
-		file.write_all(&content).await.map_err(GitError::unwritable)?;
-		file.flush().await.map_err(GitError::unwritable)
+		file.set_len(0).await.map_err(Failure::unwritable)?;
+		file.write_all(&content).await.map_err(Failure::unwritable)?;
+		file.flush().await.map_err(Failure::unwritable)
 	}
 
 	/// gives a file that is there new content and keeps what the file may do, unless it is said what that is, and
@@ -797,35 +797,35 @@ impl Repository {
 		content: Vec<u8>,
 		mode: Option<u32>,
 		seen: Glance,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let file = folder.join(path);
 		let mut open = OpenOptions::new();
 		let old = match open.read(true).custom_flags(Self::NO_FOLLOW).open(&file).await {
-			Ok(old) => Some(old.metadata().await.map_err(GitError::unwritable)?),
+			Ok(old) => Some(old.metadata().await.map_err(Failure::unwritable)?),
 			Err(error) if error.kind() == ErrorKind::NotFound && mode.is_some() => None,
-			Err(error) => return Err(GitError::unwritable(error)),
+			Err(error) => return Err(Failure::unwritable(error)),
 		};
 		// a second name that the file got since git wrote it would be left behind with what git wrote
 		if old.as_ref().is_some_and(|old| old.nlink() > 1) {
-			return Err(GitError::HardLinked);
+			return Err(Failure::HardLinked);
 		}
 		// git takes the folder of a file away with the last file in it
 		if let (None, Some(folder)) = (&old, file.parent()) {
-			fs::create_dir_all(folder).await.map_err(GitError::unwritable)?;
+			fs::create_dir_all(folder).await.map_err(Failure::unwritable)?;
 		}
 		let permissions = mode.map(Permissions::from_mode);
 		let permissions = permissions.or(old.map(|old| old.permissions()));
 		let mut drafts = Self::drafts(&file);
 		let (beside, mut new) = loop {
 			let Some(beside) = drafts.next() else {
-				return Err(GitError::unwritable(ErrorKind::AlreadyExists.into()));
+				return Err(Failure::unwritable(ErrorKind::AlreadyExists.into()));
 			};
 			let mut open = OpenOptions::new();
 			let new = open.write(true).create_new(true).mode(0o600);
 			match new.custom_flags(Self::NO_FOLLOW).open(&beside).await {
 				Ok(new) => break (beside, new),
 				Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-				Err(error) => return Err(GitError::unwritable(error)),
+				Err(error) => return Err(Failure::unwritable(error)),
 			}
 		};
 		let written = async {
@@ -845,9 +845,9 @@ impl Repository {
 			// what was made here and is no use goes again, and where it can't, the refusal below is the same
 			fs::remove_file(&beside).await.ok();
 		}
-		match written.map_err(GitError::unwritable)? {
+		match written.map_err(Failure::unwritable)? {
 			true => Ok(()),
-			false => Err(GitError::WrittenMeanwhile(path.to_path_buf())),
+			false => Err(Failure::WrittenMeanwhile(path.to_path_buf())),
 		}
 	}
 
@@ -864,23 +864,23 @@ impl Repository {
 
 	/// the commit and the tree of the index that a saved working copy starts from, and a refusal where git can
 	/// make no trees of what is there
-	async fn to_save_in(&self) -> Result<(String, String), GitError> {
+	async fn to_save_in(&self) -> Result<(String, String), Failure> {
 		let (Some(commit), Some(index)) = (self.commit_id().await?, self.index_tree().await?) else {
-			return Err(GitError::NothingToSaveIn);
+			return Err(Failure::NothingToSaveIn);
 		};
 		// a file that is only announced to git is the one thing that shows as new between the index and the
 		// files, and git can't make a tree of it
 		let options = ["diff", "--name-only", "--no-renames", "--diff-filter=A", "--ignore-submodules=all", "-z"];
 		let announced = Invocation::git(Effect::Reads, &self.folder, &options);
 		if !Self::read(&self.runner, announced, Warnings::AreBesideThePoint).await?.is_empty() {
-			return Err(GitError::NothingToSaveIn);
+			return Err(Failure::NothingToSaveIn);
 		}
 		Ok((commit, index))
 	}
 
 	/// the working copy as trees: what is checked out, what the index holds, what the files hold as git keeps
 	/// them, and the changed files as they are on disk
-	pub(super) async fn working_copy(&self) -> Result<WorkingCopy, GitError> {
+	pub(super) async fn working_copy(&self) -> Result<WorkingCopy, Failure> {
 		self.saved(Vec::new()).await
 	}
 
@@ -888,7 +888,7 @@ impl Repository {
 	/// the working copy as a recorded state has it
 	/// a file that an action wrote is no changed file afterwards, and an edit of it that the filters of the
 	/// repository or its rules for line ends hide would show in none of the trees
-	pub(super) async fn working_copy_like(&self, recorded: &WorkingCopy) -> Result<WorkingCopy, GitError> {
+	pub(super) async fn working_copy_like(&self, recorded: &WorkingCopy) -> Result<WorkingCopy, Failure> {
 		let WorkingCopy { commit, index, files, copies } = recorded;
 		// what is gone names nothing, and the undo says that the entry can't be undone anymore
 		if !self.holds([commit, index, files].into_iter()).await? {
@@ -918,7 +918,7 @@ impl Repository {
 	}
 
 	/// the working copy as it is now, with the bytes of some more files named besides those of the changed ones
-	pub(super) async fn saved(&self, copied: Vec<PathBuf>) -> Result<WorkingCopy, GitError> {
+	pub(super) async fn saved(&self, copied: Vec<PathBuf>) -> Result<WorkingCopy, Failure> {
 		let (commit, index) = self.to_save_in().await?;
 		// git before 2.98 takes a file that was only written anew for a changed one, finds nothing to save in it and
 		// fails without a word
@@ -958,13 +958,13 @@ impl Repository {
 	/// all that it is found to have left, and nothing where somebody else is seen to have written
 	/// so whatever is staged there counts as changed since, and an undo brings the rules of the first round back and
 	/// writes over nothing that somebody else wrote
-	pub(super) async fn left_beside(&self, before: &State, left: State) -> Result<State, GitError> {
+	pub(super) async fn left_beside(&self, before: &State, left: State) -> Result<State, Failure> {
 		let (
 			State::WorkingCopy(WorkingCopy { commit: saved_on, index: saved, files: files_saved, copies: held }),
 			State::WorkingCopy(WorkingCopy { commit, mut index, mut files, copies }),
 		) = (before, left)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// the one round that ran wrote and staged rules alone, as the commit has them, so what the index holds
 		// otherwise is somebody's, and an undo that put the index back would take it out
@@ -1018,7 +1018,7 @@ impl Repository {
 		before: &State,
 		mut after: State,
 		ended: SystemTime,
-	) -> Result<State, GitError> {
+	) -> Result<State, Failure> {
 		let (found, left) = match (before, &mut after) {
 			(State::Applied { files: found, .. }, State::Applied { files: left, .. }) => (&**found, &mut **left),
 			(found, left) => (found, left),
@@ -1046,7 +1046,7 @@ impl Repository {
 
 	/// a tree without one of its files, for which every folder above the file is made anew, from the one that
 	/// holds it up to the top, and a folder that is left empty goes too, as git keeps none
-	async fn without(&self, tree: &str, gone: &Path) -> Result<String, GitError> {
+	async fn without(&self, tree: &str, gone: &Path) -> Result<String, Failure> {
 		// a path without a name is no file that a tree could hold
 		let Some(mut name) = gone.file_name() else {
 			return Ok(String::from(tree));
@@ -1097,7 +1097,7 @@ impl Repository {
 	/// from what is staged or from the commit, and some more
 	/// what git keeps of a file is what its filters and its rules for line ends make of it, and what they write
 	/// back is not always what was there
-	pub(super) async fn copies(&self, files: BTreeSet<PathBuf>) -> Result<Vec<FileCopy>, GitError> {
+	pub(super) async fn copies(&self, files: BTreeSet<PathBuf>) -> Result<Vec<FileCopy>, Failure> {
 		// a link, a submodule and a name without a file have no bytes of their own
 		let files = files.into_iter().filter_map(|path| {
 			let metadata = self.folder.join(&path).symlink_metadata().ok()?;
@@ -1116,12 +1116,12 @@ impl Repository {
 	}
 
 	/// the hash that git would give the bytes of each of some files as they are, which it is not given to keep
-	pub(super) async fn bytes_of(&self, files: &[PathBuf]) -> Result<Vec<String>, GitError> {
+	pub(super) async fn bytes_of(&self, files: &[PathBuf]) -> Result<Vec<String>, Failure> {
 		self.hashes_of(&["hash-object", "--no-filters"], files).await
 	}
 
 	/// the hash that git gives each of some files: of its bytes as they are, or of what git would keep of them
-	pub(super) async fn hashes_of(&self, how: &[&'static str], files: &[PathBuf]) -> Result<Vec<String>, GitError> {
+	pub(super) async fn hashes_of(&self, how: &[&'static str], files: &[PathBuf]) -> Result<Vec<String>, Failure> {
 		let mut hashes = Vec::with_capacity(files.len());
 		for some in files.chunks(Self::PATHS_AT_ONCE) {
 			let named = Invocation::git(Effect::Reads, &self.folder, how).paths(some);
@@ -1129,25 +1129,25 @@ impl Repository {
 			let named = Self::read(&self.runner, named, Warnings::AreBesideThePoint).await?;
 			hashes.extend(named.split(|byte| *byte == b'\n').filter_map(Field::hash));
 		}
-		if hashes.len() == files.len() { Ok(hashes) } else { Err(GitError::Unreadable(Unreadable::Index)) }
+		if hashes.len() == files.len() { Ok(hashes) } else { Err(Failure::Unreadable(Unreadable::Index)) }
 	}
 
 	/// keeps the bytes of the files of a state beside an undo entry
 	/// a file that was written since its bytes were named is not the file that the entry says it keeps
-	pub(super) async fn keep_copies(&self, id: u64, copies: &[FileCopy]) -> Result<(), GitError> {
+	pub(super) async fn keep_copies(&self, id: u64, copies: &[FileCopy]) -> Result<(), Failure> {
 		let files = copies.iter().map(|copy| self.folder.join(Self::path(&copy.path)));
 		let kept = self.journal().keep_copies(id, &files.collect::<Vec<_>>())?;
 		if self.bytes_of(&kept).await?.iter().eq(copies.iter().map(|copy| &copy.bytes)) {
 			Ok(())
 		} else {
-			Err(GitError::ChangedSince)
+			Err(Failure::ChangedSince)
 		}
 	}
 
 	/// whether the copies that an entry keeps of some files hold the bytes that the entry names, which are the
 	/// only bytes that an undo may give a file
 	/// a copy whose bytes never reached the disk before the power went is there and holds something else
-	pub(super) async fn holds_copies(&self, id: u64, needed: &[(usize, &FileCopy)]) -> Result<bool, GitError> {
+	pub(super) async fn holds_copies(&self, id: u64, needed: &[(usize, &FileCopy)]) -> Result<bool, Failure> {
 		let kept = needed.iter();
 		let kept = kept.map(|(number, _)| self.journal().copy(id, *number));
 		let kept = kept.collect::<Vec<_>>();
@@ -1196,7 +1196,7 @@ impl Repository {
 	/// no other look in between, and what was written since is in no copy
 	/// this look is the last thing before git writes the round, and it holds what the disk says about each named
 	/// file against the time that it takes itself, so a file that appears under a name of the round stops it too
-	async fn unwritten_since(&self, names: &[u8], seen: &WorkingCopy) -> Result<(), GitError> {
+	async fn unwritten_since(&self, names: &[u8], seen: &WorkingCopy) -> Result<(), Failure> {
 		let WorkingCopy { index, files, copies, .. } = seen;
 		let named = Self::paths_in(names);
 		// a name stands for all that a folder of that name holds, and the dot for all that the top folder holds,
@@ -1257,18 +1257,18 @@ impl Repository {
 				(Ok(_), None) => false,
 			};
 			if !as_seen {
-				return Err(GitError::WrittenMeanwhile(path));
+				return Err(Failure::WrittenMeanwhile(path));
 			}
 		}
 		// what somebody staged since changes no file and is in no saved tree, and a round up to the commit would
 		// take it out of the index, so git is asked about it last
 		for some in named.chunks(Self::PATHS_AT_ONCE) {
 			if let Some(path) = self.staged_otherwise(index, some).await?.pop_first() {
-				return Err(GitError::WrittenMeanwhile(path));
+				return Err(Failure::WrittenMeanwhile(path));
 			}
 		}
 		match self.written_since(&watched, &glanced) {
-			Some(path) => Err(GitError::WrittenMeanwhile(path.clone())),
+			Some(path) => Err(Failure::WrittenMeanwhile(path.clone())),
 			None => Ok(()),
 		}
 	}
@@ -1276,13 +1276,13 @@ impl Repository {
 	/// refuses the next round of a discard where something that git doesn't track came to stand in its way since
 	/// the files were saved: what stood there then is a file or a link under a written name that the index had
 	/// lost track of, which is saved with the rest, the file by its copy and the link in the tree
-	async fn unblocked_since(&self, paths: &[PathBuf], upto: Upto, saved: &WorkingCopy) -> Result<(), GitError> {
+	async fn unblocked_since(&self, paths: &[PathBuf], upto: Upto, saved: &WorkingCopy) -> Result<(), Failure> {
 		let WorkingCopy { files, copies, .. } = saved;
 		// what is still to be written is asked anew, which names no submodule, whose folder git leaves alone
 		let written = self.written_by(paths, upto).await?;
 		let copies = Vec::from_iter(copies.iter().enumerate());
 		match self.in_the_way_of(&[files], &copies, &written, &written).await? {
-			Some(path) => Err(GitError::UntrackedInTheWay(path)),
+			Some(path) => Err(Failure::UntrackedInTheWay(path)),
 			None => Ok(()),
 		}
 	}
@@ -1296,7 +1296,7 @@ impl Repository {
 		paths: &[PathBuf],
 		upto: Upto,
 		written: &BTreeSet<PathBuf>,
-	) -> Result<[Vec<u8>; 2], GitError> {
+	) -> Result<[Vec<u8>; 2], Failure> {
 		if !written.iter().any(|path| Self::holds_rules(path)) {
 			return Ok([Vec::new(), Self::names(paths)]);
 		}
@@ -1313,7 +1313,7 @@ impl Repository {
 	}
 
 	/// the names among some paths under which the index holds something else than a commit or tree
-	async fn staged_otherwise(&self, than: &str, paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, GitError> {
+	async fn staged_otherwise(&self, than: &str, paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
 		// my own settings for diffs can leave submodules out, and what is staged for one counts as well
 		let options = ["diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=none"];
 		let staged = Invocation::git(Effect::Reads, &self.folder, &options);
@@ -1338,7 +1338,7 @@ impl Repository {
 		written: &BTreeSet<PathBuf>,
 		left: &BTreeSet<PathBuf>,
 		seen: &WorkingCopy,
-	) -> Result<(), GitError> {
+	) -> Result<(), Failure> {
 		let options = [&["restore", "--quiet", "--staged", "--worktree"][..], &Self::NAMES_ON_THE_INPUT].concat();
 		let restore = |names: Vec<u8>| {
 			let restore = Invocation::git(Effect::Writes, &self.folder, &options);
@@ -1362,7 +1362,7 @@ impl Repository {
 			};
 			self.unwritten_since(&names, seen).await?;
 			if let Some(path) = in_the_way {
-				return Err(GitError::UntrackedInTheWay(path));
+				return Err(Failure::UntrackedInTheWay(path));
 			}
 			follows = true;
 			let refused = own.repository.succeed(restore(names)).await.err();
@@ -1394,7 +1394,7 @@ impl Repository {
 
 	/// whether a file holds exactly what git writes for it from a tree, with the line ends and the filters of the
 	/// repository, where a link holds the place that it leads to
-	pub(super) async fn is_as_git_writes(&self, tree: &str, path: &Path) -> Result<bool, GitError> {
+	pub(super) async fn is_as_git_writes(&self, tree: &str, path: &Path) -> Result<bool, Failure> {
 		// a folder that came back where the index still has a file is a change of that file to git, and it is
 		// as git writes it where the tree has a folder, while what it holds is asked about under its own names
 		if self.folder.join(path).symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
@@ -1408,7 +1408,7 @@ impl Repository {
 		kept.push(path);
 		let by_git = Invocation::git(Effect::Reads, &self.folder, &["cat-file", "--filters"]);
 		let by_git = self.runner.run(by_git.as_spelled().operand(kept)?).await;
-		let by_git = by_git.map_err(GitError::Run)?;
+		let by_git = by_git.map_err(Failure::Run)?;
 		let file = self.folder.join(path);
 		let content = match file.read_link() {
 			Ok(leads_to) => leads_to.into_os_string().into_encoded_bytes(),
@@ -1420,7 +1420,7 @@ impl Repository {
 	/// gives the files that git wrote over without a word their bytes back
 	/// a file is only written over as the action left it or as git writes it from the tree that the undo goes to,
 	/// because anything else was written since, which is nothing to refuse for in a file that the action left alone
-	pub(super) async fn give_back(&self, entry: &Entry, after: &State, tree: &str) -> Result<(), GitError> {
+	pub(super) async fn give_back(&self, entry: &Entry, after: &State, tree: &str) -> Result<(), Failure> {
 		let mut wanted = Vec::new();
 		let copies = entry.before.copies();
 		let paths = copies.iter().map(|copy| Self::path(&copy.path));
@@ -1444,7 +1444,7 @@ impl Repository {
 				if !is_nobodys {
 					// only a file that git tracks can be committed or discarded
 					let is_tracked = on_disk.is_file() && self.tracked().await?.contains(&path);
-					return Err(if is_tracked { GitError::ChangedInTheWay(path) } else { GitError::UntrackedInTheWay(path) });
+					return Err(if is_tracked { Failure::ChangedInTheWay(path) } else { Failure::UntrackedInTheWay(path) });
 				}
 			}
 			wanted.push((self.journal().copy(entry.id, number), path, copy.mode, seen));
@@ -1457,7 +1457,7 @@ impl Repository {
 	}
 
 	/// what git keeps of a file in a tree
-	pub(super) async fn blob_in(&self, tree: &str, path: &Path) -> Result<Option<String>, GitError> {
+	pub(super) async fn blob_in(&self, tree: &str, path: &Path) -> Result<Option<String>, Failure> {
 		let mut kept_as = OsString::from(format!("{tree}:"));
 		kept_as.push(path);
 		let options = ["rev-parse", "--verify", "--quiet"];
@@ -1469,7 +1469,7 @@ impl Repository {
 	/// whether a file, given with the hash of its bytes, holds what git wrote for it from a tree
 	/// git writes a file as it keeps it where the rule for the file is written after it, as a new `.gitattributes`
 	/// that comes back from a stash, or is in no index, and what the tree holds is nobody's work
-	pub(super) async fn is_from_git(&self, tree: &str, path: &Path, bytes: &str) -> Result<bool, GitError> {
+	pub(super) async fn is_from_git(&self, tree: &str, path: &Path, bytes: &str) -> Result<bool, Failure> {
 		let Some(blob) = self.blob_in(tree, path).await? else {
 			return Ok(false);
 		};
@@ -1486,12 +1486,7 @@ impl Repository {
 	/// gives every file that an undo wrote the bytes it had on disk, where git made other bytes of what it kept, and
 	/// what it was allowed to do, of which git keeps no more than whether it can be run
 	/// only these files are read, each with its place in the list of copies of the entry
-	pub(super) async fn restore_copies(
-		&self,
-		id: u64,
-		tree: &str,
-		wanted: &[(usize, &FileCopy)],
-	) -> Result<(), GitError> {
+	pub(super) async fn restore_copies(&self, id: u64, tree: &str, wanted: &[(usize, &FileCopy)]) -> Result<(), Failure> {
 		// a link and a name without a file have no bytes of their own
 		// what the disk says about each file comes before its bytes are named, which takes its time
 		let files = wanted.iter().map(|(number, copy)| {
@@ -1514,10 +1509,10 @@ impl Repository {
 				{
 					// the same file under another name, anywhere on this disk, would be allowed the same
 					if on_disk.nlink() > 1 {
-						return Err(GitError::HardLinked);
+						return Err(Failure::HardLinked);
 					}
 					let changed = fs::set_permissions(file, Permissions::from_mode(mode)).await;
-					changed.map_err(GitError::unwritable)?;
+					changed.map_err(Failure::unwritable)?;
 				}
 				continue;
 			}
@@ -1526,7 +1521,7 @@ impl Repository {
 				let content = Self::content_of(&self.journal().copy(id, number)).await?;
 				match Self::replace(&self.folder, &path, content, copy.mode, seen).await {
 					// and so is a file that was written while the others got their bytes, which stops nothing
-					Err(GitError::WrittenMeanwhile(_)) => {}
+					Err(Failure::WrittenMeanwhile(_)) => {}
 					written => written?,
 				}
 			}
@@ -1548,7 +1543,7 @@ mod tests {
 		super::{Glance, Upto},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, MergeCommit, Repository, Side, Unreadable},
+			git::{Action, Done, Failure, MergeCommit, Repository, Side, Unreadable},
 			sandbox::{Random, Sandbox},
 			vcs::LineKind,
 		},
@@ -1714,7 +1709,7 @@ mod tests {
 				// no file at all is nothing to do, and everything else is git's refusal
 				match paths {
 					[] => assert_eq!(refused, Ok(Done::Quietly)),
-					_ => assert!(matches!(refused, Err(GitError::Refused(_))), "{paths:?}: {refused:?}"),
+					_ => assert!(matches!(refused, Err(Failure::Refused(_))), "{paths:?}: {refused:?}"),
 				}
 				assert_eq!(sandbox.snapshot(&folder), start, "{paths:?} {upto:?}");
 			}
@@ -1728,7 +1723,7 @@ mod tests {
 		let start = sandbox.snapshot(&unborn);
 		for upto in [Upto::Commit, Upto::Index] {
 			let refused = sandbox.apply(&unborn, Sandbox::discard(&["file"], upto));
-			assert_eq!(refused, Err(GitError::NothingToSaveIn), "{upto:?}");
+			assert_eq!(refused, Err(Failure::NothingToSaveIn), "{upto:?}");
 			assert_eq!(sandbox.snapshot(&unborn), start, "{upto:?}");
 		}
 	}
@@ -1763,7 +1758,7 @@ mod tests {
 					let refused = sandbox.apply(&folder, Sandbox::discard(paths, upto));
 					assert_eq!(
 						refused,
-						Err(GitError::UntrackedInTheWay(PathBuf::from(in_the_way))),
+						Err(Failure::UntrackedInTheWay(PathBuf::from(in_the_way))),
 						"{upto:?} {ignored} {paths:?}"
 					);
 					assert_eq!(sandbox.snapshot(&folder), start, "{upto:?} {ignored} {paths:?}");
@@ -1850,10 +1845,10 @@ mod tests {
 		for upto in [Upto::Commit, Upto::Index] {
 			for paths in [&["clean"][..], &["."], &["unstaged", "clean"]] {
 				let refused = sandbox.apply(&folder, Sandbox::discard(paths, upto));
-				assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("clean"))), "{upto:?} {paths:?}");
+				assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("clean"))), "{upto:?} {paths:?}");
 			}
 			let refused = sandbox.apply(&folder, Sandbox::discard(&["inner"], upto));
-			assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("inner"))), "{upto:?}");
+			assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("inner"))), "{upto:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{upto:?}");
 		}
 		// other files go, and the submodule that nobody named stays where it is
@@ -1875,7 +1870,7 @@ mod tests {
 		for upto in [Upto::Commit, Upto::Index] {
 			for paths in [&["both"][..], &["."], &["unstaged", "both"]] {
 				let refused = sandbox.apply(&folder, Sandbox::discard(paths, upto));
-				assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("both"))), "{upto:?} {paths:?}");
+				assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("both"))), "{upto:?} {paths:?}");
 				assert_eq!(sandbox.snapshot(&folder), start, "{upto:?} {paths:?}");
 			}
 		}
@@ -1906,7 +1901,7 @@ mod tests {
 				let hidden = sandbox.snapshot(&folder);
 				// nothing moves, not even the file that could go back
 				let refused = sandbox.apply(&folder, Action::Undo(None));
-				assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("unstaged"))), "{mark} {upto:?}");
+				assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("unstaged"))), "{mark} {upto:?}");
 				assert_eq!(sandbox.snapshot(&folder), hidden, "{mark} {upto:?}");
 				// and once the file is as the discard left it and git looks at it again, the undo still works
 				fs::write(folder.join("unstaged"), left).expect("written");
@@ -1929,7 +1924,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		for paths in [&["both"][..], &["announced"], &["."]] {
 			let refused = sandbox.apply(&folder, Sandbox::discard(paths, Upto::Commit));
-			assert_eq!(refused, Err(GitError::NothingToSaveIn), "{paths:?}");
+			assert_eq!(refused, Err(Failure::NothingToSaveIn), "{paths:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{paths:?}");
 		}
 	}
@@ -1965,7 +1960,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "tool");
 		let picked = diff.lines(&[(LineKind::Removed, b"one")]);
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -1977,11 +1972,11 @@ mod tests {
 		let link = sandbox.root().join("link");
 		symlink(&target, &link).expect("a link");
 		let written = smol::block_on(Repository::overwrite(link, b"through the link".to_vec()));
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		assert_eq!(fs::read(&target).expect("readable"), b"outside\n");
 		let gone = sandbox.root().join("gone");
 		let written = smol::block_on(Repository::overwrite(gone.clone(), b"new".to_vec()));
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		assert!(!gone.exists());
 		// a file that is there gets the content and keeps what it may do
 		Sandbox::make_executable(&target);
@@ -1999,7 +1994,7 @@ mod tests {
 		let folder = sandbox.root().join("folder");
 		symlink(&outside, &folder).expect("a link");
 		let written = smol::block_on(Repository::overwrite(folder.join("file"), b"through the link".to_vec()));
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		assert_eq!(fs::read(outside.join("file")).expect("readable"), b"outside\n");
 	}
 
@@ -2019,7 +2014,7 @@ mod tests {
 			}
 			let start = sandbox.snapshot(&folder);
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{what}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{what}: {undone:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{what}");
 		}
 	}
@@ -2073,7 +2068,7 @@ mod tests {
 		fs::write(folder.join("staged new"), b"nowhere else\n").expect("written");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(Sandbox::read(&folder, "staged new"), "nowhere else\n", "{undone:?}");
-		assert_eq!(undone, Err(GitError::IgnoredInTheWay(PathBuf::from("staged new"))));
+		assert_eq!(undone, Err(Failure::IgnoredInTheWay(PathBuf::from("staged new"))));
 	}
 
 	#[test]
@@ -2087,7 +2082,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		for upto in [Upto::Commit, Upto::Index] {
 			let refused = sandbox.apply(&folder, Sandbox::discard(&["file"], upto));
-			assert_eq!(refused, Err(GitError::NothingToSaveIn), "{upto:?}");
+			assert_eq!(refused, Err(Failure::NothingToSaveIn), "{upto:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{upto:?}");
 		}
 	}
@@ -2153,8 +2148,8 @@ mod tests {
 			let copies = folder.join(format!(".git/gooey/undo/{id:020}.copies"));
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::CopiesKept {
-					refusal: Box::new(GitError::UndoInterrupted(String::from(title))),
+				Err(Failure::CopiesKept {
+					refusal: Box::new(Failure::UndoInterrupted(String::from(title))),
 					files: vec![PathBuf::from("page.txt")],
 					copies: vec![PathBuf::from("0")],
 					folder: copies.clone(),
@@ -2178,7 +2173,7 @@ mod tests {
 		// this one holds what it held, so the ones that are left don't begin with the first copy
 		fs::write(folder.join("a"), b"mine in a\n").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		let Err(GitError::CopiesKept { files, copies, folder: kept, .. }) = &refused else { panic!("{refused:?}") };
+		let Err(Failure::CopiesKept { files, copies, folder: kept, .. }) = &refused else { panic!("{refused:?}") };
 		assert_eq!(files[..], ["b", "c"].map(PathBuf::from));
 		let held = copies.iter().map(|copy| fs::read(kept.join(copy)).ok());
 		let mine = ["mine in b\n", "mine in c\n"].map(|mine| Some(mine.into()));
@@ -2210,7 +2205,7 @@ mod tests {
 		fs::write(folder.join("unstaged"), b"ONE\ntwo\nTHREE\nwritten since\n").expect("written");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
-		assert_eq!(refused, Err(GitError::ChangedSince));
+		assert_eq!(refused, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -2255,12 +2250,12 @@ mod tests {
 		let repository = sandbox.open(&folder);
 		let link = Sandbox::shown(&repository, Side::Unstaged, "link");
 		let half = link.lines(&[(LineKind::Added, b"both")]);
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(link, half)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(link, half)), Err(Failure::OnlyAsAWhole));
 		// what is staged is unstaged, not discarded
 		let staged = Sandbox::shown(&repository, Side::Staged, "both");
 		let picked = staged.changes();
 		let refused = sandbox.apply(&folder, Action::DiscardLines(staged, picked));
-		assert_eq!(refused, Err(GitError::ChangedSince));
+		assert_eq!(refused, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -2304,7 +2299,7 @@ mod tests {
 			fs::write(folder.join(name), b"nowhere else\n").expect("written");
 			let refused = sandbox.apply(&folder, Sandbox::discard(&[name], upto));
 			assert_eq!(Sandbox::read(&folder, name), "nowhere else\n", "{upto:?}: {refused:?}");
-			assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from(name))), "{upto:?}");
+			assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from(name))), "{upto:?}");
 		}
 	}
 
@@ -2319,7 +2314,7 @@ mod tests {
 			fs::write(&mine, b"nowhere else\n").expect("written");
 			let refused = sandbox.apply(&folder, Sandbox::discard(&[name], upto));
 			assert_eq!(fs::read(&mine).ok(), Some(b"nowhere else\n".to_vec()), "{upto:?}: {refused:?}");
-			assert!(matches!(refused, Err(GitError::UntrackedInTheWay(_))), "{upto:?}: {refused:?}");
+			assert!(matches!(refused, Err(Failure::UntrackedInTheWay(_))), "{upto:?}: {refused:?}");
 		}
 	}
 
@@ -2339,7 +2334,7 @@ mod tests {
 		// only the file of the commit is named, and the file in its way goes with it
 		let refused = sandbox.apply(&folder, Sandbox::discard(&["folder/inside"], Upto::Commit));
 		assert_eq!(sandbox.snapshot(&folder), start, "{refused:?}");
-		assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("folder"))));
+		assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("folder"))));
 	}
 
 	#[test]
@@ -2490,7 +2485,7 @@ mod tests {
 		sandbox.git(&folder, &["gc", "--quiet", "--prune=now"]);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Discard changes in file")))
+			Err(Failure::UndoStale(String::from("Discard changes in file")))
 		);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage other"))));
 	}
@@ -2579,7 +2574,7 @@ mod tests {
 			fs::write(folder.join("deep/other"), b"changed\n").expect("written");
 			let refused = sandbox.apply(&folder, Sandbox::discard(&[named], Upto::Commit));
 			assert_eq!(Sandbox::read(&folder, "deep/clean"), "nowhere else\n", "{named}: {refused:?}");
-			assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("deep/clean"))), "{named}");
+			assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("deep/clean"))), "{named}");
 		}
 	}
 
@@ -2624,7 +2619,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "file");
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -2693,7 +2688,7 @@ mod tests {
 			assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "", "{attributes} {found}");
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Discard changes in file"))),
+				Err(Failure::UndoStale(String::from("Discard changes in file"))),
 				"{attributes} {found}"
 			);
 			assert_eq!(fs::read(folder.join("file")).expect("readable"), later, "{attributes} {found}");
@@ -2803,7 +2798,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "unstaged");
 		let picked = diff.lines(&[(LineKind::Added, b"ONE")]);
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(GitError::HardLinked));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(Failure::HardLinked));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// the whole file can go, because git puts a new file in its place
@@ -2824,7 +2819,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "file");
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -2837,7 +2832,7 @@ mod tests {
 			Sandbox::with_program("case \"$*\" in mktree*) printf 'saved meanwhile\\n' > file;; esac\nexec git \"$@\"");
 		let folder = sandbox.committed("between", &[("file", b"committed\n")]);
 		fs::write(folder.join("file"), b"earlier\n").expect("written");
-		assert_eq!(sandbox.apply(&folder, Sandbox::discard(&["file"], Upto::Commit)), Err(GitError::ChangedSince));
+		assert_eq!(sandbox.apply(&folder, Sandbox::discard(&["file"], Upto::Commit)), Err(Failure::ChangedSince));
 		assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// and nothing of the entry is left, not the copy that was made and not what kept the saved trees
@@ -2861,7 +2856,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Discard changes in file")))
+			Err(Failure::UndoStale(String::from("Discard changes in file")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Stage other"))));
@@ -2882,7 +2877,7 @@ mod tests {
 		sandbox.git(&folder, &["config", "include.path", "../shared config"]);
 		fs::write(folder.join("other"), b"2\n").expect("written");
 		let discarded = sandbox.apply(&folder, Sandbox::discard(&["shared config"], Upto::Commit));
-		assert!(matches!(discarded, Err(GitError::NamesPrograms(_))), "{discarded:?}");
+		assert!(matches!(discarded, Err(Failure::NamesPrograms(_))), "{discarded:?}");
 		assert!(!ran.exists(), "the program ran");
 		// what the discard threw away is kept, and nothing is offered that would run the program either
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -2920,7 +2915,7 @@ mod tests {
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "shared");
 		let picked = diff.changes();
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
-		assert!(matches!(discarded, Err(GitError::NamesPrograms(_))), "{discarded:?}");
+		assert!(matches!(discarded, Err(Failure::NamesPrograms(_))), "{discarded:?}");
 		assert!(!ran.exists(), "the program ran");
 	}
 
@@ -2936,7 +2931,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert_eq!(Sandbox::read(&folder, "file"), "one\npicked\ntwo\nsaved meanwhile\n", "{discarded:?}");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -2973,7 +2968,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert!(sandbox.root().join("swapped").exists(), "the test needs the swap to happen");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 		// an entry for a discard that wrote nothing would put the old file over the link
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
 		assert_eq!(fs::read_link(folder.join("file")).expect("a link"), Path::new("../elsewhere"));
@@ -2992,7 +2987,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert!(sandbox.root().join("deleted").exists(), "the test needs the deletion to happen");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 		// an entry for a discard that wrote nothing would bring back a file that somebody deleted
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo));
 		assert!(!folder.join("file").exists());
@@ -3090,7 +3085,7 @@ mod tests {
 				let picked = diff.changes().into_iter();
 				let picked = picked.filter(|_| random.next() % 2 == 0).collect();
 				let some = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
-				if some == Err(GitError::Inseparable) {
+				if some == Err(Failure::Inseparable) {
 					assert_eq!(sandbox.snapshot(&folder), start, "{case}");
 				} else {
 					assert!(some.is_ok(), "{case}: {some:?}");
@@ -3123,7 +3118,7 @@ mod tests {
 		let picked = diff.changes();
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert_eq!(Sandbox::read(sandbox.root(), "outside/file"), "one\npicked\n", "{discarded:?}");
-		assert!(matches!(discarded, Err(GitError::Refused(_))), "{discarded:?}");
+		assert!(matches!(discarded, Err(Failure::Refused(_))), "{discarded:?}");
 	}
 
 	#[test]
@@ -3142,7 +3137,7 @@ mod tests {
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert!(sandbox.root().join("moved").exists(), "the test needs the swap to happen");
 		assert_eq!(Sandbox::read(sandbox.root(), "outside/file"), "one\npicked\n", "{discarded:?}");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 		// with the folder back in its place, undo says of a discard that wrote nothing that it never happened
 		fs::remove_file(folder.join("dir")).expect("the link is removed");
 		fs::rename(sandbox.root().join("outside"), folder.join("dir")).expect("moved back");
@@ -3221,7 +3216,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"picked")]);
 		let discarded = sandbox.apply(&folder, Action::DiscardLines(diff, picked));
 		assert_eq!(Sandbox::read(&folder, "file"), "one\npicked\ntwo\nsaved meanwhile\n");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 	}
 
 	#[test]
@@ -3240,7 +3235,7 @@ mod tests {
 		let diff = Sandbox::shown(&sandbox.open(&folder), Side::Unstaged, "file");
 		let picked = diff.lines(&[(LineKind::Removed, b"b\r")]);
 		// the line would land above the first line that git shows, which is the second one of the file
-		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(GitError::OnlyAsAWhole));
+		assert_eq!(sandbox.apply(&folder, Action::DiscardLines(diff, picked)), Err(Failure::OnlyAsAWhole));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -3270,7 +3265,7 @@ mod tests {
 			let every = deletion.changes();
 			let answer = sandbox.apply(&folder, Action::DiscardLines(deletion, every));
 			assert_eq!(sandbox.snapshot(&folder), start, "{answer:?}");
-			assert_eq!(answer, Err(GitError::OnlyAsAWhole));
+			assert_eq!(answer, Err(Failure::OnlyAsAWhole));
 			assert_eq!(sandbox.undoable(&folder), Ok(None));
 		}
 	}
@@ -3298,7 +3293,7 @@ mod tests {
 			let every = deletion.changes();
 			let answer = sandbox.apply(&folder, Action::DiscardLines(deletion, every));
 			assert_eq!(sandbox.snapshot(&folder), start, "{gone}: {answer:?}");
-			assert_eq!(answer, Err(GitError::UntrackedInTheWay(PathBuf::from(in_the_way))), "{gone}");
+			assert_eq!(answer, Err(Failure::UntrackedInTheWay(PathBuf::from(in_the_way))), "{gone}");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{gone}");
 		}
 	}
@@ -3316,7 +3311,7 @@ mod tests {
 		sandbox.git(&folder, &["config", "include.path", "../shared"]);
 		assert!(!ran.exists(), "the test itself ran the program");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		assert!(!ran.exists(), "the program ran");
 		// the file is back, and the entry is still there for when i have looked at the program
 		assert_eq!(Sandbox::read(&folder, "shared"), sandbox.naming_a_program());
@@ -3401,7 +3396,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(sandbox.snapshot(&folder), start, "{undone:?}");
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Discard changes in file"))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Discard changes in file"))));
 	}
 
 	#[test]
@@ -3472,7 +3467,7 @@ mod tests {
 		mode(0o555);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o755);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(sandbox.snapshot(&folder), start, "{undone:?}");
 	}
@@ -3497,7 +3492,7 @@ mod tests {
 		mode(0o555);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o755);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// one file is back and the other is not, and nothing is staged again yet
 		assert_eq!(Sandbox::read(&folder, "file"), "staged\n");
 		assert_eq!(Sandbox::read(&folder, "folder/inside"), "1\n");
@@ -3527,7 +3522,7 @@ mod tests {
 		mode(0o555);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o755);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// git wrote the new file, without the output that only the copy holds, and doesn't track it yet
 		assert_eq!(Sandbox::read(&folder, "new"), "CODE\noutput\n");
 		assert_eq!(sandbox.text(&folder, &["status", "--porcelain"]), "?? new");
@@ -3544,7 +3539,7 @@ mod tests {
 		fs::write(folder.join("file"), b"nowhere else\n").expect("written");
 		let discarded = sandbox.apply(&folder, Sandbox::discard(&["File"], Upto::Commit));
 		assert_eq!(Sandbox::read(&folder, "file"), "nowhere else\n", "{discarded:?}");
-		assert!(matches!(discarded, Err(GitError::CanNotBeSaved(_))), "{discarded:?}");
+		assert!(matches!(discarded, Err(Failure::CanNotBeSaved(_))), "{discarded:?}");
 	}
 
 	#[test]
@@ -3618,7 +3613,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			let discarded = sandbox.apply(&folder, Sandbox::discard(&["folder/file"], upto));
 			assert_eq!(Sandbox::read(&outside, "file"), "nowhere else\n");
-			assert_eq!(discarded, Err(GitError::UntrackedInTheWay(PathBuf::from("folder"))), "{upto:?}");
+			assert_eq!(discarded, Err(Failure::UntrackedInTheWay(PathBuf::from("folder"))), "{upto:?}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{upto:?}");
 		}
 	}
@@ -3703,7 +3698,7 @@ mod tests {
 		mode(0o500);
 		let refused = sandbox.apply(&folder, Sandbox::discard(&["unstaged"], Upto::Commit));
 		mode(0o700);
-		assert!(matches!(refused, Err(GitError::Journal(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Journal(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3782,7 +3777,7 @@ mod tests {
 		for named in ["Deep", "Deep/clean"] {
 			let discarded = sandbox.apply(&folder, Sandbox::discard(&[named], Upto::Commit));
 			assert_eq!(Sandbox::read(&folder, "deep/clean"), "nowhere else\n", "{named}: {discarded:?}");
-			assert_eq!(discarded, Err(GitError::CanNotBeSaved(PathBuf::from("deep/clean"))), "{named}");
+			assert_eq!(discarded, Err(Failure::CanNotBeSaved(PathBuf::from("deep/clean"))), "{named}");
 		}
 	}
 
@@ -3802,7 +3797,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.apply(&folder, Sandbox::discard(&["thing/inside"], Upto::Commit));
 		assert_eq!(sandbox.snapshot(&folder), start, "{refused:?}");
-		assert_eq!(refused, Err(GitError::CanNotBeSaved(PathBuf::from("Thing"))));
+		assert_eq!(refused, Err(Failure::CanNotBeSaved(PathBuf::from("Thing"))));
 	}
 
 	#[test]
@@ -3842,7 +3837,7 @@ mod tests {
 		mode(0o555);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o755);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		// the first try gave the file back that git no longer tracks, and it is in the way of nothing
 		assert_eq!(Sandbox::read(&folder, "beside"), "kept\n");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
@@ -3868,7 +3863,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Discard changes in both")))
+			Err(Failure::UndoStale(String::from("Discard changes in both")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		// and the entry is out of the way of the one before it
@@ -3886,7 +3881,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Discard changes in both")))
+			Err(Failure::UndoStale(String::from("Discard changes in both")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
@@ -3920,7 +3915,7 @@ mod tests {
 			let stopped = self.root().join("stopped");
 			fs::write(&stopped, b"").expect("written");
 			let refused = self.apply(folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			fs::remove_file(&stopped).expect("removed");
 		}
 	}
@@ -3959,8 +3954,8 @@ mod tests {
 
 	#[test]
 	fn put_working_copy_back_test_later_edit_of_a_file_that_a_stopped_undo_brought_back_is_not_overwritten() {
-		let stale = GitError::UndoStale(String::from("Discard changes in file"));
-		let in_the_way = GitError::UntrackedInTheWay(PathBuf::from("file"));
+		let stale = Failure::UndoStale(String::from("Discard changes in file"));
+		let in_the_way = Failure::UntrackedInTheWay(PathBuf::from("file"));
 		for (committed, refusal) in [(true, stale), (false, in_the_way)] {
 			let sandbox = Sandbox::with_program(Sandbox::STOPPED_BEFORE_THE_INDEX);
 			let folder = sandbox.with_output(committed);
@@ -3998,7 +3993,7 @@ mod tests {
 		assert!(matches!(discarded, Ok(Done::Discarded(_))), "{discarded:?}");
 		let stopped = sandbox.root().join("stopped");
 		fs::write(&stopped, b"").expect("written");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::HardLinked));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::HardLinked));
 		assert_eq!(Sandbox::read(&folder, "file"), on_disk);
 		assert_eq!(Sandbox::read(&folder, "other"), "CODE\noutput\n");
 		fs::remove_file(&stopped).expect("removed");
@@ -4128,7 +4123,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], upto)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 				"{upto:?}"
 			);
 			assert!(!sandbox.is_armed(), "{upto:?}: no rules were written");
@@ -4140,7 +4135,7 @@ mod tests {
 			// the folder of its copies
 			let title = String::from("Discard changes in .");
 			assert_eq!(sandbox.undoable(&folder), Ok(Some(title.clone())), "{upto:?}");
-			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)), "{upto:?}");
+			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)), "{upto:?}");
 			assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n", "{upto:?}");
 			let kept = fs::read_dir(folder.join(".git/gooey/undo")).expect("a folder");
 			assert_eq!(kept.count(), 2, "{upto:?}");
@@ -4158,7 +4153,7 @@ mod tests {
 		fs::write(folder.join("file"), b"2\n").expect("written");
 		let runner = Arc::clone(sandbox.runner());
 		let asked = smol::block_on(Repository::open(&folder, Arc::clone(&runner), &[]));
-		let Err(GitError::NamesPrograms(asked)) = asked else {
+		let Err(Failure::NamesPrograms(asked)) = asked else {
 			panic!("no question");
 		};
 		let allowed = vec![asked];
@@ -4179,7 +4174,7 @@ mod tests {
 		assert!(matches!(discarded, Ok(Done::Discarded(_))), "{discarded:?}");
 		assert_eq!(Sandbox::read(&folder, "file"), "1\n");
 		let undone = smol::block_on(repository.apply(Action::Undo(None)));
-		assert!(matches!(undone, Err(GitError::NamesPrograms(_))), "{undone:?}");
+		assert!(matches!(undone, Err(Failure::NamesPrograms(_))), "{undone:?}");
 		repository.allow(allowed.clone());
 		let undone = smol::block_on(repository.apply(Action::Undo(None)));
 		assert!(matches!(undone, Ok(Done::Undone(_))), "{undone:?}");
@@ -4193,7 +4188,7 @@ mod tests {
 			drop(alone);
 			discarding.join().expect("an answer")
 		});
-		assert!(matches!(refused, Err(GitError::NamesPrograms(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::NamesPrograms(_))), "{refused:?}");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -4212,7 +4207,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 				"{upto:?}"
 			);
 			assert!(!sandbox.is_armed(), "{upto:?}: no rules were written");
@@ -4263,7 +4258,7 @@ mod tests {
 				"saved meanwhile",
 				"{upto:?} {meanwhile}: {discarded:?}"
 			);
-			assert_eq!(discarded, Err(GitError::WrittenMeanwhile(PathBuf::from(written))), "{upto:?} {meanwhile}");
+			assert_eq!(discarded, Err(Failure::WrittenMeanwhile(PathBuf::from(written))), "{upto:?} {meanwhile}");
 			// the rules went before that, and nothing else did
 			assert_eq!(Sandbox::read(&folder, ".gitattributes"), "\n", "{upto:?} {meanwhile}");
 			assert_eq!(
@@ -4276,7 +4271,7 @@ mod tests {
 			let title = String::from("Discard changes in .");
 			let expected = match written {
 				"file" => Ok(Done::Undone(title)),
-				_ => Err(GitError::UndoStale(title)),
+				_ => Err(Failure::UndoStale(title)),
 			};
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), expected, "{upto:?} {meanwhile}");
 			assert_eq!(Sandbox::what_stands(&folder, written).trim_end(), "saved meanwhile", "{upto:?} {meanwhile}");
@@ -4331,7 +4326,7 @@ mod tests {
 			let discarded = sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit));
 			assert!(!sandbox.is_armed(), "{arrived}: no rules were written");
 			assert_eq!(Sandbox::read(&folder, arrived), "saved meanwhile\n", "{arrived}: {discarded:?}");
-			let refusal = Err(GitError::UntrackedInTheWay(PathBuf::from(arrived)));
+			let refusal = Err(Failure::UntrackedInTheWay(PathBuf::from(arrived)));
 			assert_eq!(discarded, refusal, "{arrived}");
 			// the rules went before that, and an undo takes them back without a hand on what git doesn't track
 			assert_eq!(Sandbox::read(&folder, ".gitattributes"), "\n", "{arrived}");
@@ -4378,10 +4373,7 @@ mod tests {
 		let discarded = sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit));
 		assert!(matches!(discarded, Ok(Done::Discarded(_))), "{discarded:?}");
 		sandbox.arm();
-		assert_eq!(
-			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UntrackedInTheWay(PathBuf::from("thing/new")))
-		);
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UntrackedInTheWay(PathBuf::from("thing/new"))));
 		assert!(!sandbox.is_armed(), "no rules were written");
 		assert_eq!(Sandbox::read(&folder, "thing/new"), "saved meanwhile\n");
 		// the rules are back, and with the file moved away the undo ends
@@ -4407,7 +4399,7 @@ mod tests {
 		let left = sandbox.snapshot(&folder);
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(sandbox.snapshot(&folder), left, "{undone:?}");
-		assert_eq!(undone, Err(GitError::UntrackedInTheWay(PathBuf::from("d/local"))));
+		assert_eq!(undone, Err(Failure::UntrackedInTheWay(PathBuf::from("d/local"))));
 	}
 
 	#[test]
@@ -4550,7 +4542,7 @@ mod tests {
 		// a link to another place is not the link that the undo gives back
 		symlink("unstaged", folder.join("link")).expect("a link");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UntrackedInTheWay(PathBuf::from("link"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UntrackedInTheWay(PathBuf::from("link"))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -4580,16 +4572,16 @@ mod tests {
 		let link = folder.join("link");
 		symlink(&outside, &link).expect("a link");
 		let written = replace(&link);
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		assert_eq!(fs::read(&outside).expect("readable"), b"outside\n");
 		assert_eq!(fs::read_link(&link).expect("a link"), outside);
 		let written = replace(&folder.join("gone"));
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		// a file that somebody gave a second name is theirs
 		fs::write(&outside, b"twice\n").expect("written");
 		let second = folder.join("second");
 		fs::hard_link(&outside, &second).expect("a second name");
-		assert_eq!(replace(&second), Err(GitError::HardLinked));
+		assert_eq!(replace(&second), Err(Failure::HardLinked));
 		assert_eq!(fs::read(&second).expect("readable"), b"twice\n");
 		// and nothing is left beside the files, whether the content went in or not
 		let names = fs::read_dir(&folder).expect("a folder");
@@ -4654,7 +4646,7 @@ mod tests {
 		assert_eq!(Sandbox::read(&folder, "file"), "exact\n");
 		assert_eq!(mine(), start);
 		// the file is another one by now, so the same write is refused, and it clears away only its own draft
-		let refused = GitError::WrittenMeanwhile(PathBuf::from("file"));
+		let refused = Failure::WrittenMeanwhile(PathBuf::from("file"));
 		assert_eq!(replace(), Err(refused));
 		assert_eq!(Sandbox::read(&folder, "file"), "exact\n");
 		assert_eq!(mine(), start);
@@ -4669,7 +4661,7 @@ mod tests {
 			let content = b"from the copy\n".to_vec();
 			smol::block_on(Repository::replace(&folder, Path::new(name), content, mode, seen))
 		};
-		let refused = |name: &str| Err(GitError::WrittenMeanwhile(PathBuf::from(name)));
+		let refused = |name: &str| Err(Failure::WrittenMeanwhile(PathBuf::from(name)));
 		// a file that somebody saved since, with as many bytes as before
 		fs::write(folder.join("saved"), b"as git wrote it\n").expect("written");
 		let seen = Glance::at(&folder.join("saved"));
@@ -4705,7 +4697,7 @@ mod tests {
 			None,
 			Glance::at(&folder.join("file")),
 		));
-		assert!(matches!(written, Err(GitError::FileUnwritable(_))), "{written:?}");
+		assert!(matches!(written, Err(Failure::FileUnwritable(_))), "{written:?}");
 		assert_eq!(fs::read(outside.join("file")).expect("readable"), b"outside\n");
 		// and the new file that would take its name is never made behind the link either
 		let names = fs::read_dir(&outside).expect("a folder");
@@ -4727,13 +4719,13 @@ mod tests {
 		let full = sandbox.root().join("full");
 		fs::write(&full, b"").expect("written");
 		let refused = sandbox.apply(&folder, Action::Undo(None));
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		fs::remove_file(&full).expect("removed");
 		// nothing tells the half of a file from what somebody typed, so the next try leaves it alone, and the
 		// bytes stay where the entry keeps them
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(Sandbox::read(&folder, "file"), "on", "{undone:?}");
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Discard changes in file"))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Discard changes in file"))));
 		let copy = folder.join(format!(".git/gooey/undo/{number:020}.copies/0"));
 		assert_eq!(fs::read(copy).expect("a copy"), b"on disk\n");
 	}
@@ -4753,7 +4745,7 @@ mod tests {
 		fs::write(sandbox.root().join("undoing"), b"").expect("written");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n", "{undone:?}");
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Discard changes in file"))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Discard changes in file"))));
 	}
 
 	impl Sandbox {
@@ -4834,7 +4826,7 @@ mod tests {
 				"{brought_back}: the test needs the edit to happen, and only once"
 			);
 			assert_eq!(Sandbox::read(&folder, "new"), "saved meanwhile\n", "{brought_back}: {undone:?}");
-			assert_eq!(undone, Err(GitError::UntrackedInTheWay(PathBuf::from("new"))), "{brought_back}");
+			assert_eq!(undone, Err(Failure::UntrackedInTheWay(PathBuf::from("new"))), "{brought_back}");
 		}
 	}
 
@@ -4850,7 +4842,7 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], upto)),
-				Err(GitError::CanNotBeSaved(PathBuf::from("inner"))),
+				Err(Failure::CanNotBeSaved(PathBuf::from("inner"))),
 				"{upto:?}"
 			);
 			assert_eq!(sandbox.snapshot(&folder), start, "{upto:?}");
@@ -4887,7 +4879,7 @@ mod tests {
 					assert_eq!(Sandbox::read(&folder, "file"), "1\n");
 					continue;
 				}
-				assert_eq!(discarded, Err(GitError::CanNotBeSaved(PathBuf::from("place"))), "{staged} {upto:?}");
+				assert_eq!(discarded, Err(Failure::CanNotBeSaved(PathBuf::from("place"))), "{staged} {upto:?}");
 				assert_eq!(sandbox.snapshot(&folder), start, "{staged} {upto:?}");
 			}
 		}
@@ -4957,7 +4949,7 @@ mod tests {
 			assert_eq!(Sandbox::read(&folder, "file"), "committed\n");
 			fs::write(&offline, b"").expect("written");
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert!(!folder.join("file").exists(), "git took the file away");
 			// the filter works again, and nobody touched anything in between
 			fs::remove_file(&offline).expect("removed");
@@ -5055,7 +5047,7 @@ mod tests {
 			mode(0o555);
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			mode(0o755);
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			if sandbox.snapshot(&folder) != start {
 				wrong.push((rules, Sandbox::read(&folder, "folder/page"), undone));
@@ -5123,7 +5115,7 @@ mod tests {
 		mode(0o555);
 		let refused = sandbox.apply(&folder, Action::Undo(None));
 		mode(0o755);
-		assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(
 			sandbox.text(&folder, &["status", "--porcelain"]),
 			" M .gitattributes",
@@ -5204,7 +5196,7 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(
 			sandbox.apply(&folder, Action::Undo(None)),
-			Err(GitError::UndoStale(String::from("Discard changes in both")))
+			Err(Failure::UndoStale(String::from("Discard changes in both")))
 		);
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -5237,7 +5229,7 @@ mod tests {
 		fs::write(folder.join("file"), b"nowhere else\n").expect("written");
 		let discarded = sandbox.apply(&folder, Sandbox::discard(&["File"], Upto::Commit));
 		assert_eq!(Sandbox::read(&folder, "file"), "nowhere else\n", "{discarded:?}");
-		assert!(matches!(discarded, Err(GitError::CanNotBeSaved(_))), "{discarded:?}");
+		assert!(matches!(discarded, Err(Failure::CanNotBeSaved(_))), "{discarded:?}");
 	}
 
 	#[test]
@@ -5328,7 +5320,7 @@ mod tests {
 			mode(0o555);
 			let refused = sandbox.apply(&folder, Action::Undo(None));
 			mode(0o755);
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			let between = fs::read(folder.join("folder/page")).expect("readable");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			let back = fs::read(folder.join("folder/page")).expect("readable");
@@ -5400,10 +5392,10 @@ mod tests {
 			let repository = sandbox.open(&folder);
 			let differing = smol::block_on(repository.differing_from(&[], &[]));
 			let differing = differing.map(|files| files.len());
-			assert_eq!(differing, Err(GitError::Unreadable(Unreadable::Diff)), "{line:?}");
+			assert_eq!(differing, Err(Failure::Unreadable(Unreadable::Diff)), "{line:?}");
 			// and a discard that can't tell what it would write leaves the file alone
 			let refused = sandbox.apply(&folder, Sandbox::discard(&["file"], Upto::Commit));
-			assert_eq!(refused, Err(GitError::Unreadable(Unreadable::Diff)), "{line:?}");
+			assert_eq!(refused, Err(Failure::Unreadable(Unreadable::Diff)), "{line:?}");
 			assert_eq!(Sandbox::read(&folder, "file"), "mine\n", "{line:?}");
 		}
 	}
@@ -5425,11 +5417,11 @@ mod tests {
 			let start = sandbox.snapshot(&folder);
 			fs::write(&offline, b"").expect("written");
 			let refused = sandbox.apply(&folder, Sandbox::discard(&["file"], upto));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert!(!folder.join("file").exists(), "git took the file away");
 			// an undo while the filter still fails writes nothing and keeps the entry
 			let refused = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(refused, Err(GitError::Refused(_))), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			fs::remove_file(&offline).expect("removed");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert_eq!(sandbox.snapshot(&folder), start, "{upto:?} {undone:?}");
@@ -5465,13 +5457,13 @@ mod tests {
 		sandbox.arm();
 		assert_eq!(
 			sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-			Err(GitError::WrittenMeanwhile(PathBuf::from("first")))
+			Err(Failure::WrittenMeanwhile(PathBuf::from("first")))
 		);
 		// the discard stopped at the first file that it saw, and the other one is as much somebody's work
 		fs::rename(folder.join("first"), sandbox.root().join("moved")).expect("moved");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(Sandbox::read(&folder, "second"), "saved meanwhile\n", "{undone:?}");
-		assert_eq!(undone, Err(GitError::UndoStale(String::from("Discard changes in ."))));
+		assert_eq!(undone, Err(Failure::UndoStale(String::from("Discard changes in ."))));
 	}
 
 	#[test]
@@ -5496,7 +5488,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("first"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("first"))),
 				"{meanwhile}"
 			);
 			fs::rename(folder.join("first"), sandbox.root().join("moved")).expect("moved");
@@ -5511,7 +5503,7 @@ mod tests {
 				assert_eq!(undone, Ok(Done::Undone(title)), "{meanwhile}");
 				assert_eq!(Sandbox::read(&folder, "first"), "2\n", "{meanwhile}");
 			} else {
-				assert_eq!(undone, Err(GitError::UndoStale(title)), "{meanwhile}");
+				assert_eq!(undone, Err(Failure::UndoStale(title)), "{meanwhile}");
 				assert_eq!(now, left, "{meanwhile}");
 			}
 		}
@@ -5529,7 +5521,7 @@ mod tests {
 		sandbox.arm();
 		assert_eq!(
 			sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-			Err(GitError::WrittenMeanwhile(PathBuf::from("file")))
+			Err(Failure::WrittenMeanwhile(PathBuf::from("file")))
 		);
 		fs::rename(folder.join("file"), sandbox.root().join("moved")).expect("moved");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Discard changes in ."))));
@@ -5552,7 +5544,7 @@ mod tests {
 		sandbox.arm();
 		assert_eq!(
 			sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-			Err(GitError::WrittenMeanwhile(PathBuf::from("d/file")))
+			Err(Failure::WrittenMeanwhile(PathBuf::from("d/file")))
 		);
 		assert_eq!(Sandbox::read(&folder, "d/file"), "2\n");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Discard changes in ."))));
@@ -5571,7 +5563,7 @@ mod tests {
 		sandbox.arm();
 		assert_eq!(
 			sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-			Err(GitError::WrittenMeanwhile(PathBuf::from("file")))
+			Err(Failure::WrittenMeanwhile(PathBuf::from("file")))
 		);
 		// the round that ran took the rules out of the index, which is the discard's own doing and nobody else's
 		assert_eq!(sandbox.staged(&folder, ".gitattributes"), b"\n");
@@ -5594,7 +5586,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], Upto::Commit)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 				"{unstaged_again}"
 			);
 			// the rules went before that, and an undo that put the index back would take out of it what no saved
@@ -5605,7 +5597,7 @@ mod tests {
 				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(title)));
 				assert_eq!(sandbox.snapshot(&folder), start);
 			} else {
-				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)));
+				assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)));
 				assert_eq!(String::from_utf8_lossy(&sandbox.staged(&folder, "file")), "staged meanwhile\n");
 				assert_eq!(Sandbox::read(&folder, ".gitattributes"), "\n");
 			}
@@ -5643,7 +5635,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], upto)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 				"{upto:?}"
 			);
 			// with the save moved away, nothing is left that an undo could write over
@@ -5740,7 +5732,7 @@ mod tests {
 			fs::write(folder.join("other"), b"changed\n").expect("written");
 			let start = sandbox.snapshot(&folder);
 			let inside = sandbox.snapshot(&repository);
-			assert_eq!(sandbox.apply(&folder, action), Err(GitError::CanNotBeSaved(PathBuf::from("was a file"))), "{case}");
+			assert_eq!(sandbox.apply(&folder, action), Err(Failure::CanNotBeSaved(PathBuf::from("was a file"))), "{case}");
 			assert!(repository.join(".git").is_dir(), "{case}: the repository is gone");
 			assert_eq!(sandbox.snapshot(&repository), inside, "{case}");
 			assert_eq!(sandbox.snapshot(&folder), start, "{case}");
@@ -5881,7 +5873,7 @@ mod tests {
 				};
 				assert_eq!(Sandbox::read(&folder, "file"), on_disk, "{said}");
 				assert_eq!(String::from_utf8_lossy(&sandbox.staged(&folder, "file")), in_the_index, "{said}");
-				assert_eq!(discarded, Err(GitError::ChangedSince), "{said}");
+				assert_eq!(discarded, Err(Failure::ChangedSince), "{said}");
 				// a discard that threw nothing away leaves nothing to undo and nothing that is kept for it
 				assert_eq!(sandbox.undoable(&folder), Ok(None), "{said}");
 				assert_eq!(sandbox.text(&folder, &["for-each-ref", "refs/gooey"]), "", "{said}");
@@ -5924,7 +5916,7 @@ mod tests {
 			let undone = sandbox.apply(&folder, Action::Undo(None));
 			assert!(sandbox.looks() > look, "{look}: the test needs the save");
 			assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n", "{look}: {undone:?}");
-			assert_eq!(undone, Err(GitError::WrittenMeanwhile(PathBuf::from("file"))), "{look}");
+			assert_eq!(undone, Err(Failure::WrittenMeanwhile(PathBuf::from("file"))), "{look}");
 			// the entry is still the one place that holds what the file held, and gives it back once the save is
 			// out of the way
 			fs::write(folder.join("file"), b"1\n").expect("written");
@@ -5948,7 +5940,7 @@ mod tests {
 		let discarded = sandbox.apply(&folder, Sandbox::discard(&["file"], Upto::Index));
 		assert!(sandbox.looks() > 1, "the test needs the save");
 		assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n", "{discarded:?}");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
 
@@ -5977,7 +5969,7 @@ mod tests {
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(!armed.exists(), "the test needs the file to appear");
 		assert_eq!(Sandbox::read(&folder, "a"), "saved meanwhile\n", "{undone:?}");
-		assert_eq!(undone, Err(GitError::WrittenMeanwhile(PathBuf::from("a"))));
+		assert_eq!(undone, Err(Failure::WrittenMeanwhile(PathBuf::from("a"))));
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Check out other"))));
 		// and once that file is out of the way, the same undo gives everything back
 		fs::remove_file(folder.join("a")).expect("removed");
@@ -6041,7 +6033,7 @@ mod tests {
 				let said = format!("{upto:?} {meanwhile}");
 				assert_eq!(
 					sandbox.apply(&folder, Sandbox::discard(&["."], upto)),
-					Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+					Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 					"{said}"
 				);
 				assert!(!sandbox.is_armed(), "{said}: no rules were written");
@@ -6058,7 +6050,7 @@ mod tests {
 					in_the_index,
 					"{said}: {undone:?}"
 				);
-				assert_eq!(undone, Err(GitError::UndoStale(String::from("Discard changes in ."))), "{said}");
+				assert_eq!(undone, Err(Failure::UndoStale(String::from("Discard changes in ."))), "{said}");
 			}
 		}
 	}
@@ -6100,7 +6092,7 @@ mod tests {
 		let mode = || fs::metadata(&private).expect("there").permissions().mode() & 0o777;
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(mode(), 0o600, "{undone:?}");
-		assert_eq!(undone, Err(GitError::HardLinked));
+		assert_eq!(undone, Err(Failure::HardLinked));
 		// and the entry is there for when the second name is gone
 		fs::remove_file(&private).expect("removed");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::Undone(String::from("Discard changes in file"))));
@@ -6195,7 +6187,7 @@ mod tests {
 			sandbox.arm();
 			assert_eq!(
 				sandbox.apply(&folder, Sandbox::discard(&["."], upto)),
-				Err(GitError::WrittenMeanwhile(PathBuf::from("file"))),
+				Err(Failure::WrittenMeanwhile(PathBuf::from("file"))),
 				"{upto:?}"
 			);
 			fs::rename(folder.join("file"), sandbox.root().join("aside")).expect("moved");
@@ -6236,7 +6228,7 @@ mod tests {
 			};
 			assert_eq!(Sandbox::read(&folder, "file"), on_disk, "{meanwhile}: {discarded:?}");
 			assert_eq!(String::from_utf8_lossy(&sandbox.staged(&folder, "file")), in_the_index, "{meanwhile}: {discarded:?}");
-			assert_eq!(discarded, Err(GitError::ChangedSince), "{meanwhile}");
+			assert_eq!(discarded, Err(Failure::ChangedSince), "{meanwhile}");
 			assert_eq!(Sandbox::what_stands(&folder, "link"), "elsewhere");
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{meanwhile}");
 		}
@@ -6258,7 +6250,7 @@ mod tests {
 		assert!(sandbox.looks() > 1, "the test needs the file to appear");
 		assert_eq!(Sandbox::read(&folder, "gone"), "made meanwhile\n", "{discarded:?}");
 		assert_eq!(Sandbox::read(&folder, "file"), "2\n");
-		assert_eq!(discarded, Err(GitError::ChangedSince));
+		assert_eq!(discarded, Err(Failure::ChangedSince));
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
 
@@ -6300,7 +6292,7 @@ mod tests {
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert!(sandbox.looks() > 2, "the test needs the save");
 		assert_eq!(Sandbox::read(&folder, "file"), "saved meanwhile\n", "{undone:?}");
-		assert_eq!(undone, Err(GitError::WrittenMeanwhile(PathBuf::from("file"))));
+		assert_eq!(undone, Err(Failure::WrittenMeanwhile(PathBuf::from("file"))));
 		// the rules are back, and the entry is still the one place that holds what the file held
 		assert_eq!(Sandbox::read(&folder, ".gitattributes"), "# mine\n");
 		fs::write(folder.join("file"), b"1\n").expect("written");
@@ -6394,7 +6386,7 @@ mod tests {
 			let typed = || fs::read_to_string(folder.join("page")).expect("readable");
 			assert_eq!(typed(), "typed since\n", "nothing was typed meanwhile");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert!(matches!(undone, Err(GitError::UndoStale(_))), "{label}: {undone:?}");
+			assert!(matches!(undone, Err(Failure::UndoStale(_))), "{label}: {undone:?}");
 			assert_eq!(typed(), "typed since\n", "{label}");
 		}
 	}

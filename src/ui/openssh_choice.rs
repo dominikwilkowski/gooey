@@ -5,8 +5,9 @@ use {
 	},
 	crate::{
 		command::{BinaryError, OpenSshVersion, Runner},
-		git::{GitError, OwnPrograms, Signing},
+		git::{OwnPrograms, Signing},
 		settings::Settings,
+		vcs::Failure,
 	},
 	gpui::{
 		AppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled, Task, WeakEntity, Window, div,
@@ -121,7 +122,7 @@ impl OpenSshChoice {
 			signing.runner.use_openssh(Some(chosen)).map_err(|error| {
 				// the app would go on with the new one, which git was never told of
 				signing.runner.use_openssh(before).ok();
-				GitError::FileUnwritable(error.kind()).to_string()
+				Failure::FileUnwritable(error.kind()).to_string()
 			})
 		});
 		self.choosing = Some(cx.spawn(async move |this, cx| {

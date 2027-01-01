@@ -1,5 +1,5 @@
 use {
-	super::GitError,
+	super::Failure,
 	std::{
 		ffi::OsString,
 		fs::{self, DirBuilder, OpenOptions, Permissions},
@@ -41,39 +41,39 @@ impl WholeFile {
 	}
 
 	/// what the file holds, and nothing where there is no file
-	pub fn read(&self) -> Result<Option<Vec<u8>>, GitError> {
+	pub fn read(&self) -> Result<Option<Vec<u8>>, Failure> {
 		// a setting can name anything as this file, and a pipe or a device would never end
 		match fs::metadata(&self.file) {
-			Ok(metadata) if !metadata.is_file() => Err(GitError::FileUnreadable(ErrorKind::InvalidInput)),
-			Ok(metadata) if metadata.len() > Self::LARGEST => Err(GitError::TooLargeToShow),
-			Ok(_) => fs::read(&self.file).map(Some).map_err(GitError::unreadable),
+			Ok(metadata) if !metadata.is_file() => Err(Failure::FileUnreadable(ErrorKind::InvalidInput)),
+			Ok(metadata) if metadata.len() > Self::LARGEST => Err(Failure::TooLargeToShow),
+			Ok(_) => fs::read(&self.file).map(Some).map_err(Failure::unreadable),
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-			Err(error) => Err(GitError::unreadable(error)),
+			Err(error) => Err(Failure::unreadable(error)),
 		}
 	}
 
 	/// makes the folder of the file where it is missing, for my eyes only
-	pub fn make_folder(&self) -> Result<(), GitError> {
+	pub fn make_folder(&self) -> Result<(), Failure> {
 		let Some(folder) = self.file.parent() else {
 			return Ok(());
 		};
 		let made = DirBuilder::new().recursive(true).mode(0o700).create(folder);
-		made.map_err(GitError::unwritable)
+		made.map_err(Failure::unwritable)
 	}
 
 	/// writes new content beside the file, where nothing reads it until it is swapped in
-	pub fn draft(&self, content: &[u8]) -> Result<Draft, GitError> {
+	pub fn draft(&self, content: &[u8]) -> Result<Draft, Failure> {
 		// a link is written through to the file it stands for, which would otherwise keep the old lines
 		let (file, mode) = match fs::canonicalize(&self.file) {
 			Ok(real) => {
-				let mode = fs::metadata(&real).map_err(GitError::unwritable)?.permissions().mode();
+				let mode = fs::metadata(&real).map_err(Failure::unwritable)?.permissions().mode();
 				(real, mode)
 			}
 			// a link that leads nowhere is no new file, and is never replaced by one
 			Err(error) if error.kind() == ErrorKind::NotFound && !self.file.is_symlink() => {
 				(self.file.clone(), Self::MINE_ALONE)
 			}
-			Err(error) => return Err(GitError::unwritable(error)),
+			Err(error) => return Err(Failure::unwritable(error)),
 		};
 		let mode = match self.is_mine_alone {
 			true => Self::MINE_ALONE,
@@ -86,28 +86,28 @@ impl WholeFile {
 		// what a crash left there is in the way, and a link in its place is removed and never followed
 		match fs::remove_file(&unfinished) {
 			Err(error) if error.kind() != ErrorKind::NotFound => {
-				return Err(GitError::unwritable(error));
+				return Err(Failure::unwritable(error));
 			}
 			_ => {}
 		}
 		let mut written =
-			OpenOptions::new().write(true).create_new(true).mode(mode).open(&unfinished).map_err(GitError::unwritable)?;
+			OpenOptions::new().write(true).create_new(true).mode(mode).open(&unfinished).map_err(Failure::unwritable)?;
 		// from here on the draft goes with whatever fails
 		let draft = Draft { whole: self.clone(), file, unfinished };
 		// the mode a file is made with goes through the mask of the app, and the old mode must come out whole
-		written.set_permissions(Permissions::from_mode(mode)).map_err(GitError::unwritable)?;
-		written.write_all(content).map_err(GitError::unwritable)?;
-		written.sync_all().map_err(GitError::unwritable)?;
+		written.set_permissions(Permissions::from_mode(mode)).map_err(Failure::unwritable)?;
+		written.write_all(content).map_err(Failure::unwritable)?;
+		written.sync_all().map_err(Failure::unwritable)?;
 		Ok(draft)
 	}
 
 	/// takes the file away, only while it still holds what was read
-	pub fn remove(&self, is_as_read: impl FnOnce(Option<&[u8]>) -> bool) -> Result<(), GitError> {
+	pub fn remove(&self, is_as_read: impl FnOnce(Option<&[u8]>) -> bool) -> Result<(), Failure> {
 		if !is_as_read(self.read()?.as_deref()) {
-			return Err(GitError::FileChangedSince(self.file.clone()));
+			return Err(Failure::FileChangedSince(self.file.clone()));
 		}
 		match fs::remove_file(&self.file) {
-			Err(error) if error.kind() != ErrorKind::NotFound => Err(GitError::FileUnwritable(error.kind())),
+			Err(error) if error.kind() != ErrorKind::NotFound => Err(Failure::FileUnwritable(error.kind())),
 			_ => Ok(()),
 		}
 	}
@@ -132,11 +132,11 @@ impl Draft {
 	/// made from
 	/// what an editor, a terminal or another program saved since the file was read is in no other place, and the
 	/// new file would take it away
-	pub fn swap(self, is_as_read: impl FnOnce(Option<&[u8]>) -> bool) -> Result<(), GitError> {
+	pub fn swap(self, is_as_read: impl FnOnce(Option<&[u8]>) -> bool) -> Result<(), Failure> {
 		if !is_as_read(self.whole.read()?.as_deref()) {
-			return Err(GitError::FileChangedSince(self.whole.file.clone()));
+			return Err(Failure::FileChangedSince(self.whole.file.clone()));
 		}
-		fs::rename(&self.unfinished, &self.file).map_err(GitError::unwritable)
+		fs::rename(&self.unfinished, &self.file).map_err(Failure::unwritable)
 	}
 }
 
@@ -151,7 +151,7 @@ impl Drop for Draft {
 mod tests {
 	use {
 		super::WholeFile,
-		crate::{git::GitError, sandbox::Sandbox},
+		crate::{git::Failure, sandbox::Sandbox},
 		std::{
 			fs::{self, Permissions},
 			io::ErrorKind,
@@ -168,7 +168,7 @@ mod tests {
 		fs::write(file.file(), b"").expect("written");
 		assert_eq!(file.read(), Ok(Some(Vec::new())));
 		let folder = WholeFile::new(sandbox.root().to_path_buf());
-		assert_eq!(folder.read(), Err(GitError::FileUnreadable(ErrorKind::InvalidInput)));
+		assert_eq!(folder.read(), Err(Failure::FileUnreadable(ErrorKind::InvalidInput)));
 	}
 
 	#[test]
@@ -211,10 +211,10 @@ mod tests {
 		fs::write(file.file(), b"old\n").expect("written");
 		let draft = file.draft(b"new\n").expect("a draft");
 		fs::write(file.file(), b"saved in an editor\n").expect("written");
-		assert_eq!(draft.swap(|read| read == Some(b"old\n")), Err(GitError::FileChangedSince(file.file().to_path_buf())));
+		assert_eq!(draft.swap(|read| read == Some(b"old\n")), Err(Failure::FileChangedSince(file.file().to_path_buf())));
 		assert_eq!(file.read(), Ok(Some(b"saved in an editor\n".to_vec())));
 		assert_eq!(Sandbox::names_in(sandbox.root()).len(), 3, "home, log, config");
-		assert_eq!(file.remove(|read| read == Some(b"old\n")), Err(GitError::FileChangedSince(file.file().to_path_buf())));
+		assert_eq!(file.remove(|read| read == Some(b"old\n")), Err(Failure::FileChangedSince(file.file().to_path_buf())));
 		assert!(file.file().exists());
 		file.remove(|read| read == Some(b"saved in an editor\n")).expect("removed");
 		assert_eq!(file.read(), Ok(None));
@@ -239,7 +239,7 @@ mod tests {
 		let dangling = sandbox.root().join("dangling");
 		symlink(sandbox.root().join("not there"), &dangling).expect("a link");
 		let refused = WholeFile::new(dangling.clone()).draft(b"new\n");
-		assert_eq!(refused.map(|_| ()), Err(GitError::FileUnwritable(ErrorKind::NotFound)));
+		assert_eq!(refused.map(|_| ()), Err(Failure::FileUnwritable(ErrorKind::NotFound)));
 		assert!(fs::symlink_metadata(&dangling).expect("there").is_symlink());
 		assert!(!sandbox.root().join("not there").exists());
 	}

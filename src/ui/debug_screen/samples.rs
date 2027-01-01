@@ -2,14 +2,17 @@ use {
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, RunError},
 		git::{
-			Action, Allowed, AtStake, Done, FetchFrom, GitError, GoesWithRemote, Hooks, HostName, InProgress, Lands,
-			LastCommit, LoginFailure, MergeCommit, NamedProgram, NewBranch, NewPattern, NewTag, NewWorktree, News,
-			OfferedKey, Operation, Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch,
-			SignOff, Stash, StashedFile, Stopped, TreeBranch, Undoable, Unreadable, Upto, Worktree,
+			Action, Allowed, AtStake, Done, FetchFrom, GoesWithRemote, Hooks, HostName, InProgress, Lands, LastCommit,
+			LoginFailure, MergeCommit, NamedProgram, NewBranch, NewPattern, NewTag, NewWorktree, News, OfferedKey, Operation,
+			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
+			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
 		},
 		undo::JournalError,
 		update::UpdateError,
-		vcs::{Change, Commit, Conflict, FileDiff, FileState, FileStatus, Head, LineId, Place, RemoteBranch, Status},
+		vcs::{
+			Change, Commit, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, RemoteBranch, Status,
+			Unreadable,
+		},
 	},
 	std::{
 		collections::BTreeSet,
@@ -61,27 +64,27 @@ impl Samples {
 		PathBuf::from(name)
 	}
 
-	pub fn refused(words: &str) -> GitError {
-		GitError::Refused(Self::outcome(words))
+	pub fn refused(words: &str) -> Failure {
+		Failure::Refused(Self::outcome(words))
 	}
 
 	pub fn outcome(words: &str) -> Outcome {
 		Outcome { exit: Some(1), output: Vec::new(), errors: Vec::from(words), logged: Ok(()) }
 	}
 
-	pub fn rejected() -> GitError {
+	pub fn rejected() -> Failure {
 		Self::refused(
 			"To github.com:somebody/something.git\n ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs to 'github.com:somebody/something.git'\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart.\n",
 		)
 	}
 
-	pub fn not_signed() -> GitError {
+	pub fn not_signed() -> Failure {
 		Self::refused(
 			"error: gpg failed to sign the data:\ngpg: signing failed: Inappropriate ioctl for device\nfatal: failed to write commit object\n",
 		)
 	}
 
-	pub fn login_failure() -> GitError {
+	pub fn login_failure() -> Failure {
 		let keys = [("id_ed25519", Some("ssh-ed25519")), ("id_old", None)];
 		let keys = keys.map(|(file, kind)| OfferedKey {
 			file: Self::path("/Users/somebody/.ssh").join(file),
@@ -89,7 +92,7 @@ impl Samples {
 		});
 		let failure =
 			LoginFailure::Refused { host: String::from("github.com"), keys: Some(Vec::from(keys)), is_kind: false };
-		GitError::LoginFailed {
+		Failure::LoginFailed {
 			failure,
 			refusal: Box::new(Self::refused(
 				"git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n",
@@ -97,7 +100,7 @@ impl Samples {
 		}
 	}
 
-	fn boxed() -> Box<GitError> {
+	fn boxed() -> Box<Failure> {
 		Box::new(Self::refused("fatal: something went wrong that Git has words for\n"))
 	}
 
@@ -111,17 +114,17 @@ impl Samples {
 		Allowed { folder: Self::path("/Users/somebody/project"), programs: vec![program] }
 	}
 
-	pub fn errors() -> Vec<GitError> {
+	pub fn errors() -> Vec<Failure> {
 		let host = Self::host;
 		let path = || Self::path("src/main.rs");
 		samples! {
-			GitError::Run(_) => [
-				GitError::Run(RunError::Log(LogError::Write(ErrorKind::StorageFull))),
-				GitError::Run(RunError::Start(ErrorKind::NotFound)),
-				GitError::Run(RunError::NotForThisMac),
-				GitError::Run(RunError::Interrupted(ErrorKind::BrokenPipe)),
+			Failure::Run(_) => [
+				Failure::Run(RunError::Log(LogError::Write(ErrorKind::StorageFull))),
+				Failure::Run(RunError::Start(ErrorKind::NotFound)),
+				Failure::Run(RunError::NotForThisMac),
+				Failure::Run(RunError::Interrupted(ErrorKind::BrokenPipe)),
 			],
-			GitError::Refused(_) => [
+			Failure::Refused(_) => [
 				Self::refused("fatal: something went wrong that Git has words for\n"),
 				Self::rejected(),
 				Self::not_signed(),
@@ -130,150 +133,150 @@ impl Samples {
 				Self::refused(&"remote: a very long answer that goes on and on\n".repeat(200)),
 				Self::refused(""),
 			],
-			GitError::Warned(_) => [GitError::Warned(Self::outcome("warning: it worked, but look at this\n"))],
-			GitError::Unlogged(_) => [GitError::Unlogged(LogError::Write(ErrorKind::PermissionDenied))],
-			GitError::Unreadable(_) => [GitError::Unreadable(Unreadable::Status), GitError::Unreadable(Unreadable::Diff)],
-			GitError::TooLargeToShow => [GitError::TooLargeToShow],
-			GitError::FileUnreadable(_) => [GitError::FileUnreadable(ErrorKind::PermissionDenied)],
-			GitError::WorkingTreeElsewhere => [GitError::WorkingTreeElsewhere],
-			GitError::NamesPrograms(_) => [GitError::NamesPrograms(Self::allowed())],
-			GitError::Invocation(_) => [GitError::Invocation(InvocationError::OperandLooksLikeOption)],
-			GitError::Journal(_) => [
-				GitError::Journal(JournalError::Damaged),
-				GitError::Journal(JournalError::Linked),
-				GitError::Journal(JournalError::Write(ErrorKind::StorageFull)),
+			Failure::Warned(_) => [Failure::Warned(Self::outcome("warning: it worked, but look at this\n"))],
+			Failure::Unlogged(_) => [Failure::Unlogged(LogError::Write(ErrorKind::PermissionDenied))],
+			Failure::Unreadable(_) => [Failure::Unreadable(Unreadable::Status), Failure::Unreadable(Unreadable::Diff)],
+			Failure::TooLargeToShow => [Failure::TooLargeToShow],
+			Failure::FileUnreadable(_) => [Failure::FileUnreadable(ErrorKind::PermissionDenied)],
+			Failure::WorkingTreeElsewhere => [Failure::WorkingTreeElsewhere],
+			Failure::NamesPrograms(_) => [Failure::NamesPrograms(Self::allowed())],
+			Failure::Invocation(_) => [Failure::Invocation(InvocationError::OperandLooksLikeOption)],
+			Failure::Journal(_) => [
+				Failure::Journal(JournalError::Damaged),
+				Failure::Journal(JournalError::Linked),
+				Failure::Journal(JournalError::Write(ErrorKind::StorageFull)),
 			],
-			GitError::ChangedSince => [GitError::ChangedSince],
-			GitError::OnlyAsAWhole => [GitError::OnlyAsAWhole],
-			GitError::Inseparable => [GitError::Inseparable],
-			GitError::UndoStale(_) => [GitError::UndoStale(String::from("Commit"))],
-			GitError::RemovalNotLogged(_) => [GitError::RemovalNotLogged(String::from("Commit"))],
-			GitError::CopiesKept { .. } => [GitError::CopiesKept {
+			Failure::ChangedSince => [Failure::ChangedSince],
+			Failure::OnlyAsAWhole => [Failure::OnlyAsAWhole],
+			Failure::Inseparable => [Failure::Inseparable],
+			Failure::UndoStale(_) => [Failure::UndoStale(String::from("Commit"))],
+			Failure::RemovalNotLogged(_) => [Failure::RemovalNotLogged(String::from("Commit"))],
+			Failure::CopiesKept { .. } => [Failure::CopiesKept {
 				refusal: Self::boxed(),
 				files: vec![path()],
 				copies: vec![Self::path("main.rs 1")],
 				folder: Self::path("/Users/somebody/project/.git/gooey/copies"),
 			}],
-			GitError::LinkReplaced { .. } => [GitError::LinkReplaced {
+			Failure::LinkReplaced { .. } => [Failure::LinkReplaced {
 				refusal: Self::boxed(),
 				path: path(),
 				target: Self::path("../elsewhere/main.rs"),
 			}],
-			GitError::UndoneInPart { .. } => [GitError::UndoneInPart {
+			Failure::UndoneInPart { .. } => [Failure::UndoneInPart {
 				title: String::from("Discard 2 Files"),
 				left_out: vec![(Vec::from(b"src/main.rs"), String::from("it changed since"))],
 			}],
-			GitError::UndoneUpTo { .. } => [GitError::UndoneUpTo {
+			Failure::UndoneUpTo { .. } => [Failure::UndoneUpTo {
 				actions: 2,
 				last: String::from("Commit"),
 				here_only: false,
 				refusal: Self::boxed(),
 			}],
-			GitError::HookFailedAfterwards(_) => [GitError::HookFailedAfterwards(Self::boxed())],
-			GitError::AbortedInPart(_) => [GitError::AbortedInPart(Self::boxed())],
-			GitError::UndoInterrupted(_) => [GitError::UndoInterrupted(String::from("Merge topic"))],
-			GitError::OperationInProgress => [GitError::OperationInProgress],
-			GitError::NotTheLastAction => [GitError::NotTheLastAction],
-			GitError::NotRecorded(_) => [GitError::NotRecorded(Self::boxed())],
-			GitError::Stopped => [GitError::Stopped],
-			GitError::NowhereToPush => [GitError::NowhereToPush],
-			GitError::OnlyOnThisBranch(_) => [GitError::OnlyOnThisBranch("topic".into())],
-			GitError::NoSuchCommit => [GitError::NoSuchCommit],
-			GitError::NothingToSaveIn => [GitError::NothingToSaveIn],
-			GitError::UntrackedInTheWay(_) => [GitError::UntrackedInTheWay(path())],
-			GitError::CanNotBeSaved(_) => [GitError::CanNotBeSaved(path())],
-			GitError::FileUnwritable(_) => [GitError::FileUnwritable(ErrorKind::ReadOnlyFilesystem)],
-			GitError::NotATagName => [GitError::NotATagName],
-			GitError::NoSuchReference => [GitError::NoSuchReference],
-			GitError::PointerReference => [GitError::PointerReference],
-			GitError::CheckedOutInAnotherSpelling => [GitError::CheckedOutInAnotherSpelling],
-			GitError::NameTaken => [GitError::NameTaken],
-			GitError::NotABranchName => [GitError::NotABranchName],
-			GitError::NoOneBranchToPull => [GitError::NoOneBranchToPull],
-			GitError::IgnoredInTheWay(_) => [GitError::IgnoredInTheWay(path())],
-			GitError::StagedInTheWay(_) => [GitError::StagedInTheWay(path())],
-			GitError::ChangedInTheWay(_) => [GitError::ChangedInTheWay(path())],
-			GitError::HiddenInTheWay(_) => [GitError::HiddenInTheWay(path())],
-			GitError::LoginFailed { .. } => [Self::login_failure()],
-			GitError::WroteOver { .. } => [GitError::WroteOver { refusal: Self::boxed(), files: vec![path()] }],
-			GitError::ConflictWithStaged => [GitError::ConflictWithStaged],
-			GitError::HardLinked => [GitError::HardLinked],
-			GitError::WrittenMeanwhile(_) => [GitError::WrittenMeanwhile(path())],
-			GitError::SavedMeanwhile(_) => [GitError::SavedMeanwhile(path())],
-			GitError::MovedMeanwhile => [GitError::MovedMeanwhile],
-			GitError::NotStarted => [GitError::NotStarted],
-			GitError::NotAsked(_) => [GitError::NotAsked("Merge")],
-			GitError::NoSuchStash => [GitError::NoSuchStash],
-			GitError::NoLongerInProgress => [GitError::NoLongerInProgress],
-			GitError::NotAPattern => [GitError::NotAPattern],
-			GitError::NoPlainPatternFile => [GitError::NoPlainPatternFile],
-			GitError::PatternFileTooLarge => [GitError::PatternFileTooLarge],
-			GitError::PatternFileChanged => [GitError::PatternFileChanged],
-			GitError::PatternsNotCheckedOut => [GitError::PatternsNotCheckedOut],
-			GitError::InConflict => [GitError::InConflict],
-			GitError::RebaseStopped(_) => [GitError::RebaseStopped(Self::boxed())],
-			GitError::LeftWhileStopped => [GitError::LeftWhileStopped],
-			GitError::RemoteBranchUnknown => [GitError::RemoteBranchUnknown],
-			GitError::NotAsShown => [GitError::NotAsShown],
-			GitError::PartOfTheHistory => [GitError::PartOfTheHistory],
-			GitError::Grafted => [GitError::Grafted],
-			GitError::AmendsAnother => [GitError::AmendsAnother],
-			GitError::RebasesAnother => [GitError::RebasesAnother],
-			GitError::ResetsAnother => [GitError::ResetsAnother],
-			GitError::NameTakenThere => [GitError::NameTakenThere],
-			GitError::OneFileThere => [GitError::OneFileThere],
-			GitError::StillFollowsTheOldName(_) => [GitError::StillFollowsTheOldName(Self::boxed())],
-			GitError::NoOpenSsh(_) => [GitError::NoOpenSsh(ErrorKind::NotFound)],
-			GitError::Gpg(_) => [GitError::Gpg(BinaryError::Hangs)],
-			GitError::SettingsChangedSince => [GitError::SettingsChangedSince],
-			GitError::DecidedElsewhere(_) => [GitError::DecidedElsewhere(String::from("user.signingKey"))],
-			GitError::NoSuchSigner => [GitError::NoSuchSigner],
-			GitError::NotAPrincipal => [GitError::NotAPrincipal],
-			GitError::NotAPublicKey => [GitError::NotAPublicKey],
-			GitError::FileChangedSince(_) => [GitError::FileChangedSince(path())],
-			GitError::NotAHost => [GitError::NotAHost],
-			GitError::HostHasAKey { .. } => {
-				host().map(|host| GitError::HostHasAKey { host, keys: vec![String::from("~/.ssh/id_ed25519")] })
+			Failure::HookFailedAfterwards(_) => [Failure::HookFailedAfterwards(Self::boxed())],
+			Failure::AbortedInPart(_) => [Failure::AbortedInPart(Self::boxed())],
+			Failure::UndoInterrupted(_) => [Failure::UndoInterrupted(String::from("Merge topic"))],
+			Failure::OperationInProgress => [Failure::OperationInProgress],
+			Failure::NotTheLastAction => [Failure::NotTheLastAction],
+			Failure::NotRecorded(_) => [Failure::NotRecorded(Self::boxed())],
+			Failure::Stopped => [Failure::Stopped],
+			Failure::NowhereToPush => [Failure::NowhereToPush],
+			Failure::OnlyOnThisBranch(_) => [Failure::OnlyOnThisBranch("topic".into())],
+			Failure::NoSuchCommit => [Failure::NoSuchCommit],
+			Failure::NothingToSaveIn => [Failure::NothingToSaveIn],
+			Failure::UntrackedInTheWay(_) => [Failure::UntrackedInTheWay(path())],
+			Failure::CanNotBeSaved(_) => [Failure::CanNotBeSaved(path())],
+			Failure::FileUnwritable(_) => [Failure::FileUnwritable(ErrorKind::ReadOnlyFilesystem)],
+			Failure::NotATagName => [Failure::NotATagName],
+			Failure::NoSuchReference => [Failure::NoSuchReference],
+			Failure::PointerReference => [Failure::PointerReference],
+			Failure::CheckedOutInAnotherSpelling => [Failure::CheckedOutInAnotherSpelling],
+			Failure::NameTaken => [Failure::NameTaken],
+			Failure::NotABranchName => [Failure::NotABranchName],
+			Failure::NoOneBranchToPull => [Failure::NoOneBranchToPull],
+			Failure::IgnoredInTheWay(_) => [Failure::IgnoredInTheWay(path())],
+			Failure::StagedInTheWay(_) => [Failure::StagedInTheWay(path())],
+			Failure::ChangedInTheWay(_) => [Failure::ChangedInTheWay(path())],
+			Failure::HiddenInTheWay(_) => [Failure::HiddenInTheWay(path())],
+			Failure::LoginFailed { .. } => [Self::login_failure()],
+			Failure::WroteOver { .. } => [Failure::WroteOver { refusal: Self::boxed(), files: vec![path()] }],
+			Failure::ConflictWithStaged => [Failure::ConflictWithStaged],
+			Failure::HardLinked => [Failure::HardLinked],
+			Failure::WrittenMeanwhile(_) => [Failure::WrittenMeanwhile(path())],
+			Failure::SavedMeanwhile(_) => [Failure::SavedMeanwhile(path())],
+			Failure::MovedMeanwhile => [Failure::MovedMeanwhile],
+			Failure::NotStarted => [Failure::NotStarted],
+			Failure::NotAsked(_) => [Failure::NotAsked("Merge")],
+			Failure::NoSuchStash => [Failure::NoSuchStash],
+			Failure::NoLongerInProgress => [Failure::NoLongerInProgress],
+			Failure::NotAPattern => [Failure::NotAPattern],
+			Failure::NoPlainPatternFile => [Failure::NoPlainPatternFile],
+			Failure::PatternFileTooLarge => [Failure::PatternFileTooLarge],
+			Failure::PatternFileChanged => [Failure::PatternFileChanged],
+			Failure::PatternsNotCheckedOut => [Failure::PatternsNotCheckedOut],
+			Failure::InConflict => [Failure::InConflict],
+			Failure::RebaseStopped(_) => [Failure::RebaseStopped(Self::boxed())],
+			Failure::LeftWhileStopped => [Failure::LeftWhileStopped],
+			Failure::RemoteBranchUnknown => [Failure::RemoteBranchUnknown],
+			Failure::NotAsShown => [Failure::NotAsShown],
+			Failure::PartOfTheHistory => [Failure::PartOfTheHistory],
+			Failure::Grafted => [Failure::Grafted],
+			Failure::AmendsAnother => [Failure::AmendsAnother],
+			Failure::RebasesAnother => [Failure::RebasesAnother],
+			Failure::ResetsAnother => [Failure::ResetsAnother],
+			Failure::NameTakenThere => [Failure::NameTakenThere],
+			Failure::OneFileThere => [Failure::OneFileThere],
+			Failure::StillFollowsTheOldName(_) => [Failure::StillFollowsTheOldName(Self::boxed())],
+			Failure::NoOpenSsh(_) => [Failure::NoOpenSsh(ErrorKind::NotFound)],
+			Failure::Gpg(_) => [Failure::Gpg(BinaryError::Hangs)],
+			Failure::SettingsChangedSince => [Failure::SettingsChangedSince],
+			Failure::DecidedElsewhere(_) => [Failure::DecidedElsewhere(String::from("user.signingKey"))],
+			Failure::NoSuchSigner => [Failure::NoSuchSigner],
+			Failure::NotAPrincipal => [Failure::NotAPrincipal],
+			Failure::NotAPublicKey => [Failure::NotAPublicKey],
+			Failure::FileChangedSince(_) => [Failure::FileChangedSince(path())],
+			Failure::NotAHost => [Failure::NotAHost],
+			Failure::HostHasAKey { .. } => {
+				host().map(|host| Failure::HostHasAKey { host, keys: vec![String::from("~/.ssh/id_ed25519")] })
 			},
-			GitError::HostTriesOthers { .. } => host().map(|host| GitError::HostTriesOthers {
+			Failure::HostTriesOthers { .. } => host().map(|host| Failure::HostTriesOthers {
 				host,
 				file: Self::path("/Users/somebody/.ssh/config"),
 				line: Some(Box::new((12, String::from("IdentitiesOnly no")))),
 			}),
-			GitError::HostKeyGone(_) => [GitError::HostKeyGone(Self::path("/Users/somebody/.ssh/id_gone"))],
-			GitError::LeadNotLast => [GitError::LeadNotLast],
-			GitError::OpenSsh(_) => [GitError::OpenSsh(BinaryError::NoOpenSsh), GitError::OpenSsh(BinaryError::NoVersion)],
-			GitError::NotAnIdentity => [GitError::NotAnIdentity],
-			GitError::AuthorSetApart => [GitError::AuthorSetApart],
-			GitError::FolderTaken => [GitError::FolderTaken],
-			GitError::ClonedBeside(_) => [GitError::ClonedBeside(Self::path("/Users/somebody/project 2"))],
-			GitError::MarkInAddress => [GitError::MarkInAddress],
-			GitError::RemoteSetElsewhere => [GitError::RemoteSetElsewhere],
-			GitError::SecretNotKept(_) => [GitError::SecretNotKept(String::from("origin"))],
-			GitError::RemoteBranchesNotKept => [GitError::RemoteBranchesNotKept],
-			GitError::BackInConflict => [GitError::BackInConflict],
-			GitError::NotAllBack(_) => [GitError::NotAllBack(vec![path()])],
-			GitError::NotTrashed(_) => [GitError::NotTrashed(vec![path()])],
-			GitError::NotOpened(_) => [GitError::NotOpened(vec![path()])],
-			GitError::StandsThereAgain(_) => [GitError::StandsThereAgain(path())],
-			GitError::StandsInThePlace(_) => [GitError::StandsInThePlace(path())],
-			GitError::StashKept { .. } => {
-				[GitError::StashKept { message: String::from("before the merge"), cause: Self::boxed() }]
+			Failure::HostKeyGone(_) => [Failure::HostKeyGone(Self::path("/Users/somebody/.ssh/id_gone"))],
+			Failure::LeadNotLast => [Failure::LeadNotLast],
+			Failure::OpenSsh(_) => [Failure::OpenSsh(BinaryError::NoOpenSsh), Failure::OpenSsh(BinaryError::NoVersion)],
+			Failure::NotAnIdentity => [Failure::NotAnIdentity],
+			Failure::AuthorSetApart => [Failure::AuthorSetApart],
+			Failure::FolderTaken => [Failure::FolderTaken],
+			Failure::ClonedBeside(_) => [Failure::ClonedBeside(Self::path("/Users/somebody/project 2"))],
+			Failure::MarkInAddress => [Failure::MarkInAddress],
+			Failure::RemoteSetElsewhere => [Failure::RemoteSetElsewhere],
+			Failure::SecretNotKept(_) => [Failure::SecretNotKept(String::from("origin"))],
+			Failure::RemoteBranchesNotKept => [Failure::RemoteBranchesNotKept],
+			Failure::BackInConflict => [Failure::BackInConflict],
+			Failure::NotAllBack(_) => [Failure::NotAllBack(vec![path()])],
+			Failure::NotTrashed(_) => [Failure::NotTrashed(vec![path()])],
+			Failure::NotOpened(_) => [Failure::NotOpened(vec![path()])],
+			Failure::StandsThereAgain(_) => [Failure::StandsThereAgain(path())],
+			Failure::StandsInThePlace(_) => [Failure::StandsInThePlace(path())],
+			Failure::StashKept { .. } => {
+				[Failure::StashKept { message: String::from("before the merge"), cause: Self::boxed() }]
 			},
-			GitError::NotANewFolder => [GitError::NotANewFolder],
-			GitError::NoSuchWorkingTree => [GitError::NoSuchWorkingTree],
-			GitError::MainWorkingTree => [GitError::MainWorkingTree],
-			GitError::OpenWorkingTree => [GitError::OpenWorkingTree],
-			GitError::HoldsSubmodules => [GitError::HoldsSubmodules],
-			GitError::HoldsWorkingTrees => [GitError::HoldsWorkingTrees],
-			GitError::LeftInTheWay(_) => [GitError::LeftInTheWay(path())],
-			GitError::NotAsAgreed => [GitError::NotAsAgreed],
-			GitError::NoSuchSubmodule => [GitError::NoSuchSubmodule],
-			GitError::SubmoduleNotNamed => [GitError::SubmoduleNotNamed],
-			GitError::SubmoduleNotInitialized => [GitError::SubmoduleNotInitialized],
-			GitError::SubmoduleInConflict => [GitError::SubmoduleInConflict],
-			GitError::RecordedCommitMissing => [GitError::RecordedCommitMissing],
-			GitError::WorkInFormerFolder(_) => [GitError::WorkInFormerFolder(Self::path("/Users/somebody/old"))],
+			Failure::NotANewFolder => [Failure::NotANewFolder],
+			Failure::NoSuchWorkingTree => [Failure::NoSuchWorkingTree],
+			Failure::MainWorkingTree => [Failure::MainWorkingTree],
+			Failure::OpenWorkingTree => [Failure::OpenWorkingTree],
+			Failure::HoldsSubmodules => [Failure::HoldsSubmodules],
+			Failure::HoldsWorkingTrees => [Failure::HoldsWorkingTrees],
+			Failure::LeftInTheWay(_) => [Failure::LeftInTheWay(path())],
+			Failure::NotAsAgreed => [Failure::NotAsAgreed],
+			Failure::NoSuchSubmodule => [Failure::NoSuchSubmodule],
+			Failure::SubmoduleNotNamed => [Failure::SubmoduleNotNamed],
+			Failure::SubmoduleNotInitialized => [Failure::SubmoduleNotInitialized],
+			Failure::SubmoduleInConflict => [Failure::SubmoduleInConflict],
+			Failure::RecordedCommitMissing => [Failure::RecordedCommitMissing],
+			Failure::WorkInFormerFolder(_) => [Failure::WorkInFormerFolder(Self::path("/Users/somebody/old"))],
 		}
 	}
 
@@ -674,7 +677,7 @@ mod tests {
 
 	#[test]
 	fn samples_test_nothing_that_can_happen_is_left_out() {
-		let errors = variants(include_str!("../../git/mod.rs"), "pub enum GitError {");
+		let errors = variants(include_str!("../../vcs/failure.rs"), "pub enum Failure {");
 		assert!(errors.len() > 80);
 		assert_eq!(names(&Samples::errors()), errors);
 		let undoing = include_str!("../../git/undoing.rs");

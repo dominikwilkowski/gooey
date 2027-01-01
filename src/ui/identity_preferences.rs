@@ -10,8 +10,9 @@ use {
 		signing_keys::SigningKeys,
 	},
 	crate::{
-		git::{ActiveIdentity, Committer, GitError, Identity, Setting, SigningKey},
+		git::{ActiveIdentity, Committer, Identity, Setting, SigningKey},
 		settings::{Settings, SettingsFile},
+		vcs::Failure,
 	},
 	gpui::{
 		AnyElement, App, AppContext, ClickEvent, Context, Entity, IntoElement, ParentElement, Render, Styled, Task,
@@ -55,7 +56,7 @@ pub struct IdentityPreferences {
 	preferences: WeakEntity<Preferences>,
 	own: Entity<OwnSettings>,
 	/// what git commits under by default, and nothing until it was asked
-	committer: Option<Result<Committer, GitError>>,
+	committer: Option<Result<Committer, Failure>>,
 	/// the name and the email of git's own settings, each with what was read into it last, as the field shows it
 	/// what i typed stays while the settings change behind it
 	mine: [(Entity<InputState>, String); 2],

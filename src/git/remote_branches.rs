@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Done, GitError, Place, Repository, branches::OnDisk},
+	super::{Commit, Done, Failure, Place, Repository, branches::OnDisk},
 	crate::command::{Effect, Invocation},
 	std::{
 		ffi::{OsStr, OsString},
@@ -32,12 +32,12 @@ impl Repository {
 	pub(super) const NAMING: [&'static str; 3] = ["push", "--no-follow-tags", "--no-recurse-submodules"];
 
 	/// what goes with the name of a branch on its remote, for the warning before it is deleted or renamed there
-	pub async fn shared_branch(&self, name: &OsStr) -> Result<SharedBranch, GitError> {
+	pub async fn shared_branch(&self, name: &OsStr) -> Result<SharedBranch, Failure> {
 		let references = self.references().await?;
 		let mut branches = references.remote_branches.iter();
 		let branch = branches.find(|branch| branch.name == name);
-		let branch = branch.ok_or(GitError::NoSuchReference)?;
-		let place = references.place_of(branch).ok_or(GitError::NoSuchReference)?;
+		let branch = branch.ok_or(Failure::NoSuchReference)?;
+		let place = references.place_of(branch).ok_or(Failure::NoSuchReference)?;
 		let here = [b"refs/remotes/", name.as_bytes()].concat();
 		// a name that only points at this one, as the default of a remote does, holds nothing of its own
 		let pointers = self.listed_under("refs/remotes").await?.into_iter();
@@ -48,7 +48,7 @@ impl Repository {
 		});
 		let others = [branch.commit.as_bytes(), b"\n--not\n--branches\n--tags\n", &but.collect::<Vec<_>>(), b"--remotes\n"];
 		let whole = match self.has_whole_history().await {
-			Err(GitError::PartOfTheHistory | GitError::Grafted) => false,
+			Err(Failure::PartOfTheHistory | Failure::Grafted) => false,
 			whole => whole.map(|()| true)?,
 		};
 		let mine = references.branches.iter();
@@ -66,7 +66,7 @@ impl Repository {
 
 	/// takes a branch off its remote, exactly as the warning showed it
 	/// others can have built on it, so there is nothing to undo
-	pub(super) async fn delete_remote_branch(&self, shown: &SharedBranch) -> Result<Done, GitError> {
+	pub(super) async fn delete_remote_branch(&self, shown: &SharedBranch) -> Result<Done, Failure> {
 		self.is_still_as(shown).await?;
 		let branch = &shown.place.branch;
 		let options = [&Self::NAMING[..], &["--quiet", "--delete"]].concat();
@@ -80,7 +80,7 @@ impl Repository {
 
 	/// gives a branch another name on its remote, for which git takes both changes in one push
 	/// the remote makes both or none, so a push that is refused or stopped never leaves the branch there twice
-	pub(super) async fn rename_remote_branch(&self, shown: &SharedBranch, to: &OsStr) -> Result<Done, GitError> {
+	pub(super) async fn rename_remote_branch(&self, shown: &SharedBranch, to: &OsStr) -> Result<Done, Failure> {
 		self.is_still_as(shown).await?;
 		let Place { remote, branch: old } = &shown.place;
 		let new = OsString::from_vec(Self::reference_of(to));
@@ -91,7 +91,7 @@ impl Repository {
 		let known = known.filter_map(|branch| references.place_of(branch));
 		for known in known.filter(|known| known.remote == *remote && known.branch != new) {
 			if self.on_disk(known.branch.as_bytes(), new.as_bytes())? == OnDisk::OneFile {
-				return Err(GitError::OneFileThere);
+				return Err(Failure::OneFileThere);
 			}
 		}
 		let gives = [shown.commit.as_bytes(), b"^{commit}:", new.as_bytes()].concat();
@@ -109,7 +109,7 @@ impl Repository {
 		let trial = push(Effect::Reads, &["--dry-run", "--porcelain"])?;
 		let trial = self.succeed(trial).await;
 		let said = match &trial {
-			Ok(said) | Err(GitError::Refused(said)) => &said.output[..],
+			Ok(said) | Err(Failure::Refused(said)) => &said.output[..],
 			Err(_) => &[],
 		};
 		let mut lines = said.split(|byte| *byte == b'\n');
@@ -118,7 +118,7 @@ impl Repository {
 			[b"!", names, reason] => !names.starts_with(b"(delete)") && reason.ends_with(b"(stale info)"),
 			_ => false,
 		}) {
-			return Err(GitError::NameTakenThere);
+			return Err(Failure::NameTakenThere);
 		}
 		trial?;
 		self.succeed(push(Effect::Writes, &["--quiet"])?).await?;
@@ -132,16 +132,16 @@ impl Repository {
 				.value(&new)
 				.value(old);
 			let followed = self.succeed(follow).await;
-			followed.map_err(|cause| GitError::StillFollowsTheOldName(Box::new(cause)))?;
+			followed.map_err(|cause| Failure::StillFollowsTheOldName(Box::new(cause)))?;
 		}
 		Ok(Done::Quietly)
 	}
 
 	/// refuses where a fetch or a change here since would have the name go with something that nobody was shown
-	async fn is_still_as(&self, shown: &SharedBranch) -> Result<(), GitError> {
+	async fn is_still_as(&self, shown: &SharedBranch) -> Result<(), Failure> {
 		match self.shared_branch(&shown.name).await? == *shown {
 			true => Ok(()),
-			false => Err(GitError::NotAsShown),
+			false => Err(Failure::NotAsShown),
 		}
 	}
 }
@@ -152,7 +152,7 @@ mod tests {
 		super::SharedBranch,
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, GitError, OwnCommits},
+			git::{Action, Done, Failure, OwnCommits},
 			sandbox::Sandbox,
 		},
 		std::{
@@ -236,14 +236,14 @@ mod tests {
 		let theirs = sandbox.pushed_from(&elsewhere, "file", "theirs\n");
 		for action in [Action::DeleteRemoteBranch(shown.clone()), Sandbox::renamed_there(&shown, "topic")] {
 			let refused = sandbox.apply(&folder, action);
-			assert!(matches!(refused, Err(GitError::Refused(_) | GitError::NameTakenThere)), "{refused:?}");
+			assert!(matches!(refused, Err(Failure::Refused(_) | Failure::NameTakenThere)), "{refused:?}");
 			let there = sandbox.names_at("moved.git");
 			assert!(there.contains(&format!("refs/heads/topic {theirs}")), "{there}");
 		}
 		// once it is fetched, the warning that was shown is about something else
 		sandbox.git(&folder, &["fetch", "--quiet"]);
 		for action in [Action::DeleteRemoteBranch(shown.clone()), Sandbox::renamed_there(&shown, "other")] {
-			assert_eq!(sandbox.apply(&folder, action), Err(GitError::NotAsShown));
+			assert_eq!(sandbox.apply(&folder, action), Err(Failure::NotAsShown));
 		}
 		assert!(sandbox.names_at("moved.git").contains(&theirs));
 	}
@@ -258,7 +258,7 @@ mod tests {
 		sandbox.git(&remote, &["update-ref", nested, "refs/heads/topic"]);
 		sandbox.git(&remote, &["update-ref", "-d", "refs/heads/topic"]);
 		let deleted = sandbox.apply(&folder, Action::DeleteRemoteBranch(shown));
-		assert!(matches!(deleted, Err(GitError::Refused(_))), "{deleted:?}");
+		assert!(matches!(deleted, Err(Failure::Refused(_))), "{deleted:?}");
 		assert!(sandbox.names_at("nested name.git").contains(nested));
 	}
 
@@ -291,7 +291,7 @@ mod tests {
 			sandbox.git(&remote, &["branch", "new", taken_at]);
 			let start = sandbox.names_at("taken.git");
 			let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "new"));
-			assert_eq!(renamed, Err(GitError::NameTakenThere), "{taken_at}");
+			assert_eq!(renamed, Err(Failure::NameTakenThere), "{taken_at}");
 			assert_eq!(sandbox.names_at("taken.git"), start, "{taken_at}");
 		}
 	}
@@ -311,7 +311,7 @@ mod tests {
 		let shown = sandbox.shared(&folder, "origin/topic");
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "Topic"));
 		assert_eq!(sandbox.names_at("letters.git"), start, "after {renamed:?}");
-		assert_eq!(renamed, Err(GitError::OneFileThere));
+		assert_eq!(renamed, Err(Failure::OneFileThere));
 		assert_eq!(sandbox.shared(&folder, "origin/topic"), shown);
 		// the way around it that the error names
 		for (from, to) in [("origin/topic", "between"), ("origin/between", "Topic")] {
@@ -333,7 +333,7 @@ mod tests {
 		sandbox.git(&remote, &["config", "receive.denyDeletes", "true"]);
 		let (start, there) = (sandbox.snapshot(&folder), sandbox.names_at("both.git"));
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "new"));
-		assert!(matches!(renamed, Err(GitError::Refused(_))), "{renamed:?}");
+		assert!(matches!(renamed, Err(Failure::Refused(_))), "{renamed:?}");
 		assert_eq!(sandbox.names_at("both.git"), there);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.merges_with(&folder, "branch.topic.merge"), "refs/heads/topic");
@@ -345,11 +345,11 @@ mod tests {
 		let (folder, _) = sandbox.with_shared_topic("no name");
 		let shown = sandbox.shared(&folder, "origin/topic");
 		let start = sandbox.names_at("no name.git");
-		let refused = Err(GitError::Invocation(InvocationError::NotOneReference));
+		let refused = Err(Failure::Invocation(InvocationError::NotOneReference));
 		assert_eq!(sandbox.apply(&folder, Sandbox::renamed_there(&shown, "a:b")), refused);
 		for name in ["", "a b", "*", "a..b", "topic/", "new.lock"] {
 			let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, name));
-			assert!(matches!(renamed, Err(GitError::Refused(_))), "{name:?}: {renamed:?}");
+			assert!(matches!(renamed, Err(Failure::Refused(_))), "{name:?}: {renamed:?}");
 		}
 		assert_eq!(sandbox.names_at("no name.git"), start);
 	}
@@ -404,7 +404,7 @@ mod tests {
 		sandbox.git(&remote, &["update-ref", "-d", "refs/heads/topic"]);
 		let start = sandbox.names_at("went.git");
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "new"));
-		assert!(matches!(renamed, Err(GitError::Refused(_))), "{renamed:?}");
+		assert!(matches!(renamed, Err(Failure::Refused(_))), "{renamed:?}");
 		// what somebody took off the remote does not come back there under the new name either
 		assert_eq!(sandbox.names_at("went.git"), start);
 	}
@@ -417,7 +417,7 @@ mod tests {
 		sandbox.pushed_from(&elsewhere, "file", "theirs\n");
 		let start = sandbox.names_at("newer.git");
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "new"));
-		assert!(matches!(renamed, Err(GitError::Refused(_))), "{renamed:?}");
+		assert!(matches!(renamed, Err(Failure::Refused(_))), "{renamed:?}");
 		assert_eq!(sandbox.names_at("newer.git"), start);
 	}
 
@@ -437,7 +437,7 @@ mod tests {
 		let start = there();
 		let shown = sandbox.shared(&folder, "origin/topic");
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "new"));
-		assert_eq!(renamed, Err(GitError::NameTakenThere));
+		assert_eq!(renamed, Err(Failure::NameTakenThere));
 		assert_eq!(there(), start);
 	}
 
@@ -456,7 +456,7 @@ mod tests {
 		let shown = sandbox.shared(&folder, "origin/topic");
 		let renamed = sandbox.apply(&folder, Sandbox::renamed_there(&shown, "Main"));
 		assert_eq!(sandbox.names_at("another.git"), start, "after {renamed:?}");
-		assert_eq!(renamed, Err(GitError::OneFileThere));
+		assert_eq!(renamed, Err(Failure::OneFileThere));
 		assert_eq!(main(&folder, "refs/remotes/origin/main"), there);
 	}
 

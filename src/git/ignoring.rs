@@ -1,5 +1,5 @@
 use {
-	super::{Done, GitError, Repository, Warnings},
+	super::{Done, Failure, Repository, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		undo::{Entry, JournalError, Kind, State},
@@ -113,8 +113,8 @@ impl Repository {
 	/// adds a pattern to one of the two files that tell git what to leave alone
 	/// a file that git tracks stays tracked whatever is ignored, and nothing here takes it out of the index, so
 	/// the files of the index that the pattern names are given back for the interface to say so
-	pub(super) async fn ignore(&self, new: &NewPattern, file: PatternFile) -> Result<Done, GitError> {
-		let pattern = new.pattern().ok_or(GitError::NotAPattern)?;
+	pub(super) async fn ignore(&self, new: &NewPattern, file: PatternFile) -> Result<Done, Failure> {
+		let pattern = new.pattern().ok_or(Failure::NotAPattern)?;
 		let path = self.pattern_file(file).await?;
 		// git is asked everything before the file is looked at, so that an editor has no whole command to save in
 		// between the look and the new line
@@ -123,10 +123,10 @@ impl Repository {
 		let bytes = Self::content_of_patterns(&path).await?;
 		// the undo entry keeps what the file holds
 		if bytes.as_ref().is_some_and(|bytes| bytes.len() > Self::LARGEST_PATTERN_FILE) {
-			return Err(GitError::PatternFileTooLarge);
+			return Err(Failure::PatternFileTooLarge);
 		}
 		if left_out && bytes.is_none() {
-			return Err(GitError::PatternsNotCheckedOut);
+			return Err(Failure::PatternsNotCheckedOut);
 		}
 		let before = State::Patterns { file, bytes: bytes.clone(), line: pattern.clone() };
 		let title = format!("Ignore {new}");
@@ -139,7 +139,7 @@ impl Repository {
 	}
 
 	/// the files of the index that a pattern names
-	async fn tracked_by(&self, pattern: &[u8]) -> Result<Vec<PathBuf>, GitError> {
+	async fn tracked_by(&self, pattern: &[u8]) -> Result<Vec<PathBuf>, Failure> {
 		// a file in conflict is in the index up to three times
 		let options = ["ls-files", "-z", "--cached", "--ignored", "--deduplicate"];
 		let listed = Invocation::git(Effect::Reads, &self.folder, &options)
@@ -150,7 +150,7 @@ impl Repository {
 
 	/// whether a sparse checkout leaves the `.gitignore` at the top out, which has git read its patterns from the
 	/// index for as long as no file stands there, so that a new file would be all that counts
-	async fn leaves_patterns_out(&self) -> Result<bool, GitError> {
+	async fn leaves_patterns_out(&self) -> Result<bool, Failure> {
 		let marks = Invocation::git(Effect::Reads, &self.folder, &["ls-files", "-t", "-z"]);
 		let marks = marks.paths([".gitignore"]);
 		let marks = Self::read(&self.runner, marks, Warnings::SpoilTheAnswer).await?;
@@ -159,7 +159,7 @@ impl Repository {
 	}
 
 	/// where a file of patterns is
-	async fn pattern_file(&self, file: PatternFile) -> Result<PathBuf, GitError> {
+	async fn pattern_file(&self, file: PatternFile) -> Result<PathBuf, Failure> {
 		match file {
 			PatternFile::Gitignore => Ok(self.folder.join(".gitignore")),
 			// all working trees of a repository share this one, and only git knows where that puts it
@@ -174,14 +174,14 @@ impl Repository {
 				// the file is opened in a way that follows no link on the way to it, and git has its directory
 				// behind one where `.git` is a link, so the way to that directory is taken once, here
 				let Some(shared) = path.parent().and_then(Path::parent) else {
-					return Err(GitError::NoPlainPatternFile);
+					return Err(Failure::NoPlainPatternFile);
 				};
 				let shared = canonicalize(shared).await;
-				let folder = shared.map_err(GitError::unreadable)?.join("info");
+				let folder = shared.map_err(Failure::unreadable)?.join("info");
 				// a link in the place of the folder of the file would lead every line to a file outside the
 				// repository, and is said plainly before the file is opened
 				if symlink_metadata(&folder).await.is_ok_and(|folder| folder.is_symlink()) {
-					return Err(GitError::NoPlainPatternFile);
+					return Err(Failure::NoPlainPatternFile);
 				}
 				Ok(folder.join("exclude"))
 			}
@@ -189,7 +189,7 @@ impl Repository {
 	}
 
 	/// a file of patterns as it is now, in the form the undo journal compares, for the action that adds this line
-	pub(super) async fn patterns(&self, file: PatternFile, line: &[u8]) -> Result<State, GitError> {
+	pub(super) async fn patterns(&self, file: PatternFile, line: &[u8]) -> Result<State, Failure> {
 		let path = self.pattern_file(file).await?;
 		let bytes = Self::content_of_patterns(&path).await?;
 		let line = line.to_vec();
@@ -197,14 +197,14 @@ impl Repository {
 	}
 
 	/// what a file of patterns holds, and nothing where there is no such file
-	async fn content_of_patterns(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
+	async fn content_of_patterns(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 		match symlink_metadata(path).await {
 			Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-			Err(error) => Err(GitError::FileUnreadable(error.kind())),
+			Err(error) => Err(Failure::FileUnreadable(error.kind())),
 			// git reads no `.gitignore` through a link, and a line added through one, or to a file that has a
 			// second name on this disk, would land in a file somewhere else, while a folder has no lines and a
 			// pipe never ends
-			Ok(metadata) if !metadata.is_file() || metadata.nlink() > 1 => Err(GitError::NoPlainPatternFile),
+			Ok(metadata) if !metadata.is_file() || metadata.nlink() > 1 => Err(Failure::NoPlainPatternFile),
 			// a link that takes the place of the file after this look leads to a file somewhere else, whose
 			// content would end up in the undo entry
 			Ok(_) => Self::content_of(path).await.map(Some),
@@ -217,7 +217,7 @@ impl Repository {
 	/// a file that no longer holds what the look found, and what the undo entry says, gets no line, because an undo
 	/// could not tell what was edited from what the line brought along, and neither does a file that came or went
 	/// since the look, or that got a second name
-	async fn add_line(file: PathBuf, held: Option<Vec<u8>>, pattern: Vec<u8>) -> Result<(), GitError> {
+	async fn add_line(file: PathBuf, held: Option<Vec<u8>>, pattern: Vec<u8>) -> Result<(), Failure> {
 		let added = smol::unblock(move || {
 			// the folder of the private patterns is missing in a repository that was made without git's templates
 			// where it can't be made for a reason that matters, the file can't be opened for the same one
@@ -246,8 +246,8 @@ impl Repository {
 		});
 		match added.await {
 			Ok(true) => Ok(()),
-			Ok(false) => Err(GitError::PatternFileChanged),
-			Err(error) => Err(GitError::FileUnwritable(error.kind())),
+			Ok(false) => Err(Failure::PatternFileChanged),
+			Err(error) => Err(Failure::FileUnwritable(error.kind())),
 		}
 	}
 
@@ -271,11 +271,11 @@ impl Repository {
 	}
 
 	/// takes back a pattern that was added, by cutting the line that the action wrote off the end of the file
-	pub(super) async fn put_patterns_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
-		let stale = || GitError::UndoStale(entry.title.clone());
+	pub(super) async fn put_patterns_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
+		let stale = || Failure::UndoStale(entry.title.clone());
 		let (State::Patterns { file, bytes: before, line }, State::Patterns { bytes: left, .. }) = (&entry.before, after)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		// a file that was edited since holds something that the cut would take along or leave half
 		if now != after {
@@ -314,7 +314,7 @@ impl Repository {
 			Ok::<_, io::Error>(true)
 		});
 		let cut = cut.await;
-		if !cut.map_err(GitError::unwritable)? {
+		if !cut.map_err(Failure::unwritable)? {
 			return Err(stale());
 		}
 		self.journal().retire(entry.id)?;
@@ -328,7 +328,7 @@ mod tests {
 		super::{NewPattern, PatternFile},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, Repository},
+			git::{Action, Done, Failure, Repository},
 			sandbox::{Random, Sandbox},
 			undo::{Entry, Journal, Kind, State},
 		},
@@ -380,7 +380,7 @@ mod tests {
 
 	impl Sandbox {
 		/// adds a pattern to the file that is committed
-		fn ignore(&self, folder: &Path, new: NewPattern) -> Result<Done, GitError> {
+		fn ignore(&self, folder: &Path, new: NewPattern) -> Result<Done, Failure> {
 			self.apply(folder, Action::Ignore(new, PatternFile::Gitignore))
 		}
 
@@ -403,8 +403,8 @@ mod tests {
 
 		/// what the system answers when a link stands where a file is opened that must be none, a kind of failure
 		/// that this version of rust has no name for
-		fn link_not_followed() -> GitError {
-			GitError::FileUnwritable(io::Error::from(Errno::LOOP).kind())
+		fn link_not_followed() -> Failure {
+			Failure::FileUnwritable(io::Error::from(Errno::LOOP).kind())
 		}
 
 		/// the newest undo entry of a repository, as the file that holds it and as what it says
@@ -574,7 +574,7 @@ mod tests {
 		];
 		for new in unsayable {
 			for file in [PatternFile::Gitignore, PatternFile::Exclude] {
-				assert_eq!(sandbox.apply(&folder, Action::Ignore(new.clone(), file)), Err(GitError::NotAPattern), "{new:?}");
+				assert_eq!(sandbox.apply(&folder, Action::Ignore(new.clone(), file)), Err(Failure::NotAPattern), "{new:?}");
 			}
 		}
 		assert_eq!(sandbox.snapshot(&folder), start);
@@ -739,7 +739,7 @@ mod tests {
 		let second = sandbox.ignore(&folder, NewPattern::extension("log"));
 		let Ok(Done::StillTracked { entry: second, .. }) = second else { panic!("second: {second:?}") };
 		// the button of the older report must not take back the newer pattern
-		assert_eq!(sandbox.apply(&folder, Action::Undo(Some(first))), Err(GitError::NotTheLastAction));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(Some(first))), Err(Failure::NotTheLastAction));
 		assert_eq!(fs::read_to_string(folder.join(".gitignore")).expect("written"), "/kept.log\n*.log\n");
 		for (entry, title) in [(second, "Ignore *.log"), (first, "Ignore kept.log")] {
 			assert_eq!(sandbox.apply(&folder, Action::Undo(Some(entry))), Ok(Done::Undone(String::from(title))));
@@ -788,7 +788,7 @@ mod tests {
 				let (start, target) = (kind(&place), place.read_link().ok());
 				assert_eq!(
 					sandbox.apply(&folder, Action::Ignore(NewPattern::file("x"), file)),
-					Err(GitError::NoPlainPatternFile),
+					Err(Failure::NoPlainPatternFile),
 					"{number} as {file:?}"
 				);
 				assert_eq!(kind(&place), start, "{number} as {file:?}");
@@ -817,8 +817,8 @@ mod tests {
 		// the file, a link that the look saw, and a link that came after the look
 		let allowed = [
 			Ok(Some(b"mine\n".to_vec())),
-			Err(GitError::NoPlainPatternFile),
-			Err(GitError::FileUnreadable(io::Error::from(Errno::LOOP).kind())),
+			Err(Failure::NoPlainPatternFile),
+			Err(Failure::FileUnreadable(io::Error::from(Errno::LOOP).kind())),
 		];
 		let stop = AtomicBool::new(false);
 		let other = thread::scope(|scope| {
@@ -907,7 +907,7 @@ mod tests {
 			}
 			let held = looked_at.map(|held| held.as_bytes().to_vec());
 			let added = Repository::add_line(file.clone(), held, b"/x".to_vec());
-			assert_eq!(smol::block_on(added), Err(GitError::PatternFileChanged), "{looked_at:?} became {edited:?}");
+			assert_eq!(smol::block_on(added), Err(Failure::PatternFileChanged), "{looked_at:?} became {edited:?}");
 			assert_eq!(fs::read_to_string(&file).ok().as_deref(), edited, "after {looked_at:?}");
 		}
 	}
@@ -922,7 +922,7 @@ mod tests {
 		// the same file under a name outside the repository, which the look of a moment ago could not see
 		fs::hard_link(&file, &elsewhere).expect("a second name");
 		let added = Repository::add_line(file, Some(b"kept\n".to_vec()), b"/x".to_vec());
-		assert_eq!(smol::block_on(added), Err(GitError::PatternFileChanged));
+		assert_eq!(smol::block_on(added), Err(Failure::PatternFileChanged));
 		assert_eq!(fs::read_to_string(&elsewhere).expect("readable"), "kept\n");
 	}
 
@@ -936,7 +936,7 @@ mod tests {
 		fs::set_permissions(&file, Permissions::from_mode(0o444)).expect("read only");
 		let start = sandbox.snapshot(&folder);
 		let refused = sandbox.ignore(&folder, NewPattern::file("x"));
-		assert_eq!(refused, Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(refused, Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		assert_eq!(sandbox.snapshot(&folder), start, "also the mode is as it was");
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// and where there is no file yet and the folder takes no new one
@@ -944,14 +944,14 @@ mod tests {
 		fs::set_permissions(&folder, Permissions::from_mode(0o555)).expect("read only");
 		let refused = sandbox.ignore(&folder, NewPattern::file("x"));
 		fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("writable for cleanup");
-		assert_eq!(refused, Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(refused, Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		assert!(!file.exists());
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// a file that became read only after the pattern was added keeps the undo for later
 		fs::write(&file, "kept\n").expect("written");
 		assert_eq!(sandbox.ignore(&folder, NewPattern::file("x")), Ok(Done::Quietly));
 		fs::set_permissions(&file, Permissions::from_mode(0o444)).expect("read only");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		assert_eq!(fs::read_to_string(&file).expect("readable"), "kept\n/x\n");
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Ignore x"))));
 	}
@@ -1059,7 +1059,7 @@ mod tests {
 			let add = Repository::add_line(file.clone(), held, b"/x".to_vec());
 			let title = String::from("Ignore x");
 			let refused = repository.change(Kind::Ignored, title, before.expect("read"), add);
-			assert_eq!(smol::block_on(refused), Err(GitError::PatternFileChanged), "{looked_at:?} became {saved:?}");
+			assert_eq!(smol::block_on(refused), Err(Failure::PatternFileChanged), "{looked_at:?} became {saved:?}");
 			// nothing was added, so nothing is listed to take back, and what the editor left is no pattern of the app
 			assert_eq!(sandbox.undoable(&folder), Ok(None), "{looked_at:?}");
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Ok(Done::NothingToUndo), "{looked_at:?}");
@@ -1157,7 +1157,7 @@ mod tests {
 			let expected = match edit {
 				// what the file held before the action looks the same as an undo that the app died after
 				Some("a\n") => Ok(Done::Undone(title)),
-				_ => Err(GitError::UndoStale(title)),
+				_ => Err(Failure::UndoStale(title)),
 			};
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), expected, "{edit:?}");
 			assert_eq!(fs::read_to_string(&file).ok().as_deref(), edit);
@@ -1196,7 +1196,7 @@ mod tests {
 			let (start, target) = (kind(&place), place.read_link().ok());
 			assert_eq!(
 				sandbox.apply(&folder, Action::Undo(None)),
-				Err(GitError::UndoStale(String::from("Ignore x"))),
+				Err(Failure::UndoStale(String::from("Ignore x"))),
 				"{number}"
 			);
 			// the pattern that was added before is still one to take back
@@ -1254,7 +1254,7 @@ mod tests {
 			fs::write(&file, edit).expect("written");
 			let repository = sandbox.open(&folder);
 			let undone = smol::block_on(repository.put_patterns_back(&entry, &after, &after));
-			assert_eq!(undone, Err(GitError::UndoStale(String::from("Ignore x"))), "{held:?}");
+			assert_eq!(undone, Err(Failure::UndoStale(String::from("Ignore x"))), "{held:?}");
 			assert_eq!(fs::read_to_string(&file).ok().as_deref(), Some(edit));
 			assert_eq!(sandbox.undoable(&folder), Ok(Some(String::from("Ignore x"))), "{held:?}");
 		}
@@ -1280,7 +1280,7 @@ mod tests {
 			json["before"]["patterns"]["bytes"] = before.clone();
 			fs::write(&entry, json.to_string()).expect("the entry is replaced");
 			let undone = sandbox.apply(&folder, Action::Undo(None));
-			assert_eq!(undone, Err(GitError::UndoStale(String::from("Ignore x"))), "{before}");
+			assert_eq!(undone, Err(Failure::UndoStale(String::from("Ignore x"))), "{before}");
 			assert_eq!(fs::read_to_string(&file).expect("still there"), "keep\nme\n/x\n", "{before}");
 		}
 		// and a file that the entry says the action made is not removed while it holds more than the one line
@@ -1290,7 +1290,7 @@ mod tests {
 		fs::write(&file, "mine\n/x\n").expect("written");
 		json["after"]["patterns"]["bytes"] = serde_json::json!(b"mine\n/x\n");
 		fs::write(&entry, json.to_string()).expect("the entry is replaced");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Ignore x"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Ignore x"))));
 		assert_eq!(fs::read_to_string(&file).expect("still there"), "mine\n/x\n");
 	}
 
@@ -1308,7 +1308,7 @@ mod tests {
 			json[state]["patterns"]["line"] = serde_json::json!(b"me\n/x");
 		}
 		fs::write(&entry, json.to_string()).expect("the entry is replaced");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Ignore x"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Ignore x"))));
 		assert_eq!(fs::read_to_string(&file).expect("still there"), "keep\nme\n/x\n");
 	}
 
@@ -1328,7 +1328,7 @@ mod tests {
 		// and after it wrote the line
 		begin();
 		fs::write(&file, "a\n/x\n").expect("written");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoInterrupted(String::from("Ignore x"))));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoInterrupted(String::from("Ignore x"))));
 		assert_eq!(fs::read_to_string(&file).expect("readable"), "a\n/x\n");
 	}
 
@@ -1341,7 +1341,7 @@ mod tests {
 		let largest = "# words\n".repeat((1 << 20) / 8);
 		fs::write(&file, format!("{largest}\n")).expect("written");
 		let start = sandbox.snapshot(&folder);
-		assert_eq!(sandbox.ignore(&folder, NewPattern::file("x")), Err(GitError::PatternFileTooLarge));
+		assert_eq!(sandbox.ignore(&folder, NewPattern::file("x")), Err(Failure::PatternFileTooLarge));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 		// the largest file that is taken gets its line and loses it again
@@ -1384,7 +1384,7 @@ mod tests {
 		fs::write(&file, "kept\n").expect("written");
 		assert_eq!(
 			sandbox.ignore(&folder, NewPattern::file("x")),
-			Err(GitError::FileUnwritable(ErrorKind::PermissionDenied))
+			Err(Failure::FileUnwritable(ErrorKind::PermissionDenied))
 		);
 		fs::set_permissions(&file, Permissions::from_mode(0o644)).expect("writable again");
 		// nothing was added, so there is nothing to take back
@@ -1440,7 +1440,7 @@ mod tests {
 		sandbox.git(&sparse, &["sparse-checkout", "set", "--no-cone", "/inside"]);
 		Sandbox::untracked(&sparse, &["secret", "x", "y"]);
 		let start = sandbox.snapshot(&sparse);
-		assert_eq!(sandbox.ignore(&sparse, NewPattern::file("x")), Err(GitError::PatternsNotCheckedOut));
+		assert_eq!(sandbox.ignore(&sparse, NewPattern::file("x")), Err(Failure::PatternsNotCheckedOut));
 		assert_eq!(sandbox.snapshot(&sparse), start);
 		assert_eq!(sandbox.undoable(&sparse), Ok(None));
 		// the private patterns are no file of the checkout, and count beside the ones in the index
@@ -1485,8 +1485,8 @@ mod tests {
 		fs::rename(&info, &elsewhere).expect("moved");
 		symlink(&elsewhere, &info).expect("a link");
 		let held = fs::read(elsewhere.join("exclude")).expect("readable");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(String::from("Ignore x"))));
-		assert_eq!(sandbox.apply(&folder, exclude()), Err(GitError::NoPlainPatternFile));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(String::from("Ignore x"))));
+		assert_eq!(sandbox.apply(&folder, exclude()), Err(Failure::NoPlainPatternFile));
 		assert_eq!(fs::read(elsewhere.join("exclude")).expect("readable"), held);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}

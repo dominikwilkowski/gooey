@@ -9,7 +9,7 @@ use {
 		session::{Loaded, Refreshed, Session},
 		tree::{TreeKind, TreeRow},
 	},
-	crate::{git::GitError, query::Query},
+	crate::{query::Query, vcs::Failure},
 	gpui::{
 		AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Hsla, IntoElement, ParentElement, Render,
 		ScrollStrategy, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px,
@@ -190,7 +190,7 @@ impl FileTree {
 			let read = async move {
 				let files = repository.files_of(commit.as_deref()).await?;
 				// a long list takes long enough to sort that it must not happen where the window is drawn
-				Ok::<_, GitError>(Arc::new(Listing::of(files)))
+				Ok::<_, Failure>(Arc::new(Listing::of(files)))
 			};
 			let listing = cx.background_spawn(read).await;
 			// the view may be gone by the time git answers

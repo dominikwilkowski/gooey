@@ -1,5 +1,5 @@
 use {
-	super::{Done, GitError, Repository, discarding::Glance},
+	super::{Done, Failure, Repository, discarding::Glance},
 	crate::{
 		command::Invocation,
 		undo::{Entry, JournalError, Kind, State},
@@ -29,7 +29,7 @@ impl State {
 impl Repository {
 	/// moves files to the trash of macos, each link itself and not what it leads to
 	/// git has no part in it, so what is staged of them stays staged
-	pub(super) async fn trash(&self, paths: &[PathBuf]) -> Result<Done, GitError> {
+	pub(super) async fn trash(&self, paths: &[PathBuf]) -> Result<Done, Failure> {
 		let before = self.files_at(paths.to_vec()).await?;
 		let files = before.files();
 		let title = match &files[..] {
@@ -43,7 +43,7 @@ impl Repository {
 				match self.succeed(Invocation::trash(&self.folder, some)).await {
 					Ok(_) => {}
 					// the disk says better than the exit code what became of each file
-					Err(GitError::Refused(_)) => break,
+					Err(Failure::Refused(_)) => break,
 					Err(error) => return Err(error),
 				}
 			}
@@ -52,7 +52,7 @@ impl Repository {
 			let stayed = stayed.cloned().collect::<Vec<_>>();
 			match &stayed[..] {
 				[] => Ok(()),
-				_ => Err(GitError::NotTrashed(stayed)),
+				_ => Err(Failure::NotTrashed(stayed)),
 			}
 		};
 		self.change(Kind::Trashed, title, before, trash).await?;
@@ -64,7 +64,7 @@ impl Repository {
 	pub(super) fn files_at(
 		&self,
 		paths: Vec<PathBuf>,
-	) -> Pin<Box<dyn Future<Output = Result<State, GitError>> + Send + '_>> {
+	) -> Pin<Box<dyn Future<Output = Result<State, Failure>> + Send + '_>> {
 		Box::pin(async move {
 			let links = paths.iter().filter_map(|path| {
 				let target = fs::read_link(self.folder.join(path)).ok()?;
@@ -77,10 +77,10 @@ impl Repository {
 
 	/// makes the files again that went to the trash, where they stay as well, because nothing says under which name
 	/// the trash has them
-	pub(super) async fn put_files_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, GitError> {
+	pub(super) async fn put_files_back(&self, entry: &Entry, after: &State, now: &State) -> Result<Done, Failure> {
 		let (State::Files { copies, links }, State::Files { copies: copies_now, links: links_now }) = (&entry.before, now)
 		else {
-			return Err(GitError::Journal(JournalError::Damaged));
+			return Err(Failure::Journal(JournalError::Damaged));
 		};
 		let left = after.files();
 		// one that i took out of the trash myself is back already
@@ -92,13 +92,13 @@ impl Repository {
 		let links = links.filter(|link| is_missing(&link.0, links_now.contains(link)));
 		let links = links.collect::<Vec<_>>();
 		if !self.holds_copies(entry.id, &copies).await? {
-			return Err(GitError::UndoStale(entry.title.clone()));
+			return Err(Failure::UndoStale(entry.title.clone()));
 		}
 		let missing = copies.iter().map(|(_, copy)| &copy.path);
 		let missing = missing.chain(links.iter().map(|(path, _)| path));
 		let mut missing = missing.map(|path| Self::path(path));
 		if let Some(path) = missing.find(|path| self.is_taken(path)) {
-			return Err(GitError::StandsThereAgain(path));
+			return Err(Failure::StandsThereAgain(path));
 		}
 		for (number, copy) in copies {
 			let content = Self::content_of(&self.journal().copy(entry.id, number)).await?;
@@ -107,16 +107,16 @@ impl Repository {
 			let nothing = Glance::NOTHING;
 			let made = Self::replace(&self.folder, &path, content, copy.mode, nothing).await;
 			made.map_err(|refusal| match refusal {
-				GitError::WrittenMeanwhile(path) => GitError::StandsThereAgain(path),
+				Failure::WrittenMeanwhile(path) => Failure::StandsThereAgain(path),
 				refusal => refusal,
 			})?;
 		}
 		for (path, target) in links {
 			let link = self.folder.join(Self::path(path));
 			if let Some(folder) = link.parent() {
-				fs::create_dir_all(folder).map_err(GitError::unwritable)?;
+				fs::create_dir_all(folder).map_err(Failure::unwritable)?;
 			}
-			symlink(Self::path(target), link).map_err(GitError::unwritable)?;
+			symlink(Self::path(target), link).map_err(Failure::unwritable)?;
 		}
 		self.journal().retire(entry.id)?;
 		Ok(Done::Undone(entry.title.clone()))
@@ -128,7 +128,7 @@ mod tests {
 	use {
 		crate::{
 			command::{Effect, RunError},
-			git::{Action, Done, GitError},
+			git::{Action, Done, Failure},
 			sandbox::Sandbox,
 		},
 		std::{
@@ -144,7 +144,7 @@ mod tests {
 		Action::Trash(files.iter().map(PathBuf::from).collect())
 	}
 
-	fn undone(title: &str) -> Result<Done, GitError> {
+	fn undone(title: &str) -> Result<Done, Failure> {
 		Ok(Done::Undone(String::from(title)))
 	}
 
@@ -229,7 +229,7 @@ mod tests {
 			let refused = sandbox.apply(&folder, trash(&["a", "b", "gone"]));
 			let stayed = ["a", "b"].into_iter().filter(|name| *name != went);
 			let stayed = stayed.map(PathBuf::from).collect::<Vec<_>>();
-			assert_eq!(refused, Err(GitError::NotTrashed(stayed)), "{script}");
+			assert_eq!(refused, Err(Failure::NotTrashed(stayed)), "{script}");
 			for name in ["a", "b"] {
 				assert_eq!(folder.join(name).exists(), name != went, "{script}");
 			}
@@ -241,7 +241,7 @@ mod tests {
 			assert_eq!(back, undone("Move 2 files to Trash"));
 			assert_eq!(sandbox.snapshot(&folder), start);
 		}
-		let said = GitError::NotTrashed(vec![PathBuf::from("b")]).to_string();
+		let said = Failure::NotTrashed(vec![PathBuf::from("b")]).to_string();
 		assert_eq!(
 			said,
 			"macOS didn't move \u{201c}b\u{201d} to the Trash. What's named here is still where it was, and the activity log says why"
@@ -263,7 +263,7 @@ mod tests {
 		let folder = sandbox.committed("no program", &[("a", b"1\n")]);
 		let start = sandbox.snapshot(&folder);
 		assert_eq!(sandbox.apply(&folder, trash(&["gone"])), Ok(Done::Quietly));
-		assert_eq!(sandbox.apply(&folder, trash(&["a"])), Err(GitError::Run(RunError::Start(ErrorKind::NotFound))));
+		assert_eq!(sandbox.apply(&folder, trash(&["a"])), Err(Failure::Run(RunError::Start(ErrorKind::NotFound))));
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(sandbox.undoable(&folder), Ok(None));
 	}
@@ -292,7 +292,7 @@ mod tests {
 				let since = sandbox.snapshot(&folder);
 				assert_eq!(
 					sandbox.apply(&folder, Action::Undo(None)),
-					Err(GitError::StandsThereAgain(PathBuf::from(file))),
+					Err(Failure::StandsThereAgain(PathBuf::from(file))),
 					"{file} {stands} {by_link}"
 				);
 				assert_eq!(sandbox.snapshot(&folder), since);
@@ -332,7 +332,7 @@ mod tests {
 		let copy = entries.join(copies.expect("copies")).join("0");
 		fs::write(copy, b"evil\n").expect("written");
 		let title = String::from("Move a to Trash");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(GitError::UndoStale(title)));
+		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)));
 		assert!(!folder.join("a").exists());
 	}
 
@@ -366,7 +366,7 @@ mod tests {
 		// the test's own folder is opened again before anything can fail, so that the sandbox can go
 		let left = (fs::read(folder.join("a")).ok(), Sandbox::names_in(&locked), sandbox.undoable(&folder));
 		fs::set_permissions(&locked, open).expect("set");
-		assert_eq!(stopped, Err(GitError::FileUnwritable(ErrorKind::PermissionDenied)));
+		assert_eq!(stopped, Err(Failure::FileUnwritable(ErrorKind::PermissionDenied)));
 		let title = "Move 2 files to Trash";
 		assert_eq!(left, (Some(b"1\n".to_vec()), Vec::new(), Ok(Some(String::from(title)))));
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), undone(title));

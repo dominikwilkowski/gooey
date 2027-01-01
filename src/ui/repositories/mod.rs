@@ -21,9 +21,10 @@ use {
 	crate::{
 		activities::{Activities, Stops, Work},
 		command::{Invocation, Runner},
-		git::{GitError, Repository},
+		git::Repository,
 		repository::{Folder, ListError, Listed, Move},
 		settings::{Settings, SettingsFile},
+		vcs::Failure,
 	},
 	details::Details,
 	gpui::{
@@ -443,8 +444,8 @@ impl RepositoriesView {
 		cx.spawn(async move |this, cx| {
 			let failure = match opening.await {
 				Ok(outcome) if outcome.succeeded() => return,
-				Ok(outcome) => GitError::Refused(outcome),
-				Err(error) => GitError::Run(error),
+				Ok(outcome) => Failure::Refused(outcome),
+				Err(error) => Failure::Run(error),
 			};
 			this.update(cx, |this, cx| this.notify(Notice::failed(failure), cx)).ok();
 		})
@@ -466,7 +467,7 @@ impl RepositoriesView {
 			let top = match look.await {
 				Ok(repository) => Ok(repository.folder().to_path_buf()),
 				// it is a repository, and its programs are asked about when it is opened
-				Err(GitError::NamesPrograms(asked)) => Ok(asked.folder),
+				Err(Failure::NamesPrograms(asked)) => Ok(asked.folder),
 				Err(error) => Err(error),
 			};
 			this
@@ -941,7 +942,7 @@ impl RepositoriesView {
 				facts.extend(address.map(|address| fact("Remote:", words(address))));
 				facts
 			}
-			Some(Loaded::Failed(GitError::NamesPrograms(_))) => vec![fact(
+			Some(Loaded::Failed(Failure::NamesPrograms(_))) => vec![fact(
 				"",
 				words(String::from(
 					"This repository's Git settings name programs for Git to run. Gooey asks about them when you open it.",

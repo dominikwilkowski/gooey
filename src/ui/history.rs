@@ -11,9 +11,8 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::GitError,
 		query::Query,
-		vcs::{Commit, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
+		vcs::{Commit, Failure, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
 	},
 	gpui::{
 		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
@@ -133,7 +132,7 @@ impl Scope {
 	}
 
 	/// a part of the list, newest first
-	async fn part(&self, repository: &Repository, skip: usize, count: usize) -> Result<Vec<Commit>, GitError> {
+	async fn part(&self, repository: &Repository, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Everything => repository.history(skip, count).await,
 			Self::Branch { name, follows } => {
@@ -154,7 +153,7 @@ impl Scope {
 		skip: usize,
 		count: usize,
 		is_similar: bool,
-	) -> Result<(Vec<Commit>, bool), GitError> {
+	) -> Result<(Vec<Commit>, bool), Failure> {
 		if !is_similar {
 			let commits = self.part(repository, skip, count).await?;
 			if skip > 0 || !commits.is_empty() {
@@ -445,7 +444,7 @@ pub struct History {
 	/// the lanes of the graph below the last commit that is read, where the next part goes on
 	lanes: NamedGraph,
 	pages: Pages,
-	failure: Option<GitError>,
+	failure: Option<Failure>,
 	/// what the list was read from, and nothing before it was read at all
 	seen: Option<Seen>,
 	badges: Badges,
@@ -606,8 +605,8 @@ impl History {
 	/// was read, and after a read that failed, for which a refresh is the way out
 	/// a refusal to run programs is left out, because the list asks for a refresh over it, and the two would
 	/// go on asking for each other
-	fn is_outdated(moved: bool, failure: Option<&GitError>) -> bool {
-		moved || failure.is_some_and(|error| !matches!(error, GitError::NamesPrograms(_)))
+	fn is_outdated(moved: bool, failure: Option<&Failure>) -> bool {
+		moved || failure.is_some_and(|error| !matches!(error, Failure::NamesPrograms(_)))
 	}
 
 	fn catch_up(&mut self, cx: &mut Context<Self>) {
@@ -690,7 +689,7 @@ impl History {
 		}));
 	}
 
-	fn arrived(&mut self, skip: usize, part: Result<Part, GitError>, cx: &mut Context<Self>) {
+	fn arrived(&mut self, skip: usize, part: Result<Part, Failure>, cx: &mut Context<Self>) {
 		if skip == 0 {
 			self.commits.clear();
 		}
@@ -712,7 +711,7 @@ impl History {
 			}
 			Err(error) => {
 				// a refresh runs into the same refusal and brings up the question, where the list would be a dead end
-				if matches!(error, GitError::NamesPrograms(_)) {
+				if matches!(error, Failure::NamesPrograms(_)) {
 					self.session.update(cx, |session, cx| session.refresh(cx));
 				}
 				self.pages.failed();
@@ -1073,10 +1072,10 @@ mod tests {
 		super::{Badge, BadgeKind, Badges, Changeset, Gooey, History, Kind, Pages, Refreshed, Scope, Seen, Session, When},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Allowed, GitError},
+			git::Allowed,
 			sandbox::{Random, Sandbox},
 			ui::signatures::Signatures,
-			vcs::{Commit, Head, Search},
+			vcs::{Commit, Failure, Head, Search},
 		},
 		gpui::{App, AppContext, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, point, px, size},
 		gpui_component::{Root, input::InputEvent},
@@ -1718,11 +1717,11 @@ mod tests {
 		assert!(!History::is_outdated(false, None));
 		assert!(History::is_outdated(true, None));
 		// a read that failed is tried again, or its error would stand until the repository is opened anew
-		for failure in [GitError::Stopped, GitError::NoSuchCommit, GitError::TooLargeToShow] {
+		for failure in [Failure::Stopped, Failure::NoSuchCommit, Failure::TooLargeToShow] {
 			assert!(History::is_outdated(false, Some(&failure)), "{failure:?}");
 		}
 		// this refusal brings a refresh of its own, and reading again for it would never end
-		let asks = GitError::NamesPrograms(Allowed { folder: PathBuf::from("repository"), programs: Vec::new() });
+		let asks = Failure::NamesPrograms(Allowed { folder: PathBuf::from("repository"), programs: Vec::new() });
 		assert!(!History::is_outdated(false, Some(&asks)));
 		// the permission that was given since shows as something that moved
 		assert!(History::is_outdated(true, Some(&asks)));

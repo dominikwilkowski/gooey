@@ -4,6 +4,7 @@ mod commit;
 mod content;
 mod details;
 mod diff;
+mod failure;
 mod field;
 mod graph;
 mod partial;
@@ -20,6 +21,7 @@ pub use {
 	content::{Content, Version, VersionContent, Versions},
 	details::{Details, Person},
 	diff::{Body, FileDiff, Hunk, Line, LineKind},
+	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment},
 	partial::{Applied, LineId, PartialError, Take},
 	references::{Branch, Mapping, Place, References, RemoteBranch, Tag},
