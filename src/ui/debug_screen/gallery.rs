@@ -258,6 +258,10 @@ impl Lists {
 			}
 			FileState::Conflicted(conflict) => format!("conflict {conflict:?}"),
 			FileState::Untracked => String::from("untracked"),
+			FileState::InChange { change: made, is_conflicted } => {
+				let conflict = if is_conflicted { ", in conflict" } else { "" };
+				format!("in the change {}{conflict}", change(made))
+			}
 		}
 	}
 }
@@ -424,7 +428,16 @@ impl Render for Drawings {
 			("h", &["i"], ""),
 			("i", &[], ""),
 		];
-		let main = Branch { name: "main".into(), commit: "a".into(), upstream: None, follows: None, is_head: true };
+		let main = Branch {
+			name: "main".into(),
+			commit: "a".into(),
+			upstream: None,
+			follows: None,
+			is_head: true,
+			is_immutable: false,
+			also_at: None,
+			behind: 0,
+		};
 		let references = References { branches: vec![main], ..References::default() };
 		let mut graph = NamedGraph::of(Some(&references), None);
 		let graph = commits.map(|(hash, parents, subject)| {

@@ -225,6 +225,14 @@ impl Preferences {
 		.detach();
 	}
 
+	/// saves edited files of jj by itself or only when i ask for it, in every repository that is open
+	pub fn save_when_asked(&mut self, only_then: bool, cx: &mut Context<Self>) {
+		if let Ok(runner) = &self.gooey.runner {
+			runner.save_when_asked(only_then);
+		}
+		self.change(move |settings| settings.saves_when_asked = only_then, cx);
+	}
+
 	/// keeps what was done for another length of time, from now on and in every repository that is open
 	pub fn keep_undo_for(&mut self, kept: UndoKept, cx: &mut Context<Self>) {
 		if let Ok(runner) = &self.gooey.runner {

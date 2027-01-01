@@ -32,9 +32,18 @@ pub enum Conflict {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileState {
-	Changed { staged: Option<Change>, unstaged: Option<Change> },
+	Changed {
+		staged: Option<Change>,
+		unstaged: Option<Change>,
+	},
 	Conflicted(Conflict),
 	Untracked,
+	/// a file of the current change of jj, which has nothing like an index
+	/// nothing changed in one that is in conflict just as it is in the parent
+	InChange {
+		change: Option<Change>,
+		is_conflicted: bool,
+	},
 }
 
 impl FileState {
@@ -60,6 +69,7 @@ impl FileState {
 			Self::Untracked
 				| Self::Changed { staged: Some(Change::Added | Change::Copied), .. }
 				| Self::Changed { staged: None, unstaged: Some(Change::Added | Change::Copied | Change::Renamed) }
+				| Self::InChange { change: Some(Change::Added | Change::Copied | Change::Renamed), .. }
 		)
 	}
 
@@ -114,6 +124,13 @@ pub enum Head {
 	Detached {
 		commit: String,
 	},
+	/// the current change of jj, which every edit goes into
+	Change {
+		commit: String,
+		change: String,
+		/// how many letters of the change id no other change begins with
+		unique: usize,
+	},
 }
 
 /// what is checked out in words: the name of the branch, or the start of the hash without one
@@ -124,6 +141,7 @@ impl Display for Head {
 				write!(formatter, "{}", branch.display())
 			}
 			Self::Detached { commit } => write!(formatter, "{} (detached)", Commit::short(commit)),
+			Self::Change { change, .. } => formatter.write_str(Commit::short(change)),
 		}
 	}
 }

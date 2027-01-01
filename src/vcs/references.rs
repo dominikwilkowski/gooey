@@ -5,6 +5,7 @@ use {
 		ffi::{OsStr, OsString},
 		fmt::{self, Display, Formatter},
 		os::unix::ffi::{OsStrExt, OsStringExt},
+		path::PathBuf,
 	},
 };
 
@@ -17,6 +18,13 @@ pub struct Branch {
 	pub follows: Option<Place>,
 	/// whether this is the branch that is checked out
 	pub is_head: bool,
+	/// whether jj refuses to change the commit, which git never does
+	pub is_immutable: bool,
+	/// the other places of a bookmark of jj that was moved here and elsewhere, and nothing where it is in no conflict
+	/// empty where it was deleted on one side
+	pub also_at: Option<Vec<String>>,
+	/// how many changes lead from a bookmark of jj to the current one, which bookmarks don't follow by themselves
+	pub behind: usize,
 }
 
 /// a branch on a remote, named with its remote in front as in `origin/main`
@@ -24,6 +32,7 @@ pub struct Branch {
 pub struct RemoteBranch {
 	pub name: OsString,
 	pub commit: String,
+	pub is_immutable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +42,19 @@ pub struct Tag {
 	pub object: String,
 	/// what the tag leads to in the end, which is the commit that the history shows the tag at
 	pub commit: String,
+	pub is_immutable: bool,
+}
+
+/// one of the folders that share a repository of jj, each with a current change of its own
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workspace {
+	pub name: OsString,
+	/// missing where jj never wrote it down, as in a repository that an old jj made
+	pub folder: Option<PathBuf>,
+	/// the commit of its current change
+	pub commit: String,
+	/// whether this is the one that was opened
+	pub is_current: bool,
 }
 
 /// every name that a repository has, sorted by its bytes as git lists them, which the searches here count on
@@ -49,6 +71,8 @@ pub struct References {
 	pub mappings: Vec<Mapping>,
 	/// the first remote that is a repository on github.com, as github names it: `owner/name`
 	pub github_name: Option<String>,
+	/// the workspaces of jj
+	pub workspaces: Vec<Workspace>,
 }
 
 impl References {

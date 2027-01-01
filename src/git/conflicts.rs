@@ -367,7 +367,7 @@ impl Repository {
 		}
 		let head = match &status.head {
 			Head::Unborn { .. } => None,
-			Head::Branch { commit, .. } | Head::Detached { commit } => Some(commit.as_str()),
+			Head::Branch { commit, .. } | Head::Detached { commit } | Head::Change { commit, .. } => Some(commit.as_str()),
 		};
 		let (message, label) = self.written_down(!files.is_empty()).await?;
 		let mut operation = match self.marked_operation(head).await? {

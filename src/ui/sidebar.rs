@@ -166,7 +166,7 @@ impl BranchRow {
 				marks: vec![Mark::Head],
 				kind: BranchKind::Commit,
 			}),
-			Head::Unborn { .. } | Head::Branch { .. } => None,
+			Head::Unborn { .. } | Head::Branch { .. } | Head::Change { .. } => None,
 		});
 		let branches = references.branches.iter().map(|branch| Self {
 			name: branch.name.to_string_lossy().into_owned(),

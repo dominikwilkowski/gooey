@@ -171,8 +171,10 @@ impl Repository {
 				.operand(format!("^{}", head.commit))?;
 			let commits = Self::read(&self.runner, commits, Warnings::SpoilTheAnswer).await?;
 			let commits = String::from_utf8_lossy(&commits);
-			let commits =
-				commits.lines().map(|commit| RemoteBranch { name: followed.name.clone(), commit: String::from(commit) });
+			let commits = commits.lines().map(|commit| {
+				let (name, commit) = (followed.name.clone(), String::from(commit));
+				RemoteBranch { name, commit, is_immutable: false }
+			});
 			news.commits = commits.collect();
 		}
 		Ok(news.some())

@@ -1,5 +1,5 @@
 use {
-	super::Repository,
+	super::{Field, Repository},
 	notify::{Event, PathOp, Watcher},
 	smol::{
 		Timer,
@@ -10,6 +10,7 @@ use {
 		collections::BTreeSet,
 		ffi::OsStr,
 		iter,
+		os::unix::ffi::OsStrExt,
 		path::{Path, PathBuf},
 		time::{Duration, Instant},
 	},
@@ -22,6 +23,8 @@ struct Watching {
 	top: PathBuf,
 	/// the git folder of this working tree and the one that it shares with others, which are mostly the same
 	git: [PathBuf; 2],
+	/// the folder of jj in this workspace and the one that it shares with others, in a repository that jj shares
+	jj: Option<[PathBuf; 2]>,
 	/// the activity log, which can lie in a repository that begins in my home
 	log: PathBuf,
 	/// the folders that git ignores, as far as it was asked, so that a build costs one question and not one for
@@ -38,11 +41,16 @@ impl Watching {
 	/// of more files than this only their folders are asked about, where a build is found out as well
 	const FILES_AT_ONCE: usize = 100;
 
-	async fn new(repository: Repository) -> Option<Self> {
+	async fn new(repository: Repository, jj: Option<[PathBuf; 2]>) -> Option<Self> {
 		let shared = repository.shared_directory().await.ok()?;
+		let jj = match jj {
+			Some([own, shared]) => Some([own.canonicalize().ok()?, shared.canonicalize().ok()?]),
+			None => None,
+		};
 		Some(Self {
 			top: repository.folder.canonicalize().ok()?,
 			git: [repository.git_directory.canonicalize().ok()?, shared.canonicalize().ok()?],
+			jj,
 			log: repository.runner.log().folder().canonicalize().ok()?,
 			repository,
 			ignored: BTreeSet::new(),
@@ -80,8 +88,24 @@ impl Watching {
 			(None, Some(name)) => Self::FILES.contains(&name) || name.ends_with("HEAD"),
 			(None, None) => false,
 		};
-		let is_ours = ["gooey", "refs/gooey"].map(|ours| inside.starts_with(ours));
-		is_known && inside.extension() != Some(OsStr::new("lock")) && is_ours == [false; 2]
+		// what jj keeps there holds its commits for git and says nothing that jj doesn't say itself
+		let is_ours = ["gooey", "refs/gooey", "refs/jj"].map(|ours| inside.starts_with(ours));
+		is_known && inside.extension() != Some(OsStr::new("lock")) && is_ours == [false; 3]
+	}
+
+	/// whether something in a folder of jj can change what shows, and nothing for what is in none
+	/// that is the state of the repository and the one of the files here, because jj writes one of the two with
+	/// everything that it does
+	/// every save puts a lock and a file for the moment beside them, also one that finds nothing to save, so only what is
+	/// known here counts, or each save would be heard and followed by another
+	fn shows_of_jj(&self, path: &Path) -> Option<bool> {
+		let [own, shared] = self.jj.as_ref()?;
+		if let Ok(inside) = path.strip_prefix(shared) {
+			let state = inside.strip_prefix("op_heads/heads").ok();
+			return Some(state.is_some_and(|state| Field::hash(state.as_os_str().as_bytes()).is_some()));
+		}
+		let inside = path.strip_prefix(own).ok()?;
+		Some(["working_copy/checkout", "working_copy/tree_state"].iter().any(|known| inside == Path::new(known)))
 	}
 
 	/// whether something among what was written can change what shows
@@ -91,12 +115,13 @@ impl Watching {
 			if path.starts_with(&self.log) {
 				continue;
 			}
-			match self.inside_git(&path) {
-				Some(inside) if Self::shows(&inside) => {
+			let shows = self.shows_of_jj(&path);
+			match shows.or_else(|| self.inside_git(&path).map(|inside| Self::shows(&inside))) {
+				Some(true) => {
 					self.ignored.clear();
 					return true;
 				}
-				Some(_) => {}
+				Some(false) => {}
 				// a file of rules counts whatever it says about itself
 				None if path.ends_with(".gitignore") => {
 					self.ignored.clear();
@@ -184,7 +209,12 @@ impl Repository {
 	/// one word at most waits to be heard, because one look at the repository answers for all of them
 	/// gives up without a word where the folders can't be watched, as those of a disk that is away
 	pub async fn watch(self, changed: Sender<()>) -> Option<()> {
-		let watching = Watching::new(self).await?;
+		self.watch_with_jj(None, changed).await
+	}
+
+	/// the same in a repository that jj shares, with the two folders of jj
+	pub(crate) async fn watch_with_jj(self, jj: Option<[PathBuf; 2]>, changed: Sender<()>) -> Option<()> {
+		let watching = Watching::new(self, jj).await?;
 		let (heard, events) = channel::unbounded();
 		let mut watcher = notify::recommended_watcher(move |event| {
 			heard.try_send(event).ok();
@@ -192,7 +222,7 @@ impl Repository {
 		.ok()?;
 		// all at once, because each one that is added later has the disk go through what it wrote down before, and
 		// on a busy mac that takes minutes
-		let folders = iter::once(&watching.top).chain(&watching.git);
+		let folders = iter::once(&watching.top).chain(&watching.git).chain(watching.jj.iter().flatten());
 		let folders = folders.map(PathOp::watch_recursive);
 		watcher.update_paths(folders.collect()).ok()?;
 		watching.listen(events, changed).await;
@@ -204,7 +234,7 @@ impl Repository {
 mod tests {
 	use {
 		super::Watching,
-		crate::{git::Repository, sandbox::Sandbox},
+		crate::{git::Repository, jj, sandbox::Sandbox},
 		notify::{Event, EventKind, event::Flag},
 		smol::{
 			Task, Timer,
@@ -236,6 +266,14 @@ mod tests {
 			Self { changes, _watching: smol::spawn(repository.watch(changed)) }
 		}
 
+		/// the same for a repository that jj shares
+		fn with_jj(sandbox: &Sandbox, folder: &Path) -> Self {
+			let opened = jj::Repository::open(folder, Arc::clone(sandbox.runner()), &[]);
+			let repository = smol::block_on(opened).expect("a repository");
+			let (changed, changes) = channel::bounded(1);
+			Self { changes, _watching: smol::spawn(repository.watch(changed)) }
+		}
+
 		fn hears_within(&self, wait: Duration) -> bool {
 			smol::block_on(future::or(async { self.changes.recv().await.is_ok() }, async {
 				Timer::after(wait).await;
@@ -257,7 +295,7 @@ mod tests {
 
 	impl Sandbox {
 		fn watching(&self, folder: &Path) -> Watching {
-			smol::block_on(Watching::new(self.open(folder))).expect("a repository")
+			smol::block_on(Watching::new(self.open(folder), None)).expect("a repository")
 		}
 
 		/// what somebody hears of events that come at once, and how many commands it took
@@ -561,5 +599,86 @@ mod tests {
 		assert_eq!(sandbox.text(&folder, &["status", "--porcelain", "-uall"]), "");
 		assert!(!sandbox.watching(&folder).is_told(&names[5000..]));
 		assert!(!sandbox.watching(&folder).is_told(&names));
+	}
+
+	#[test]
+	fn matters_test_of_jj_only_the_state_of_the_repository_and_of_the_files_counts() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("counts");
+		for (name, counts) in [
+			(".jj/repo/op_heads/heads/12ab", true),
+			(".jj/working_copy/checkout", true),
+			(".jj/working_copy/tree_state", true),
+			(".jj/working_copy/working_copy.lock", false),
+			(".jj/working_copy/.tmpAR5gd6", false),
+			(".jj/repo/op_heads/heads/lock", false),
+			(".jj/working_copy", false),
+			(".jj/repo/op_heads/heads", false),
+			(".jj/repo", false),
+			(".jj", false),
+			(".jj/repo/op_heads/lock", false),
+			(".jj/repo/op_store/operations/12ab", false),
+			(".jj/repo/index/segments/12ab", false),
+			(".jj/repo/store/extra/heads/12ab", false),
+			(".jj/.gitignore", false),
+			(".git/refs/jj/keep/12ab", false),
+			(".git/refs/heads/jj/keep", true),
+			(".git/HEAD", true),
+			("file", true),
+		] {
+			let own = folder.join(".jj");
+			let jj = Some([own.clone(), own.join("repo")]);
+			let mut watching = smol::block_on(Watching::new(sandbox.open(&folder), jj)).expect("a repository");
+			assert_eq!(watching.is_told(&[name]), counts, "{name}");
+		}
+	}
+
+	#[test]
+	fn watch_test_jj_in_terminal_shows() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("terminal");
+		let listener = Listener::with_jj(&sandbox, &folder);
+		listener.hears(|_| {
+			sandbox.jj(&folder, &["new"]);
+		});
+	}
+
+	#[test]
+	fn watch_test_edited_file_shows() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("edited");
+		let listener = Listener::with_jj(&sandbox, &folder);
+		listener.hears(|time| fs::write(folder.join("file"), time.to_string()).expect("written"));
+	}
+
+	#[test]
+	fn watch_test_save_without_edits_is_followed_by_nothing() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("quiet");
+		sandbox.jj_commit(&folder, "one");
+		let opened = jj::Repository::open(&folder, Arc::clone(sandbox.runner()), &[]);
+		let repository = smol::block_on(opened).expect("a repository");
+		let reads = || smol::block_on(repository.reading(false)).saved.expect("saved").took_something;
+		let listener = Listener::with_jj(&sandbox, &folder);
+		listener.hears(|time| fs::write(folder.join("file"), time.to_string()).expect("written"));
+		assert!(reads());
+		// what the save wrote is heard once more, and the look after that finds nothing new
+		while listener.hears_within(Duration::from_secs(2)) {}
+		for _ in 0..2 {
+			assert!(!reads());
+			assert!(!listener.hears_within(Duration::from_secs(2)));
+		}
+	}
+
+	#[test]
+	fn watch_test_change_in_the_first_workspace_shows_in_the_second() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("first");
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["workspace", "add", "../second"]);
+		let listener = Listener::with_jj(&sandbox, &sandbox.root().join("second"));
+		listener.hears(|_| {
+			sandbox.jj(&folder, &["new"]);
+		});
 	}
 }

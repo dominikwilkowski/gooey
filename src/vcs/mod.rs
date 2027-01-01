@@ -26,7 +26,7 @@ pub use {
 	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},
-	references::{Branch, Mapping, Place, References, RemoteBranch, Tag},
+	references::{Branch, Mapping, Place, References, RemoteBranch, Tag, Workspace},
 	repository::Repository,
 	revision::Revision,
 	signature::{Signature, SignedBy},

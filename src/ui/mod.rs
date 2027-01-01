@@ -673,7 +673,7 @@ impl Gooey {
 
 	/// the one runner of the app, or the reason why no command may run
 	/// it runs the git that i chose, also where that is gone, and the first one that is found without a choice, and
-	/// keeps what was done for as long as i chose
+	/// keeps what was done for as long as i chose, and saves as i chose
 	fn runner(support: &Path, chosen: &Settings) -> Result<Runner, LogError> {
 		let log = ActivityLog::open(&support.join("activity"))?;
 		let runner = Runner::new(PathBuf::from("git"), log, env::vars_os());
@@ -685,6 +685,7 @@ impl Gooey {
 			runner.use_jj(jj.clone());
 		}
 		runner.keep_undo_for(chosen.undo_kept.duration());
+		runner.save_when_asked(chosen.saves_when_asked);
 		Ok(runner)
 	}
 

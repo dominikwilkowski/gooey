@@ -25,7 +25,7 @@ use {
 		process::{self, Output},
 		sync::{
 			Arc, Mutex, OnceLock, PoisonError, RwLock,
-			atomic::{AtomicU64, Ordering},
+			atomic::{AtomicBool, AtomicU64, Ordering},
 		},
 		thread,
 		time::Duration,
@@ -156,6 +156,8 @@ pub struct Runner {
 	/// for how many seconds what was done can be undone, shared like the git, because the undo entries of every
 	/// repository that is open go by it
 	undo_kept: Arc<AtomicU64>,
+	/// whether edited files only go into the current change of jj when i ask for it, shared like the git
+	saves_when_asked: Arc<AtomicBool>,
 	/// where every copy says what it runs, once somebody listens
 	pub(super) reports: Arc<OnceLock<Sender<Report>>>,
 	pub(super) told: Told,
@@ -240,6 +242,7 @@ impl Runner {
 			avatar_slots: Arc::new(Semaphore::new(Self::AVATARS_AT_ONCE)),
 			index: None,
 			undo_kept: Arc::new(AtomicU64::new(UndoKept::default().duration().as_secs())),
+			saves_when_asked: Arc::default(),
 			reports: Arc::default(),
 			told: Told::ByTheRunner,
 			details: Arc::default(),
@@ -297,6 +300,15 @@ impl Runner {
 
 	pub fn undo_kept(&self) -> Duration {
 		Duration::from_secs(self.undo_kept.load(Ordering::Relaxed))
+	}
+
+	/// saves edited files of jj only when i ask for it from now on, or by itself again, in every repository that is open
+	pub fn save_when_asked(&self, only_then: bool) {
+		self.saves_when_asked.store(only_then, Ordering::Relaxed);
+	}
+
+	pub fn saves_when_asked(&self) -> bool {
+		self.saves_when_asked.load(Ordering::Relaxed)
 	}
 
 	/// the same runner, with the same log, whose commands go by an index of the app's own
@@ -363,6 +375,7 @@ impl Runner {
 			Program::Open => self.open.clone(),
 			Program::Trash => self.trash.clone(),
 			Program::Codesign | Program::Ditto => Path::new("/usr/bin").join(invocation.program.to_string()),
+			Program::Lsof => PathBuf::from("/usr/sbin/lsof"),
 			// found by its name in the folders of the command's own search path, where git finds it too, unless i chose one
 			other => {
 				let name = PathBuf::from(other.to_string());

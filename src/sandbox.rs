@@ -87,6 +87,13 @@ impl Sandbox {
 		Self::write_script(&self.root.join("curl"), script);
 	}
 
+	/// a shell script that a command of a test starts as its editor
+	pub fn set_editor(&self, script: &str) -> PathBuf {
+		let editor = self.root.join("editor");
+		Self::write_script(&editor, script);
+		editor
+	}
+
 	/// makes a shell script what opens things in other apps, which nothing does until then
 	pub fn set_open(&self, script: &str) {
 		Self::write_script(&self.root.join("open"), script);

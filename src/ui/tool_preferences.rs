@@ -239,8 +239,7 @@ impl Render for ToolPreferences {
 				.checked(!Settings::current(cx).saves_when_asked)
 				.on_click(cx.listener(|this, saves: &bool, _, cx| {
 					let saves = *saves;
-					let change = |settings: &mut Settings| settings.saves_when_asked = !saves;
-					this.preferences.update(cx, |preferences, cx| preferences.change(change, cx)).ok();
+					this.preferences.update(cx, |preferences, cx| preferences.save_when_asked(!saves, cx)).ok();
 					cx.notify();
 				}));
 			let saves = Preferences::line(saves).debug_selector(|| String::from("save edits"));

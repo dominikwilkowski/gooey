@@ -815,6 +815,7 @@ impl WorkingCopy {
 			}
 			Some(FileState::Untracked) => (empty(), Self::badge("?", theme.muted_foreground, cx).into_any_element()),
 			Some(FileState::Conflicted(conflict)) => Self::conflict_badges(conflict, cx).into(),
+			Some(FileState::InChange { change, .. }) => (Self::change_badge(change, cx).into_any_element(), empty()),
 			None => (empty(), empty()),
 		};
 		let in_conflict = change.is_some_and(|file| matches!(file.state, FileState::Conflicted(_)));
@@ -1027,7 +1028,7 @@ impl WorkingCopy {
 	/// none or one that is gone, and nothing where no branch is checked out
 	fn tracking(status: &Status) -> Option<SharedString> {
 		match (&status.head, &status.upstream) {
-			(Head::Detached { .. }, _) => None,
+			(Head::Detached { .. } | Head::Change { .. }, _) => None,
 			// git counts nothing against a branch that is gone, nor against any other before the first commit
 			(head, Some(upstream)) if upstream.ahead_behind.is_some() || matches!(head, Head::Unborn { .. }) => {
 				Some(upstream.name.to_string_lossy().into_owned().into())

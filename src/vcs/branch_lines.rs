@@ -251,9 +251,12 @@ mod tests {
 			for (name, commit) in branches {
 				let (name, commit) = (OsString::from(name), String::from(*commit));
 				match name.to_string_lossy().starts_with("origin/") {
-					true => references.remote_branches.push(RemoteBranch { name, commit }),
+					true => references.remote_branches.push(RemoteBranch { name, commit, is_immutable: false }),
 					false => {
-						references.branches.push(Branch { name, commit, upstream: None, follows: None, is_head: false });
+						let (upstream, follows, also_at) = (None, None, None);
+						let (is_head, is_immutable, behind) = (false, false, 0);
+						let branch = Branch { name, commit, upstream, follows, is_head, is_immutable, also_at, behind };
+						references.branches.push(branch);
 					}
 				}
 			}
@@ -367,7 +370,7 @@ mod tests {
 		let named = |mut references: References, head: &str| {
 			let tag = |name: &str, commit: &str| {
 				let commit = String::from(commit);
-				Tag { name: name.into(), object: commit.clone(), commit }
+				Tag { name: name.into(), object: commit.clone(), commit, is_immutable: false }
 			};
 			references.tags = vec![tag("v2", "b"), tag("v1", "a")];
 			let head = Head::Detached { commit: String::from(head) };

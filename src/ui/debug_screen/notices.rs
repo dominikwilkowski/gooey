@@ -128,7 +128,11 @@ impl Notices {
 		static MADE: AtomicUsize = AtomicUsize::new(1);
 		let some = |name: &str, count| {
 			let made = (0..count).map(|_| MADE.fetch_add(1, Ordering::Relaxed));
-			made.map(|made| RemoteBranch { name: name.into(), commit: format!("{made:040x}") }).collect::<Vec<_>>()
+			let made = made.map(|made| {
+				let (name, commit) = (name.into(), format!("{made:040x}"));
+				RemoteBranch { name, commit, is_immutable: false }
+			});
+			made.collect::<Vec<_>>()
 		};
 		Ok(Done::Found(News::pretend(some("origin/main", commits), some("origin/new-idea", branches))))
 	}

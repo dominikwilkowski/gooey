@@ -179,6 +179,7 @@ impl Session {
 					format!("\u{201c}{}\u{201d}", branch.display())
 				}
 				Head::Detached { commit } => String::from(Commit::short(commit)),
+				Head::Change { .. } => status.head.to_string(),
 			})
 		});
 		let head = head.ok().flatten();

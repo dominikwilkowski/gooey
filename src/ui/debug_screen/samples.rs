@@ -284,7 +284,10 @@ impl Samples {
 	}
 
 	pub fn news() -> News {
-		let branch = |name: &str, commit: &str| RemoteBranch { name: name.into(), commit: String::from(commit) };
+		let branch = |name: &str, commit: &str| {
+			let (name, commit) = (name.into(), String::from(commit));
+			RemoteBranch { name, commit, is_immutable: false }
+		};
 		News::pretend(
 			vec![branch("origin/main", Self::HASH), branch("origin/main", Self::OTHER)],
 			vec![branch("origin/new-idea", Self::OTHER)],

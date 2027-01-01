@@ -119,7 +119,7 @@ impl Repository {
 	const SIMILAR_FILES: usize = 50;
 
 	/// the letters that jj writes a change id with, so that nobody takes it for a commit id
-	fn is_change(letters: &str) -> bool {
+	pub(super) fn is_change(letters: &str) -> bool {
 		!letters.is_empty() && letters.bytes().all(|letter| (b'k'..=b'z').contains(&letter))
 	}
 
@@ -328,6 +328,13 @@ impl Repository {
 		Ok(commits.into_iter().skip(skip).take(count).collect())
 	}
 
+	/// the state that the repository is in now
+	pub(super) async fn latest_operation(&self) -> Result<String, Failure> {
+		let latest = ["operation", "log", "--no-graph", "--limit=1", "--template=id"];
+		let latest = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &latest)).await?;
+		Field::hash(&latest).ok_or(Failure::Unreadable(Unreadable::Log))
+	}
+
 	/// the state of the repository that a list is read in
 	/// it is looked up for the first part, and every part after it goes by the same one: a commit that is made between
 	/// two parts would otherwise push the rows down and show one twice
@@ -341,9 +348,7 @@ impl Repository {
 				return Ok(listed.operation.clone());
 			}
 		}
-		let latest = ["operation", "log", "--no-graph", "--limit=1", "--template=id"];
-		let latest = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &latest)).await?;
-		let operation = Field::hash(&latest).ok_or(Failure::Unreadable(Unreadable::Log))?;
+		let operation = self.latest_operation().await?;
 		*known() = Some(Listed { revset: String::from(revset), operation: operation.clone() });
 		Ok(operation)
 	}

@@ -339,7 +339,7 @@ impl Repository {
 		let status = inside.status().await?;
 		let commit = match status.head {
 			Head::Unborn { .. } => None,
-			Head::Branch { commit, .. } | Head::Detached { commit } => Some(commit),
+			Head::Branch { commit, .. } | Head::Detached { commit } | Head::Change { commit, .. } => Some(commit),
 		};
 		Ok(Some(if !status.files.is_empty() {
 			SubmoduleState::WithLocalChanges(commit)
@@ -648,7 +648,7 @@ impl Repository {
 		}
 		let status = inside.status().await?;
 		let is_held = match &status.head {
-			Head::Detached { commit } => inside.is_on_a_remote(commit).await?,
+			Head::Detached { commit } | Head::Change { commit, .. } => inside.is_on_a_remote(commit).await?,
 			Head::Branch { .. } | Head::Unborn { .. } => true,
 		};
 		if is_held && status.files.is_empty() { Ok(()) } else { Err(Failure::WorkInFormerFolder(path.to_path_buf())) }

@@ -60,6 +60,8 @@ pub enum Program {
 	Codesign,
 	/// the one of macos that unpacks an app without breaking its signature
 	Ditto,
+	/// the one of macos that says which folder a program works in
+	Lsof,
 }
 
 impl Display for Program {
@@ -77,6 +79,7 @@ impl Display for Program {
 			Self::Trash => "trash",
 			Self::Codesign => "codesign",
 			Self::Ditto => "ditto",
+			Self::Lsof => "lsof",
 		})
 	}
 }
@@ -201,6 +204,12 @@ impl Invocation {
 		let mut unzip = Self::tool(Program::Ditto, Effect::Writes, folder, &["-x", "-k"]);
 		unzip.options.extend([archive.into(), into.into()]);
 		unzip
+	}
+
+	/// asks in which folder every jj works that runs right now, and who started it
+	pub(super) fn running_jj(folder: &Path) -> Self {
+		let options = ["-w", "-a", "-c", "/^jj$/", "-d", "cwd", "-F", "pRn"];
+		Self::tool(Program::Lsof, Effect::Reads, folder, &options)
 	}
 
 	/// asks a program that may be a git which git it is, in a folder that has no say in the answer

@@ -6,6 +6,7 @@ mod download;
 mod invocation;
 mod masked;
 mod openssh;
+mod others;
 mod redactor;
 mod report;
 mod runner;
@@ -18,6 +19,7 @@ pub use {
 	invocation::{Effect, Invocation, InvocationError, Program},
 	masked::{Masked, Shown},
 	openssh::OpenSshVersion,
+	others::Others,
 	redactor::Redacted,
 	report::{Report, Reported, Subject},
 	runner::{Outcome, RunError, Runner},

@@ -214,7 +214,7 @@ impl Names<'_> {
 	fn here(&self, role: &'static str) -> Side {
 		match self.head {
 			Head::Branch { .. } | Head::Unborn { .. } => Side::named(role, self.head.to_string()),
-			Head::Detached { commit } => self.commit(role, commit),
+			Head::Detached { commit } | Head::Change { commit, .. } => self.commit(role, commit),
 		}
 	}
 

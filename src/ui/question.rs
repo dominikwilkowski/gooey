@@ -351,7 +351,7 @@ impl Question {
 			// between the index and the folder git shows a file as new, renamed or copied only where it was
 			// announced
 			FileState::Changed { unstaged, .. } => matches!(unstaged, Some(Change::Added | Change::Renamed | Change::Copied)),
-			FileState::Untracked => false,
+			FileState::Untracked | FileState::InChange { .. } => false,
 		};
 		match matches!(status.head, Head::Unborn { .. }) || status.files.iter().any(blocks) {
 			true => Err(Failure::NothingToSaveIn),

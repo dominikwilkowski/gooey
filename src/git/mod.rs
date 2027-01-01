@@ -293,23 +293,22 @@ impl Repository {
 
 	pub async fn references(&self) -> Result<References, Failure> {
 		let invocation = Invocation::git(Effect::Reads, &self.folder, &References::OPTIONS);
+		let output = Self::read(&self.runner, invocation, Warnings::SpoilTheAnswer);
+		let (output, remotes) = future::zip(output, self.remote_references()).await;
+		let References { branches, remote_branches, defaults, tags, .. } =
+			References::parse(&output?).ok_or(Failure::Unreadable(Unreadable::References))?;
+		Ok(References { branches, remote_branches, defaults, tags, ..remotes? })
+	}
+
+	/// the remotes and what the settings say about them, without a name that stands for a commit
+	pub(crate) async fn remote_references(&self) -> Result<References, Failure> {
 		// with the names that my settings give to addresses already put in
 		let addresses = Invocation::git(Effect::Reads, &self.folder, &["remote", "--verbose"]);
-		let ((output, addresses), (remotes, mappings)) = future::zip(
-			future::zip(
-				Self::read(&self.runner, invocation, Warnings::SpoilTheAnswer),
-				Self::read(&self.runner, addresses, Warnings::SpoilTheAnswer),
-			),
-			future::zip(self.remote_names(), self.mappings()),
-		)
-		.await;
-		let (references, addresses) = (References::parse(&output?), addresses?);
-		Ok(References {
-			remotes: remotes?,
-			mappings: mappings?,
-			github_name: References::github_name(&addresses),
-			..references.ok_or(Failure::Unreadable(Unreadable::References))?
-		})
+		let addresses = Self::read(&self.runner, addresses, Warnings::SpoilTheAnswer);
+		let (addresses, (remotes, mappings)) =
+			future::zip(addresses, future::zip(self.remote_names(), self.mappings())).await;
+		let github_name = References::github_name(&addresses?);
+		Ok(References { remotes: remotes?, mappings: mappings?, github_name, ..References::default() })
 	}
 
 	/// the name of every remote

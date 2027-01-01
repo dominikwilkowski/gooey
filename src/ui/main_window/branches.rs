@@ -210,7 +210,7 @@ impl MainWindow {
 		let status = open.session.read(cx).status.ready();
 		match status.map(|status| &status.head) {
 			Some(Head::Branch { branch, .. } | Head::Unborn { branch }) => branch.to_string_lossy().into_owned(),
-			Some(Head::Detached { commit }) => commit.clone(),
+			Some(Head::Detached { commit } | Head::Change { commit, .. }) => commit.clone(),
 			None => String::new(),
 		}
 	}
