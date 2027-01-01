@@ -456,7 +456,8 @@ impl WorkingCopy {
 	fn held_back<'app>(&self, cx: &'app App) -> Option<&'app HeldBack> {
 		let session = self.session.read(cx);
 		session.status.ready()?;
-		session.saved.as_ref()?.as_ref().err()
+		// the app itself is done in a moment, and a bar would only flash
+		session.saved.as_ref()?.as_ref().err().filter(|reason| **reason != HeldBack::Busy)
 	}
 
 	/// says why they may be out of date, with what helps
@@ -472,7 +473,7 @@ impl WorkingCopy {
 		let buttons = match reason {
 			HeldBack::Setting | HeldBack::Lfs | HeldBack::GitHalfway(_) => vec![refresh()],
 			// it is saved by itself as soon as that one is done
-			HeldBack::OtherJj(_) => Vec::new(),
+			HeldBack::OtherJj(_) | HeldBack::Busy => Vec::new(),
 			HeldBack::Stale => vec![
 				Button::new("bar-update")
 					.debug_selector(|| String::from("bar Update"))

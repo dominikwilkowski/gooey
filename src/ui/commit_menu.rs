@@ -5,7 +5,8 @@ use {
 	},
 	crate::{
 		git::Action,
-		vcs::{self, Commit, Tool},
+		jj::{self, Target},
+		vcs::{self, Commit, Head, Tool},
 	},
 	gpui::{App, ClipboardItem, Entity, WeakEntity, Window},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -20,6 +21,10 @@ pub enum CommitMenu {
 	CopyChange,
 	CopyHash,
 	CopyInfo,
+	/// begins a change on top, which only jj does without a name
+	New,
+	/// goes on with a change that is there, which only jj does
+	Edit,
 	CheckOut,
 	Reset,
 	Revert,
@@ -67,8 +72,7 @@ impl CommitMenu {
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
 	];
-	/// everything else here is a command of git
-	const OF_JJ: [&'static [Self]; 1] = [&[Self::CopyChange, Self::CopyHash, Self::CopyInfo]];
+	const OF_JJ: [&'static [Self]; 2] = [&[Self::CopyChange, Self::CopyHash, Self::CopyInfo], &[Self::New, Self::Edit]];
 
 	fn groups(tool: Tool) -> &'static [&'static [Self]] {
 		match tool {
@@ -85,6 +89,11 @@ impl CommitMenu {
 			Self::CopyHash if commit.revision.is_some() => String::from("Copy Commit ID"),
 			Self::CopyHash => String::from("Copy Commit Hash"),
 			Self::CopyInfo => String::from("Copy Commit Details"),
+			Self::New => String::from("New Change on Top"),
+			Self::Edit => {
+				let change = commit.revision.as_ref().map(|revision| revision.change.short().to_string());
+				format!("Edit \u{201c}{}\u{201d}", change.unwrap_or_default())
+			}
 			Self::CheckOut => named("Check Out"),
 			Self::Reset => format!("{}\u{2026}", named(&format!("Reset {} to", BranchMenu::shortened(head)))),
 			Self::Revert => format!("{}\u{2026}", named("Revert")),
@@ -100,6 +109,8 @@ impl CommitMenu {
 			Self::CopyChange => Chosen::Copy(Self::change(commit).unwrap_or_default()),
 			Self::CopyHash => Chosen::Copy(commit.hash.clone()),
 			Self::CopyInfo => Chosen::Copy(Self::info(commit, zone)),
+			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
+			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
 			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash)).into()),
 			Self::Reset => Chosen::Ask(Box::new(Question::reset(&commit.hash))),
 			Self::Revert => Chosen::Ask(Box::new(Question::revert(&commit.hash))),
@@ -112,6 +123,23 @@ impl CommitMenu {
 	/// the change id as jj takes it, also where the change has several versions
 	fn change(commit: &Commit) -> Option<String> {
 		commit.revision.as_ref().map(|revision| revision.change.to_string())
+	}
+
+	fn target(commit: &Commit) -> Target {
+		let change = commit.revision.as_ref().map(|revision| revision.change.target(&commit.hash));
+		change.unwrap_or_else(|| Target::Commit(commit.hash.clone()))
+	}
+
+	/// whether the entry has nothing to offer for this commit, where `head` is what is checked out
+	/// the reset waits for a switch, because it would move the branch that the switch brings
+	fn is_off(self, commit: &Commit, head: Option<&Head>, moves_head: bool) -> bool {
+		let is_head = || matches!(head, Some(Head::Change { commit: current, .. }) if *current == commit.hash);
+		let is_immutable = || commit.revision.as_ref().is_some_and(|revision| revision.immutable.is_some());
+		match self {
+			Self::Reset => moves_head,
+			Self::Edit => is_immutable() || is_head(),
+			_ => false,
+		}
 	}
 
 	/// what the list shows of a commit, as text to paste somewhere
@@ -129,20 +157,23 @@ impl CommitMenu {
 	}
 
 	/// the menu of one commit, where everything that changes the repository goes through its session
-	/// the reset waits for a switch, because it would move the branch that the switch brings
 	pub fn filled(menu: PopupMenu, commit: &Commit, session: &Entity<Session>, cx: &App) -> PopupMenu {
 		let mut menu = menu;
-		let moves_head = session.read(cx).moves_head();
-		let groups = Self::groups(session.read(cx).repository.tool());
+		let open = session.read(cx);
+		let groups = Self::groups(open.repository.tool());
+		let (moves_head, checked_out) = (open.moves_head(), open.status.ready().map(|status| &status.head));
+		// nobody made the first change of all, and nobody can go on with it
+		let is_root = commit.revision.as_ref().is_some_and(|revision| revision.change.is_root());
 		let session = session.downgrade();
 		let head = Session::head_in_words(&session, cx);
 		for (number, group) in groups.iter().enumerate() {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in *group {
+			for entry in group.iter().filter(|entry| !is_root || **entry != Self::Edit) {
 				let (commit, session) = (commit.clone(), session.clone());
-				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(*entry == Self::Reset && moves_head);
+				let is_off = entry.is_off(&commit, checked_out, moves_head);
+				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(is_off);
 				menu = menu.item(
 					item.on_click(move |_, window, cx| entry.chosen(&commit, &TimeZone::system()).follow(&session, window, cx)),
 				);
@@ -159,9 +190,10 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{Action, Done},
+			jj::{self, Target},
 			sandbox::Sandbox,
 			ui::question::Field,
-			vcs::{self, ChangeId, Commit, Revision, Tool},
+			vcs::{self, ChangeId, Commit, Head, Immutable, Revision, Tool},
 		},
 		jiff::tz::TimeZone,
 		std::{ffi::OsString, os::unix::ffi::OsStringExt},
@@ -207,14 +239,21 @@ mod tests {
 	}
 
 	#[test]
-	fn menu_test_only_copies_in_a_jj_repository() {
+	fn groups_test_jj_has_copies_and_what_goes_on_with_one_version_of_a_change() {
 		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: Some(1) };
 		let revision = Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
 		let commit = Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
 		let entries = CommitMenu::groups(Tool::Jj).concat();
 		let labels = entries.iter().map(|entry| entry.label(&commit, "")).collect::<Vec<_>>();
-		assert_eq!(labels, ["Copy Change ID", "Copy Commit ID", "Copy Commit Details"]);
-		let copied = entries.iter().map(|entry| match entry.chosen(&commit, &TimeZone::UTC) {
+		let edit = "Edit \u{201c}kkkkkkkk/1\u{201d}";
+		assert_eq!(labels, ["Copy Change ID", "Copy Commit ID", "Copy Commit Details", "New Change on Top", edit]);
+		let (copies, actions) = entries.split_at(3);
+		let version = || Target::Commit(commit.hash.clone());
+		for (entry, expected) in actions.iter().zip([jj::Action::New(version()), jj::Action::Edit(version())]) {
+			let chosen = entry.chosen(&commit, &TimeZone::UTC);
+			assert!(matches!(&chosen, Chosen::Act(vcs::Action::Jj(action)) if *action == expected), "{chosen:?}");
+		}
+		let copied = copies.iter().map(|entry| match entry.chosen(&commit, &TimeZone::UTC) {
 			Chosen::Copy(text) => text,
 			other => panic!("{entry:?} does {other:?}"),
 		});
@@ -223,6 +262,26 @@ mod tests {
 		assert_eq!(*change, format!("{}/1", "k".repeat(32)));
 		assert_eq!(*hash, commit.hash);
 		assert!(info.starts_with(&format!("{change}\n{hash}\n--author main")), "{info}");
+	}
+
+	#[test]
+	fn groups_test_menu_of_an_immutable_change_has_no_edit() {
+		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: None };
+		let revision = Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let of = |revision| Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
+		let mine = of(revision.clone());
+		let locked = of(Revision { immutable: Some(Immutable::InTrunk), ..revision });
+		let head = |commit: &str| Head::Change { commit: String::from(commit), change: "k".repeat(32), unique: 2 };
+		let (here, elsewhere) = (head(&mine.hash), head("other"));
+		for (commit, head, expected) in [(&mine, &elsewhere, false), (&mine, &here, true), (&locked, &elsewhere, true)] {
+			assert_eq!(CommitMenu::Edit.is_off(commit, Some(head), false), expected);
+			// one on top is always possible
+			assert!(!CommitMenu::New.is_off(commit, Some(head), true));
+		}
+		assert!(matches!(
+			CommitMenu::Edit.chosen(&mine, &TimeZone::UTC),
+			Chosen::Act(vcs::Action::Jj(jj::Action::Edit(Target::Change(letters)))) if letters == "k".repeat(32)
+		));
 	}
 
 	#[test]

@@ -7,6 +7,7 @@ use {
 			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
 			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
 		},
+		jj::HeldBack,
 		undo::JournalError,
 		update::UpdateError,
 		vcs::{
@@ -151,6 +152,8 @@ impl Samples {
 				Failure::Journal(JournalError::Write(ErrorKind::StorageFull)),
 			],
 			Failure::ChangedSince => [Failure::ChangedSince],
+			Failure::RewrittenSince => [Failure::RewrittenSince],
+			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
 			Failure::OnlyAsAWhole => [Failure::OnlyAsAWhole],
 			Failure::Inseparable => [Failure::Inseparable],
 			Failure::UndoStale(_) => [Failure::UndoStale(String::from("Commit"))],

@@ -23,7 +23,7 @@ use {
 	},
 };
 pub use {
-	action::Action,
+	action::{Action, Target},
 	reading::{HeldBack, LeftOut, Reading, Saved},
 };
 
@@ -64,7 +64,9 @@ impl Repository {
 	/// has jj put the git that a repository keeps inside of its own folder beside that one, where git finds it
 	/// jj saves the edited files into the current change first, as it does with every command of mine
 	pub async fn colocate(folder: &Path, runner: &Arc<Runner>) -> Result<(), Failure> {
-		let outcome = Self::run_to_the_end(runner, folder, &["git", "colocation", "enable"]).await?;
+		let asked = Invocation::jj(Effect::Writes, folder, &["git", "colocation", "enable"]);
+		// the app opens no repository like that, so nothing else of it can be at work there
+		let outcome = Self::run_to_the_end(runner, asked, ()).await?;
 		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 

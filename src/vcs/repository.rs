@@ -130,7 +130,7 @@ impl Repository {
 	) -> Result<Done, Failure> {
 		match (self, action) {
 			(Self::Git(repository), Action::Git(action)) => repository.apply_until(action, seen, undoable, stopped).await,
-			(Self::Jj(_), Action::Jj(action)) => match action {},
+			(Self::Jj(repository), Action::Jj(action)) => repository.apply(action).await,
 			(Self::Git(_) | Self::Jj(_), action) => Err(Failure::OnlyIn(action.tool())),
 		}
 	}
@@ -308,6 +308,7 @@ mod tests {
 		super::Repository,
 		crate::{
 			git::{Action, FetchFrom},
+			jj::{self, Target},
 			sandbox::Sandbox,
 			vcs::{Failure, Tool, Undoable},
 		},
@@ -327,6 +328,12 @@ mod tests {
 			assert_eq!(smol::block_on(applied), Err(Failure::OnlyIn(Tool::Git)), "{words}");
 		}
 		assert_eq!(sandbox.entries().len(), commands);
+		let of_git = Repository::from(sandbox.open(&sandbox.repository("git")));
+		let opened = sandbox.entries().len();
+		let new = jj::Action::New(Target::Current).into();
+		let applied = smol::block_on(of_git.apply_until(new, None, &nothing, &stopped));
+		assert_eq!(applied, Err(Failure::OnlyIn(Tool::Jj)));
+		assert_eq!(sandbox.entries().len(), opened);
 	}
 
 	#[test]

@@ -25,6 +25,7 @@ use {
 	},
 	crate::{
 		git::StashedFile,
+		jj,
 		vcs::{Body, Change, ChangeId, Commit, Details, Failure, FileDiff, LineKind, Person, Tool},
 	},
 	gpui::{
@@ -1171,6 +1172,14 @@ impl Render for Changeset {
 			// jj says the change only with everything else
 			Tool::Jj => Some(CopiedHash::change(content?.change.as_ref()?, true)),
 		});
+		let new = self.shown.as_ref().and_then(|shown| {
+			let target = content?.change.as_ref()?.target(&shown.commit);
+			let session = self.session.downgrade();
+			let button = Button::new("new-change").debug_selector(|| String::from("details New")).label("New").small();
+			Some(button.on_click(move |_, window, cx| {
+				Session::begin(&session, jj::Action::New(target.clone()), window, cx);
+			}))
+		});
 		let shown = self.shown.as_ref().filter(|_| content.is_some());
 		let signatures = self.session.read(cx).signatures.clone();
 		let signature =
@@ -1203,6 +1212,7 @@ impl Render for Changeset {
 					.children(id),
 			)
 			.child(div().flex_1())
+			.children(new)
 			// the message with its images is out of sight while the files show
 			.children(self.tree.is_none().then(|| shown.images.clone()))
 			// a stash is spread over several commits, and none of them has all of its files

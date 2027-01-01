@@ -285,10 +285,13 @@ mod tests {
 			("activities.rs", 1),
 			// hands it on to a whole repository, for the session below
 			("git/mod.rs", 1),
+			("jj/mod.rs", 1),
 			// the lists of github, which say so themselves
 			("ui/repositories/hosted.rs", 1),
 			// the queue of changes, and the question about default branches
 			("ui/session.rs", 2),
+			// hands it on to the repository of either tool, for that queue
+			("vcs/repository.rs", 2),
 		];
 		assert_eq!(quiet, shown.map(|(name, times)| (String::from(name), times)));
 	}

@@ -1,6 +1,9 @@
-use std::{
-	ffi::OsStr,
-	fmt::{self, Display, Formatter},
+use {
+	crate::jj::Target,
+	std::{
+		ffi::OsStr,
+		fmt::{self, Display, Formatter},
+	},
 };
 
 /// why jj refuses to change a commit, by the rules that it comes with
@@ -49,6 +52,15 @@ impl ChangeId {
 		match subject.is_empty() {
 			true => String::from("(no description set)"),
 			false => subject.to_string_lossy().into_owned(),
+		}
+	}
+
+	/// what an action on the version with this hash is about
+	/// the letters alone name all versions of a change, or the one that took the place of this one
+	pub fn target(&self, hash: &str) -> Target {
+		match self.offset {
+			Some(_) => Target::Commit(String::from(hash)),
+			None => Target::Change(self.letters.clone()),
 		}
 	}
 

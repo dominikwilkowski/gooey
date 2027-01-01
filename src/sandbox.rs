@@ -504,7 +504,7 @@ impl Sandbox {
 	/// on a stack of half the size that the threads behind the interface have, because a change that needs more
 	/// ends the whole app
 	pub fn apply(&self, folder: &Path, action: impl Into<vcs::Action>) -> Result<Done, Failure> {
-		let vcs::Action::Git(action) = action.into();
+		let vcs::Action::Git(action) = action.into() else { panic!("only a repository of git is opened here") };
 		let repository = self.open(folder);
 		thread::scope(|scope| {
 			let small = thread::Builder::new().stack_size(384 * 1024);

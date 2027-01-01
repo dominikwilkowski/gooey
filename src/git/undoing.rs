@@ -205,10 +205,7 @@ impl Repository {
 		// an undo in the middle of a commit would take back what that commit is about to hold
 		let _alone = match action {
 			// nobody waits for this one, so it is left out while something else goes on
-			Action::FetchInBackground => {
-				let journal = Journal::new(&self.shared_directory().await?);
-				journal.try_lock()?.ok_or(Failure::NotStarted)?
-			}
+			Action::FetchInBackground => self.try_alone().await?.ok_or(Failure::NotStarted)?,
 			_ => self.alone().await?,
 		};
 		// a change that is refused halfway can have no undo, so what is allowed as it begins holds until its end
@@ -230,9 +227,14 @@ impl Repository {
 	/// the lock that keeps two changes of the repository apart, held for as long as the returned file is open
 	/// it is a file in the git directory, so it also holds for another window and a second app, and it is the git
 	/// directory that every working tree of the repository shares, as they share its branches and stashes
-	pub(super) async fn alone(&self) -> Result<File, Failure> {
+	pub(crate) async fn alone(&self) -> Result<File, Failure> {
 		let journal = Journal::new(&self.shared_directory().await?);
 		Ok(smol::unblock(move || journal.lock()).await?)
+	}
+
+	/// the same lock for what doesn't wait, and nothing while something else holds it
+	pub(crate) async fn try_alone(&self) -> Result<Option<File>, Failure> {
+		Ok(Journal::new(&self.shared_directory().await?).try_lock()?)
 	}
 
 	/// the names of the files that git wrote over during an action, with the newest entry where taking that back

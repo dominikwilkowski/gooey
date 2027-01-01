@@ -18,7 +18,17 @@ impl Others {
 	const REST: Duration = Duration::from_millis(250);
 
 	/// every jj that others run in a folder or somewhere below it, and nothing where none runs there
+	/// an own jj that starts git is there twice for a moment, and the second one has become that git by the next look
 	pub async fn running_jj(runner: &Runner, folder: &Path) -> Result<Option<Self>, Failure> {
+		let mut others = Self::seen(runner, folder).await?;
+		if !others.0.is_empty() {
+			let still_there = Self::seen(runner, folder).await?;
+			others.0.retain(|process| still_there.0.contains(process));
+		}
+		Ok((!others.0.is_empty()).then_some(others))
+	}
+
+	async fn seen(runner: &Runner, folder: &Path) -> Result<Self, Failure> {
 		let outcome = runner.run(Invocation::running_jj(folder)).await.map_err(Failure::Run)?;
 		// it ends with 1 where it found none, and also where it was asked for something that it doesn't know
 		if !outcome.succeeded() && (outcome.exit != Some(1) || !outcome.errors.is_empty()) {
@@ -26,8 +36,7 @@ impl Others {
 		}
 		// the system names the real folder, and a repository can be opened through a link
 		let folder = fs::canonicalize(folder).await.map_err(|error| Failure::FileUnreadable(error.kind()))?;
-		let others = Self::parse(&String::from_utf8_lossy(&outcome.output), &folder, process::id());
-		Ok((!others.0.is_empty()).then_some(others))
+		Ok(Self::parse(&String::from_utf8_lossy(&outcome.output), &folder, process::id()))
 	}
 
 	/// one line for each thing, which begins with a letter: a process, who started it and the folder that it works in

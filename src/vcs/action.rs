@@ -15,7 +15,6 @@ use {
 
 /// one change of a repository that the app makes, with the tool that only one of them belongs to
 #[derive(Clone, Debug, PartialEq)]
-#[expect(clippy::large_enum_variant, reason = "jj has no action yet, and its first one brings the sizes together")]
 pub enum Action {
 	Git(git::Action),
 	Jj(jj::Action),

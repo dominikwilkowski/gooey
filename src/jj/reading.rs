@@ -13,6 +13,7 @@ use {
 		collections::{BTreeMap, BTreeSet},
 		ffi::{OsStr, OsString},
 		fmt::{self, Display, Formatter},
+		fs::File,
 		io::ErrorKind,
 		os::unix::{
 			ffi::{OsStrExt, OsStringExt},
@@ -73,6 +74,8 @@ pub enum HeldBack {
 	/// somebody else is at work, such as a description that waits in an editor, and a change that two change at once
 	/// falls apart into two
 	OtherJj(Others),
+	/// the app itself changes something here, or saves for another window
+	Busy,
 	/// git has begun something and not ended it, which jj would take for finished
 	GitHalfway(git::Operation),
 	/// another workspace changed what this one stands on, and the files on the disk are still the old ones
@@ -86,6 +89,7 @@ impl Display for HeldBack {
 			Self::Setting => "This may be out of date. Refresh to see your files as they are now.",
 			Self::Lfs => "This repository uses Git LFS, and jj would save the big files themselves. Refresh to save anyway.",
 			Self::OtherJj(_) => "Another jj is running in this folder. Gooey saves once it's done.",
+			Self::Busy => "Gooey is changing something in this repository. It saves once that's done.",
 			Self::GitHalfway(git::Operation::Patches) => {
 				"Git is in the middle of applying patches. Finish or abort it in Terminal, then refresh."
 			}
@@ -105,6 +109,12 @@ impl Display for HeldBack {
 			}
 			Self::Failed(_) => "Your files couldn't be saved, so this may be out of date.",
 		})
+	}
+}
+
+impl From<Failure> for HeldBack {
+	fn from(failure: Failure) -> Self {
+		Self::Failed(failure)
 	}
 }
 
@@ -267,17 +277,15 @@ impl Repository {
 		Reading { status, references, operation, saved }
 	}
 
+	/// saves what a refresh finds on the disk, where that is safe and nothing else of the app is at work
 	async fn save(&self, is_asked_for: bool) -> Result<Saved, HeldBack> {
-		let runner = self.git.runner();
 		let waits_for_me = match is_asked_for {
 			true => None,
-			false if runner.saves_when_asked() => Some(HeldBack::Setting),
-			false => self.has_lfs().await.map_err(HeldBack::Failed)?.then_some(HeldBack::Lfs),
+			false if self.git.runner().saves_when_asked() => Some(HeldBack::Setting),
+			false => self.has_lfs().await?.then_some(HeldBack::Lfs),
 		};
-		let status = self.git.status().await.map_err(HeldBack::Failed)?;
-		// before the save, so that what is written meanwhile counts as not saved
-		let files = self.on_disk(&status).await;
 		if let Some(reason) = waits_for_me {
+			let files = self.on_disk(&self.git.status().await?).await;
 			// what a save writes is heard like everything else, and must not bring the question up again
 			return match &*self.last_save() {
 				Some(last) if last.files == files => {
@@ -286,17 +294,28 @@ impl Repository {
 				_ => Err(reason),
 			};
 		}
-		if let Some(operation) = self.git_halfway(status).await.map_err(HeldBack::Failed)? {
+		let alone = self.git.try_alone().await?.ok_or(HeldBack::Busy)?;
+		self.save_alone(&Arc::new(alone)).await
+	}
+
+	/// saves the files on the disk for whoever holds the lock that keeps everything else of the app from writing,
+	/// because two that write at once leave a change with two versions
+	pub(super) async fn save_alone(&self, alone: &Arc<File>) -> Result<Saved, HeldBack> {
+		let status = self.git.status().await?;
+		// before the save, so that what is written meanwhile counts as not saved
+		let files = self.on_disk(&status).await;
+		if let Some(operation) = self.git_halfway(status).await? {
 			return Err(HeldBack::GitHalfway(operation));
 		}
 		// the last question, because another one can start at any time
-		if let Some(others) = Others::running_jj(runner, self.folder()).await.map_err(HeldBack::Failed)? {
+		if let Some(others) = Others::running_jj(self.git.runner(), self.folder()).await? {
 			return Err(HeldBack::OtherJj(others));
 		}
-		let outcome = Self::run_to_the_end(runner, self.folder(), &["util", "snapshot"]).await.map_err(HeldBack::Failed)?;
+		let asked = Invocation::jj(Effect::Writes, self.folder(), &["util", "snapshot"]);
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, Arc::clone(alone)).await?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
-			let saved = Saved::parse(&said).ok_or(HeldBack::Failed(Failure::Unreadable(Unreadable::Status)))?;
+			let saved = Saved::parse(&said).ok_or(Failure::Unreadable(Unreadable::Status))?;
 			*self.last_save() = Some(LastSave { files, left_out: saved.left_out.clone() });
 			Ok(saved)
 		} else if said.contains("The working copy is stale") {
@@ -306,24 +325,36 @@ impl Repository {
 		}
 	}
 
+	/// waits until nothing else of the app is at work here
+	pub async fn until_free(&self) -> Result<(), Failure> {
+		self.git.alone().await.map(drop)
+	}
+
 	/// brings the files on the disk up to what the current change holds by now
 	/// jj saves what was edited meanwhile into the change as it was, which stays in the history
 	pub async fn update_stale(&self) -> Result<(), Failure> {
-		let outcome = Self::run_to_the_end(self.git.runner(), self.folder(), &["workspace", "update-stale"]).await?;
+		let alone = self.git.alone().await?;
+		let asked = Invocation::jj(Effect::Writes, self.folder(), &["workspace", "update-stale"]);
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, alone).await?;
 		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 
 	/// runs what writes, also when whoever asked is gone before it has ended, because a jj that is stopped while it
 	/// writes leaves locks behind
+	/// what is `held` is let go of after that, and not when whoever asked is gone
 	pub(super) async fn run_to_the_end(
 		runner: &Arc<Runner>,
-		folder: &Path,
-		options: &[&'static str],
+		asked: Invocation,
+		held: impl Send + 'static,
 	) -> Result<Outcome, Failure> {
-		let asked = Invocation::jj(Effect::Writes, folder, options);
 		let (ended, end) = channel::bounded(1);
 		let runner = Arc::clone(runner);
-		smol::spawn(async move { ended.send(runner.run(asked).await).await }).detach();
+		smol::spawn(async move {
+			let outcome = runner.run(asked).await;
+			drop(held);
+			ended.send(outcome).await
+		})
+		.detach();
 		let outcome = end.recv().await.unwrap_or(Err(RunError::Interrupted(ErrorKind::UnexpectedEof)));
 		outcome.map_err(Failure::Run)
 	}
@@ -439,7 +470,7 @@ mod tests {
 		}
 
 		/// how many states jj knows of the repository, which every save with a change in it adds one to
-		fn jj_states(&self, folder: &Path) -> usize {
+		pub fn jj_states(&self, folder: &Path) -> usize {
 			let log = ["operation", "log", "--no-graph", "--template=\".\""];
 			self.run(Invocation::jj(Effect::Reads, folder, &log)).output.len()
 		}
@@ -516,6 +547,29 @@ mod tests {
 		let log = ["log", "--no-graph", "--revisions=@", "--template=description ++ divergent ++ diff.files().len()"];
 		let said = sandbox.run(Invocation::jj(Effect::Reads, &folder, &log)).output;
 		assert_eq!(String::from_utf8_lossy(&said), "words\nfalse1");
+	}
+
+	#[test]
+	fn save_test_nothing_while_the_app_changes_something_in_any_workspace() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("first");
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["workspace", "add", "../second"]);
+		let second = sandbox.root().join("second");
+		let at_work = smol::block_on(sandbox.open_jj(&folder).git.alone()).expect("nothing else is at work");
+		for folder in [&folder, &second] {
+			fs::write(folder.join("edit"), "1").expect("a file");
+			for is_asked_for in [false, true] {
+				let reading = sandbox.jj_reading(folder, is_asked_for);
+				assert_eq!(reading.saved, Err(HeldBack::Busy));
+				// it shows all the same, only as it was
+				assert!(reading.status.is_ok() && reading.references.is_ok() && reading.files().is_empty());
+			}
+		}
+		drop(at_work);
+		for folder in [&folder, &second] {
+			assert!(sandbox.jj_reading(folder, false).saved.expect("saved").took_something);
+		}
 	}
 
 	#[test]

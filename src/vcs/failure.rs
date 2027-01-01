@@ -3,6 +3,7 @@ use {
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, Redacted, RunError},
 		git::{Allowed, HostName, LoginFailure},
+		jj::HeldBack,
 		undo::{Entry, JournalError},
 	},
 	std::{
@@ -71,6 +72,10 @@ pub enum Failure {
 	/// the index or a working file is no longer what the app read: for the diff on screen, or for the copies that
 	/// an action keeps before it starts
 	ChangedSince,
+	/// the change of jj that was clicked has another version by now, several of them or none
+	RewrittenSince,
+	/// what kept the files from being saved, without which nothing else may change
+	HeldBack(Box<HeldBack>),
 	/// the change has no lines that could go into the index one by one
 	OnlyAsAWhole,
 	/// the picked lines can't be taken without the change that gives the old last line its line feed
@@ -578,6 +583,10 @@ impl Display for Failure {
 			Self::ChangedSince => formatter.write_str(
 				"A file has changed since Gooey read it, so nothing was done. Try again",
 			),
+			Self::RewrittenSince => formatter.write_str(
+				"This change was rewritten or abandoned since Gooey read it, so nothing was done. Try again",
+			),
+			Self::HeldBack(reason) => reason.fmt(formatter),
 			Self::OnlyAsAWhole => formatter.write_str(
 				"This change can only be staged, unstaged or discarded as a whole file, not line by line",
 			),
@@ -951,6 +960,16 @@ impl Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+impl From<HeldBack> for Failure {
+	/// a save that failed has words of its own already
+	fn from(reason: HeldBack) -> Self {
+		match reason {
+			HeldBack::Failed(failure) => failure,
+			reason => Self::HeldBack(Box::new(reason)),
+		}
+	}
+}
 
 #[cfg(test)]
 mod tests {

@@ -1319,6 +1319,12 @@ impl MainWindow {
 			}
 		});
 		let undo = ToolbarButton { tooltip: undoing.clone(), ..undo.enabled(undoing.is_some()) };
+		let current = self.session().map(Entity::downgrade);
+		let new = ToolbarButton::new("New", IconName::Plus, move |_, window, cx| {
+			if let Some(session) = &current {
+				Session::begin(session, jj::Action::New(jj::Target::Current), window, cx);
+			}
+		});
 		let session = self.ready();
 		let session = session.map(|open| open.session.read(cx));
 		let has_badge =
@@ -1366,7 +1372,7 @@ impl MainWindow {
 				],
 				vec![finder, terminal, activity, undo],
 			],
-			Tool::Jj => vec![vec![open], vec![finder, terminal, activity]],
+			Tool::Jj => vec![vec![open], vec![new.enabled(self.ready().is_some())], vec![finder, terminal, activity]],
 		};
 		let apart = |width| div().w(px(width)).into_any_element();
 		let buttons = groups.into_iter().flat_map(|group| {
@@ -2033,6 +2039,7 @@ mod tests {
 				announcement::Announcement,
 				browser::{BlameWindow, FileHistoryWanted},
 				commit_area::CommitArea,
+				history::History,
 				main_window::Shown,
 				preferences::Preferences,
 				question::Question,
@@ -6402,6 +6409,42 @@ mod tests {
 		shown.open(&sandbox.root().join("beside"));
 		for name in of_git {
 			shown.place(name);
+		}
+	}
+
+	#[test]
+	fn toolbar_test_jj_has_new_and_git_does_not() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let mut on_top_of = sandbox.jj_id(&folder, "@");
+		// the one in the details is for the change that shows there, which is the current one here as well
+		for button in ["toolbar New", "details New"] {
+			let place = shown.place(button);
+			shown.cx.simulate_click(place, Modifiers::none());
+			shown.until("a new change", |shown| {
+				let current = shown.session(|session| match &session.status.ready()?.head {
+					Head::Change { commit, .. } => Some(commit.clone()),
+					_ => None,
+				});
+				current.filter(|current| *current != on_top_of)
+			});
+			assert_eq!(sandbox.jj_id(&folder, "@-"), on_top_of, "{button}");
+			assert_eq!(shown.main.read_with(shown.cx, |main, _| main.section), Section::History);
+			let commit = sandbox.jj_id(&folder, "@");
+			let history = shown.main.read_with(shown.cx, |main, _| main.ready().expect("open").history.clone());
+			history.update_in(shown.cx, |history, window, cx| history.show_commit(&commit, window, cx));
+			shown.until("the details of it", |shown| {
+				let shows = |history: &History, cx: &App| history.changeset().read(cx).commit() == Some(&commit[..]);
+				history.read_with(shown.cx, shows).then_some(())
+			});
+			on_top_of = commit;
+		}
+		shown.open(&sandbox.root().join("beside"));
+		shown.place("toolbar Fetch");
+		for name in ["toolbar New", "details New"] {
+			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
 		}
 	}
 

@@ -276,7 +276,7 @@ pub struct Session {
 	is_asked_for: bool,
 	/// while the files of a stale workspace are brought up to date
 	updating: Option<Task<()>>,
-	/// while the jj of somebody else is in the way of a save
+	/// while the jj of somebody else or the app itself is in the way of a save
 	waits_for_others: Option<Task<()>>,
 	/// while the remotes are asked which branch is their default, and since when
 	asking: Option<(Task<()>, Instant)>,
@@ -1217,7 +1217,8 @@ impl Session {
 		}));
 	}
 
-	/// says what a save took, and saves as soon as the jj of somebody else is done where that was in the way
+	/// says what a save took, and saves as soon as what was in the way is done: the jj of somebody else, or the app
+	/// itself for another window
 	fn hear_of_save(&mut self, cx: &mut Context<Self>) {
 		self.waits_for_others = None;
 		match &self.saved {
@@ -1234,6 +1235,16 @@ impl Session {
 				self.waits_for_others = Some(cx.spawn(async move |this, cx| {
 					cx.background_spawn(async move { others.gone().await }).await;
 					// it only was in the way of a save that the app does by itself or that i asked for
+					this.update(cx, Self::refresh_as_asked).ok();
+				}));
+			}
+			Some(Err(HeldBack::Busy)) if !self.is_out_of_sight => {
+				let vcs::Repository::Jj(jj) = self.repository.clone() else {
+					return;
+				};
+				self.waits_for_others = Some(cx.spawn(async move |this, cx| {
+					// where it can't be told, the next refresh says why
+					cx.background_spawn(async move { jj.until_free().await }).await.ok();
 					this.update(cx, Self::refresh_as_asked).ok();
 				}));
 			}
@@ -1323,7 +1334,7 @@ mod tests {
 				OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Risk, SharedBranch, Side, SignOff, Solution,
 				Stopped, TreeBranch, Upto,
 			},
-			jj::{HeldBack, Saved},
+			jj::{self, HeldBack, Saved, Target},
 			sandbox::Sandbox,
 			vcs::{self, Failure, FileState, Head, LineKind, Place, References, Tool, Undoable},
 		},
@@ -3638,5 +3649,41 @@ mod tests {
 		fs::write(sandbox.root().join("may end"), "").expect("written");
 		assert!(other.wait().expect("ended").success());
 		opened.until(|session| matches!(session.saved, Some(Ok(_))) && session.files().len() == 1);
+	}
+
+	#[test]
+	fn refresh_test_save_that_waits_for_the_app_itself_comes_as_soon_as_that_is_done() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("busy");
+		// another window, which also ends without a word that could be heard
+		let at_work = smol::block_on(sandbox.open(&folder).alone()).expect("nothing else is at work");
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.until(|session| session.saved == Some(Err(HeldBack::Busy)));
+		drop(at_work);
+		opened.until(|session| matches!(session.saved, Some(Ok(_))) && session.files().len() == 1);
+	}
+
+	#[test]
+	fn act_test_new_and_edit_of_jj_are_told_and_show_what_is_current_then() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("told");
+		sandbox.jj_commit(&folder, "one");
+		let (one, before) = (sandbox.jj_change(&folder, "@-"), sandbox.jj_change(&folder, "@"));
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		let edit = jj::Action::Edit(Target::Change(one.clone()));
+		let new = jj::Action::New(Target::Current);
+		for (action, words) in [(edit, format!("Edited {}", &one[..8])), (new, String::from("Created a new change"))] {
+			let ticket = opened.session.update(&mut opened.cx, |session, cx| session.act(action, cx));
+			assert_eq!(opened.result(ticket), Ok(Done::Quietly));
+			assert_eq!(opened.listed().last().map(|(_, told)| told.clone()), Some(words.clone()));
+			let current = sandbox.jj_change(&folder, "@");
+			assert_eq!(current == one, words.starts_with("Edited"));
+			assert_ne!(current, before);
+			opened.until(|session| {
+				let head = session.status.ready().map(|status| &status.head);
+				matches!(head, Some(Head::Change { change, .. }) if *change == current)
+			});
+		}
 	}
 }
