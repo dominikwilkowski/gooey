@@ -123,7 +123,7 @@ impl FileDiff {
 	}
 
 	/// what stands in place of the lines of a file that is no text or has too much of it
-	pub(super) fn without_lines(content: &[u8]) -> Option<Body> {
+	pub(crate) fn without_lines(content: &[u8]) -> Option<Body> {
 		// the same test git uses: a zero byte near the start means binary
 		if content.iter().take(Self::BINARY_PROBE).any(|byte| *byte == 0) {
 			Some(Body::Binary)

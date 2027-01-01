@@ -1,5 +1,5 @@
 use {
-	super::{Field, FileDiff, GitError, Repository, Unreadable, Warnings},
+	super::{Details, Field, FileDiff, GitError, Person, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
 	std::{
 		ffi::{OsStr, OsString},
@@ -7,27 +7,6 @@ use {
 		path::Path,
 	},
 };
-
-/// who wrote or committed a change, and when
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Person {
-	pub name: OsString,
-	pub email: OsString,
-	/// in seconds since 1970, and nothing when the commit holds no readable date
-	pub when: Option<i64>,
-}
-
-/// everything about one commit that the history shows beside the list
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Details {
-	pub hash: String,
-	pub tree: String,
-	pub parents: Vec<String>,
-	pub author: Person,
-	pub committer: Person,
-	/// the whole message as git shows it, which can be in any encoding and ends at a zero byte if it holds one
-	pub message: Vec<u8>,
-}
 
 impl Details {
 	/// the parts with a zero byte between them, and the message last, because it is the one part with line feeds
@@ -44,7 +23,7 @@ impl Details {
 	/// my own settings can hide what the first commit of a history added
 	const CHANGES: [&'static str; 4] = ["show", "--format=", "--diff-merges=first-parent", "--no-show-signature"];
 
-	pub fn parse(output: &[u8]) -> Option<Self> {
+	pub(super) fn parse(output: &[u8]) -> Option<Self> {
 		let mut parts = output.splitn(10, |byte| *byte == 0);
 		let mut next = || parts.next();
 		let (hash, tree) = (Field::hash(next()?)?, Field::hash(next()?)?);

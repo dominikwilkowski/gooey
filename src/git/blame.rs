@@ -1,5 +1,5 @@
 use {
-	super::{Field, GitError, Person, Repository, Unreadable, Warnings},
+	super::{Blame, BlamedCommit, BlamedLine, Field, GitError, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
 	std::{
 		collections::BTreeMap,
@@ -10,53 +10,13 @@ use {
 	},
 };
 
-/// a commit that some lines of a file come from
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BlamedCommit {
-	pub hash: String,
-	pub author: Person,
-	pub summary: OsString,
-	/// the name the file had in that commit, which differs after a rename
-	pub path: Vec<u8>,
-	/// the commit that had the file before this one changed it, with the name it had there, and nothing where the
-	/// file began
-	pub previous: Option<(String, Vec<u8>)>,
-	/// whether git was told not to look behind it, so that its lines can be older
-	pub is_boundary: bool,
-}
-
-impl BlamedCommit {
-	/// whether this stands for a change that is in no commit yet, which git writes as a hash of zeros
-	pub fn is_uncommitted(&self) -> bool {
-		self.hash.bytes().all(|digit| digit == b'0')
-	}
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BlamedLine {
-	/// the place of the commit in the list of commits
-	pub commit: usize,
-	/// the number of the line in the file as that commit had it, counted from one
-	pub original: usize,
-	/// without its line feed, and with a carriage return when the file has those
-	pub content: Vec<u8>,
-}
-
-/// who last changed each line of a file
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Blame {
-	/// in the order in which their lines first show up
-	pub commits: Vec<BlamedCommit>,
-	pub lines: Vec<BlamedLine>,
-}
-
 impl Blame {
 	/// the form of the answer that is made for programs: a line with the hash and the line numbers, what is known
 	/// about the commit when it shows up for the first time, and the line itself behind a tab
 	/// with the content as it is, as in a diff, and not as a program of the settings would rewrite it for reading
 	const OPTIONS: [&'static str; 4] = ["blame", "--porcelain", "--encoding=UTF-8", "--no-textconv"];
 
-	pub fn parse(output: &[u8]) -> Option<Self> {
+	pub(super) fn parse(output: &[u8]) -> Option<Self> {
 		let mut blame = Self::default();
 		let mut places = BTreeMap::<String, usize>::new();
 		let mut lines = output.split(|byte| *byte == b'\n');

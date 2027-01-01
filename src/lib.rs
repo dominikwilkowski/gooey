@@ -14,3 +14,4 @@ pub mod settings;
 pub mod ui;
 pub mod undo;
 pub mod update;
+pub mod vcs;

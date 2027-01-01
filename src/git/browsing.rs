@@ -1,5 +1,5 @@
 use {
-	super::{Field, GitError, IndexEntry, IndexPath, Repository, Unreadable, Warnings},
+	super::{Content, Field, GitError, IndexEntry, IndexPath, Repository, Unreadable, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
@@ -12,17 +12,6 @@ use {
 		path::{Path, PathBuf},
 	},
 };
-
-/// what stands under a name in a commit or in the working copy
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Content {
-	File(Vec<u8>),
-	/// the path that a link points to, which is never followed
-	Link(Vec<u8>),
-	/// the commit of another repository
-	Submodule(String),
-	TooLarge,
-}
 
 impl Content {
 	/// more than a text may have that is shown line by line, because an image is a larger file

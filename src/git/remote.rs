@@ -1,5 +1,7 @@
 use {
-	super::{Commit, Done, Field, GitError, Hooks, MergeCommit, Redacted, Repository, Warnings, rebasing::Merges},
+	super::{
+		Commit, Done, Field, GitError, Hooks, Mapping, MergeCommit, Place, Redacted, Repository, Warnings, rebasing::Merges,
+	},
 	crate::{
 		command::{Effect, Invocation, InvocationError, Outcome},
 		undo::{Entry, Kind, State},
@@ -8,36 +10,10 @@ use {
 	std::{
 		collections::BTreeSet,
 		ffi::{OsStr, OsString},
-		fmt::{self, Display, Formatter},
 		io::ErrorKind,
 		os::unix::ffi::{OsStrExt, OsStringExt},
 	},
 };
-
-/// a branch on a remote
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Place {
-	pub remote: OsString,
-	/// in full, as in `refs/heads/topic`
-	pub branch: OsString,
-}
-
-impl Display for Place {
-	/// as a window says it, because a branch can follow an address in the place of a remote, with a password in it
-	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-		let remote = Redacted::from_arguments(self.remote.as_bytes());
-		write!(formatter, "{remote} {}", self.branch.display())
-	}
-}
-
-/// a setting of a remote that says under which name a fetch leaves here what the remote has
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mapping {
-	remote: OsString,
-	/// a name on the remote, where a star stands for the part that both names share
-	there: Vec<u8>,
-	here: Vec<u8>,
-}
 
 impl Mapping {
 	/// every setting of this kind, each with its name in front, in which the remote is named
@@ -53,46 +29,6 @@ impl Mapping {
 			Some(Self { remote: OsString::from_vec(remote.to_vec()), there: there.to_vec(), here: here.to_vec() })
 		});
 		mappings.collect()
-	}
-
-	/// whether a fetch from this remote can move a branch of mine through it
-	/// git takes a name that isn't in full for one of mine, so whatever doesn't say otherwise counts
-	pub fn moves_mine(&self, remote: &OsStr) -> bool {
-		const MINE: &[u8] = b"refs/heads/";
-		let start = self.here.split(|byte| *byte == b'*').next();
-		let start = start.unwrap_or_default();
-		let is_pattern = start.len() < self.here.len();
-		self.remote == remote
-			&& !self.here.is_empty()
-			&& (!start.starts_with(b"refs/") || start.starts_with(MINE) || is_pattern && MINE.starts_with(start))
-	}
-
-	/// the place that a name here in full was fetched from
-	pub fn place(&self, here: &[u8]) -> Option<Place> {
-		let there = Self::mapped(&self.here, here, &self.there)?;
-		// git guesses the rest of a name that is not in full, and that guess is not made here
-		there.starts_with(b"refs/").then(|| Place { remote: self.remote.clone(), branch: OsString::from_vec(there) })
-	}
-
-	/// the remote that a fetch writes a name here in full from
-	pub(super) fn written_from(&self, here: &[u8]) -> Option<&OsStr> {
-		Self::mapped(&self.here, here, &self.there).map(|_| self.remote.as_os_str())
-	}
-
-	/// the name in full under which a fetch leaves a place here
-	fn name_of(&self, place: &Place) -> Option<Vec<u8>> {
-		let there = Self::mapped(&self.there, place.branch.as_bytes(), &self.here);
-		there.filter(|_| self.remote == place.remote)
-	}
-
-	/// the other name for one that fits a pattern
-	fn mapped(pattern: &[u8], name: &[u8], other: &[u8]) -> Option<Vec<u8>> {
-		let Some((before, after)) = Field::split_once(pattern, b"*") else {
-			return (pattern == name).then(|| other.to_vec());
-		};
-		let part = name.strip_prefix(before)?.strip_suffix(after)?;
-		let (before, after) = Field::split_once(other, b"*")?;
-		Some([before, part, after].concat())
 	}
 }
 

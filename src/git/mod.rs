@@ -1,18 +1,14 @@
 mod blame;
-mod branch_lines;
 mod branches;
 mod browsing;
 mod cloning;
 mod committer;
 mod conflicts;
 mod details;
-mod diff;
 mod discarding;
 mod drafting;
 mod editing;
-mod field;
 mod github_keys;
-mod graph;
 mod history;
 mod host_keys;
 mod identities;
@@ -24,7 +20,6 @@ mod login_key;
 mod moving;
 mod new_key;
 mod news;
-mod partial;
 mod past;
 mod picking;
 mod programs;
@@ -53,19 +48,18 @@ mod watching;
 mod whole_file;
 mod worktrees;
 
-pub(crate) use field::Field;
+pub(crate) use crate::vcs::Field;
 pub use {
-	blame::{Blame, BlamedCommit, BlamedLine},
-	branch_lines::{BranchLine, NamedGraph, NamedRow},
+	crate::vcs::{
+		Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, BranchLine, Change, Commit, Conflict, Content, Details,
+		FileDiff, FileState, FileStatus, Graph, GraphRow, Head, Hunk, Line, LineId, LineKind, Mapping, NamedGraph,
+		NamedRow, PartialError, Person, Place, References, RemoteBranch, Search, Segment, Signature, SignedBy, Status, Tag,
+		Take, Upstream, Version, VersionContent, Versions, Waiting,
+	},
 	branches::{MergeCommit, NewBranch, OwnCommits},
-	browsing::Content,
 	committer::{Committer, Origin, SignsWith},
 	conflicts::{InProgress, Operation, Rebase, Replayed, Squashed, Stopped, TerminalCommand},
-	details::{Details, Person},
-	diff::{Body, FileDiff, Hunk, Line, LineKind},
 	discarding::Upto,
-	graph::{Graph, GraphRow, Segment},
-	history::{Commit, Search, Waiting},
 	host_keys::{HostChange, HostKey, HostKeys, HostLogin, HostName, HostSigning, HostUse},
 	identities::{ActiveIdentity, Identity},
 	ignoring::{NewPattern, PatternFile},
@@ -75,28 +69,22 @@ pub use {
 	moving::{Stays, Still, WorkingTree},
 	new_key::NewKey,
 	news::News,
-	partial::{Applied, LineId, PartialError, Take},
 	past::{Back, Past},
 	picking::Lands,
 	programs::{Allowed, NamedProgram},
 	rebasing::Risk,
-	references::{Branch, References, RemoteBranch, Tag},
-	remote::{FetchFrom, Mapping, Overwrite, Place, PullFrom, PushTo},
+	remote::{FetchFrom, Overwrite, PullFrom, PushTo},
 	remote_branches::SharedBranch,
 	remotes::{GoesWithRemote, Remote},
 	resolving::{Conflicted, Credit, Credits, Half, NoLines, OpenConflict, Pick, Resolved, Sides, Solution, Stop},
-	signing::{
-		AllowedSigners, KeyText, PublicKey, Setting, SettingChange, Setup, Signature, SignedBy, Signer, Signing, Switch,
-	},
+	signing::{AllowedSigners, KeyText, PublicKey, Setting, SettingChange, Setup, Signer, Signing, Switch},
 	signing_failure::SigningFailure,
 	signing_key::{GpgKey, OwnPrograms, SigningKey},
 	staging::{Hooks, LastCommit, Rewrite, SignOff},
 	stashes::{Stash, StashedFile},
-	status::{Change, Conflict, FileState, FileStatus, Head, Status, Upstream},
 	submodules::{Submodule, SubmoduleState},
 	tags::NewTag,
 	undoing::{Action, Done, Undoable},
-	versions::{Version, VersionContent, Versions},
 	worktrees::{AtStake, NewWorktree, TreeBranch, Worktree},
 };
 
