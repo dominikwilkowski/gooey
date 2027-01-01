@@ -12,8 +12,7 @@ use {
 		AddRemote, ApplyStash, CheckOutRevision, Commit, CreateNewBranch, CreateNewTag, CreateNewWorktree, DiscardAll,
 		DiscardSelected, Fetch, FocusCommit, Gooey, Merge, OpenInTerminal, OpenRepository, PickAll, Pull, Push, QuickFetch,
 		QuickMerge, QuickPull, QuickPush, QuickRebase, Rebase, Refresh, RenameBranch, SaveStash, SelectNext,
-		SelectPrevious, ShowActivity, ShowHeadBranch, ShowHistory, ShowInFinder, ShowStashes, ShowUndoList,
-		ShowWorkingCopy, StageAll, Undo, UnstageAll,
+		SelectPrevious, ShowActivity, ShowHeadBranch, ShowInFinder, ShowUndoList, ShowView, StageAll, Undo, UnstageAll,
 		activity_panel::ActivityPanel,
 		announcement::Announcement,
 		background_fetch::BackgroundFetch,
@@ -48,7 +47,7 @@ use {
 		git::{Action, Allowed, FetchFrom, PullFrom, Repository},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
-		vcs::{Failure, Status, Tool},
+		vcs::{self, Failure, Status, Tool},
 	},
 	branches::{BranchList, Line},
 	gpui::{
@@ -74,7 +73,6 @@ use {
 		cell::OnceCell,
 		collections::{BTreeMap, BTreeSet},
 		ffi::{OsStr, OsString},
-		fmt::{self, Display, Formatter},
 		iter, mem,
 		path::{Path, PathBuf},
 		rc::Rc,
@@ -232,6 +230,7 @@ impl RenderOnce for SidebarRow {
 			.children(arrow)
 			.child(Icon::new(self.icon).small().text_color(quiet))
 			.child(div().flex_auto().truncate().child(self.label.clone()))
+			.children(Mark::behind(&self.marks, quiet))
 			.children(Mark::pill(&self.marks, around).filter(|_| !self.arrives))
 			.children(Mark::label(&self.marks, quiet).filter(|_| !self.arrives))
 			.children(self.sign.map(|sign| Icon::new(sign).small().flex_none().text_color(quiet)))
@@ -253,7 +252,7 @@ impl RenderOnce for SidebarRow {
 
 /// the views of a repository that the workspace part of the sidebar switches between
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub enum Section {
 	WorkingCopy,
 	History,
 	Stashes,
@@ -261,7 +260,25 @@ enum Section {
 }
 
 impl Section {
-	const ALL: [Self; 4] = [Self::WorkingCopy, Self::History, Self::Stashes, Self::Settings];
+	/// the views that a repository has with a tool, of which the first one shows when it opens, and each has command
+	/// and the number of its place as its shortcut
+	pub fn views(tool: Tool) -> &'static [Self] {
+		match tool {
+			Tool::Git => &[Self::WorkingCopy, Self::History, Self::Stashes, Self::Settings],
+			Tool::Jj => &[Self::History, Self::WorkingCopy, Self::Settings],
+		}
+	}
+
+	/// the name in the words of a tool
+	pub fn label(self, tool: Tool) -> &'static str {
+		match (self, tool) {
+			(Self::WorkingCopy, Tool::Git) => "Working Tree",
+			(Self::WorkingCopy, Tool::Jj) => "Working Copy",
+			(Self::History, _) => "History",
+			(Self::Stashes, _) => "Stashes",
+			(Self::Settings, _) => "Settings",
+		}
+	}
 
 	fn icon(self) -> IconName {
 		match self {
@@ -270,17 +287,6 @@ impl Section {
 			Self::Stashes => IconName::Archive,
 			Self::Settings => IconName::Settings,
 		}
-	}
-}
-
-impl Display for Section {
-	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-		formatter.write_str(match self {
-			Self::WorkingCopy => "Working Tree",
-			Self::History => "History",
-			Self::Stashes => "Stashes",
-			Self::Settings => "Settings",
-		})
 	}
 }
 
@@ -338,8 +344,9 @@ pub struct MainWindow {
 	git: Entity<GitNotice>,
 	/// the title that the window has, which is only set anew when it changes
 	title: String,
-	/// the name that the undo has in the menu, which is only set anew when it changes
-	undo: String,
+	/// the name that the undo has in the menu bar and the tool whose views are there, which is only set anew when one
+	/// of them changes
+	in_menu: Option<(String, Tool)>,
 	_escape: Subscription,
 }
 
@@ -358,7 +365,7 @@ impl MainWindow {
 		let split = cx.new(|_| ResizableState::default());
 		// each window has an undo of its own, and the menu names the one of the window in front
 		cx.observe_window_activation(window, |this, window, cx| {
-			this.undo.clear();
+			this.in_menu = None;
 			DropPlace::set_option(window.modifiers().alt, cx);
 			// the files, the settings and the folders can have changed while another app was in front
 			if window.is_window_active() {
@@ -377,7 +384,7 @@ impl MainWindow {
 		cx.on_release(|_, cx| {
 			let front = cx.active_window();
 			if front.is_none_or(|front| Gooey::view::<Self>(front, cx).is_none()) {
-				cx.set_menus(Gooey::menus("Undo"));
+				cx.set_menus(Gooey::menus("Undo", Tool::default()));
 			}
 		})
 		.detach();
@@ -425,7 +432,7 @@ impl MainWindow {
 			notice,
 			git,
 			title: String::new(),
-			undo: String::new(),
+			in_menu: None,
 			_escape: escape,
 		};
 		// a window that closed can leave settings behind that are not on the disk, and nobody else would say so
@@ -493,119 +500,129 @@ impl MainWindow {
 			let repository = cx.background_spawn(async move { Repository::open(&folder, runner, &allowed).await }).await;
 			// the window may have closed while git was looking for the repository
 			this
-				.update_in(cx, |this, window, cx| {
-					let open = repository.map(|repository| {
-						let folder = repository.folder().to_path_buf();
-						if let Some(repositories) = &this.repositories {
-							repositories.update(cx, |view, cx| view.opened(&asked, &folder, cx));
-						}
-						// one that was open before comes back with everything that i left in it
-						let mut kept = this.kept.iter();
-						let kept = kept.position(|open| open.folder(cx) == folder);
-						if let Some(kept) = kept {
-							let open = this.kept.remove(kept);
-							open.session.update(cx, Session::come_back);
-							return open;
-						}
-						// the file list comes back as it was left: its view, and the folders that were closed
-						let view = this.settings.view(&folder);
-						let toggled = this.settings.folders.get(&folder).into_iter().flatten();
-						let closed = toggled.filter_map(|toggled| toggled.strip_prefix(Self::FILES)).map(String::from).collect();
-						// a yes can have been taken back in another window while git was looking
-						repository.allow(this.settings.allowed.clone());
-						let session = cx.new(|cx| Session::new(repository, cx));
-						// the sidebar and the navigation bar show what the session knows
-						cx.observe(&session, |_, _, cx| cx.notify()).detach();
-						cx.subscribe_in(&session, window, |this, session, refused: &Refused, window, cx| {
-							// a push goes on after another repository was opened here, whose window this is now
-							if this.session() == Some(session) {
-								let read = session.downgrade();
-								let closed = move |cx: &mut App| {
-									read.update(cx, Session::refusal_was_read).ok();
-								};
-								Question::show_refusal(&refused.0, window, cx, closed)
-							}
-						})
-						.detach();
-						cx.subscribe_in(&session, window, |this, session, _: &NowWaits, window, cx| {
-							if this.session() == Some(session) {
-								// what i write in a sheet or a field is never meant for the files
-								let is_writing = window.has_active_dialog(cx) || window.has_focused_input(cx);
-								let writing = window.focused(cx).filter(|_| is_writing);
-								this.show(Section::WorkingCopy, window, cx);
-								if let Some(writing) = writing {
-									writing.focus(window, cx);
-								}
-								return;
-							}
-							// one that i left shows it when i come back
-							let mut kept = this.kept.iter_mut();
-							if let Some(open) = kept.find(|open| open.session == *session) {
-								open.section = Section::WorkingCopy;
-							}
-						})
-						.detach();
-						cx.subscribe(&session, |this, session, _: &Refreshed, _| {
-							if let Some(open) = this.open_of(&session) {
-								open.trees.take();
-							}
-						})
-						.detach();
-						cx.subscribe(&session, |this, session, renamed: &Renamed, cx| this.branch_renamed(&session, renamed, cx))
-							.detach();
-						cx.subscribe(&session, |this, session, deleted: &Deleted, cx| this.branch_deleted(&session, deleted, cx))
-							.detach();
-						cx.subscribe_in(&session, window, Self::branch_made).detach();
-						session.update(cx, Session::watch);
-						cx.subscribe_in(&session, window, Self::related_ended).detach();
-						let related = cx.new(|cx| Related::new(session.clone(), cx));
-						cx.observe(&related, |_, _, cx| cx.notify()).detach();
-						Announcement::follow(&session, cx);
-						Quitting::follow(&session, cx);
-						BackgroundFetch::begin(&session, cx);
-						// asked for wherever files or lines show, and shown in the history
-						cx.subscribe_in(&session, window, Self::show_wanted).detach();
-						cx.subscribe_in(&session, window, Self::show_file_history).detach();
-						let lines_unasked = this.settings.lines_unasked;
-						let draft = this.drafts.remove(&folder);
-						let working_copy = cx.new(|cx| WorkingCopy::new(session.clone(), view, closed, lines_unasked, window, cx));
-						if let Some(draft) = draft {
-							let commit_area = working_copy.read(cx).commit_area().cloned();
-							if let Some(commit_area) = commit_area {
-								commit_area.update(cx, |area, cx| area.take_over(draft, window, cx));
-							}
-						}
-						cx.subscribe(&working_copy, move |this, _, remember: &Remember, cx| this.remember(&folder, remember, cx))
-							.detach();
-						let history = cx.new(|cx| History::new(session.clone(), window, cx));
-						let stashes = cx.new(|cx| Stashes::new(session.clone(), window, cx));
-						let settings = cx.new(|cx| RepositorySettings::new(session.clone(), cx));
-						cx.subscribe_in(&settings, window, |this, _, allowed: &Allowed, window, cx| {
-							this.allow(allowed.clone(), window, cx)
-						})
-						.detach();
-						Open {
-							settings,
-							session,
-							working_copy,
-							history,
-							stashes,
-							related,
-							branches: Picked::default(),
-							made: BTreeSet::new(),
-							were_picked: BTreeSet::new(),
-							trees: OnceCell::new(),
-							section: Section::WorkingCopy,
-						}
-					});
-					let section = open.as_ref().map_or(Section::WorkingCopy, |open| open.section);
-					this.open = Some(open.into());
-					// the list of repositories had the keyboard, and one that was put aside does not ask for it
-					this.bring(section, window, cx);
-				})
+				.update_in(cx, |this, window, cx| this.arrive(repository.map(vcs::Repository::from), &asked, window, cx))
 				.ok();
 		}));
 		cx.notify();
+	}
+
+	/// shows a repository that was asked for by some folder in it, or why there is none to show
+	fn arrive(
+		&mut self,
+		repository: Result<vcs::Repository, Failure>,
+		asked: &Path,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		let open = repository.map(|repository| {
+			let folder = repository.folder().to_path_buf();
+			if let Some(repositories) = &self.repositories {
+				repositories.update(cx, |view, cx| view.opened(asked, &folder, cx));
+			}
+			// one that was open before comes back with everything that i left in it
+			let mut kept = self.kept.iter();
+			let kept = kept.position(|open| open.folder(cx) == folder);
+			if let Some(kept) = kept {
+				let open = self.kept.remove(kept);
+				open.session.update(cx, Session::come_back);
+				return open;
+			}
+			// the file list comes back as it was left: its view, and the folders that were closed
+			let view = self.settings.view(&folder);
+			let toggled = self.settings.folders.get(&folder).into_iter().flatten();
+			let closed = toggled.filter_map(|toggled| toggled.strip_prefix(Self::FILES)).map(String::from).collect();
+			// a yes can have been taken back in another window while git was looking
+			repository.allow(self.settings.allowed.clone());
+			let section = Section::views(repository.tool())[0];
+			let session = cx.new(|cx| Session::new(repository, cx));
+			// the sidebar and the navigation bar show what the session knows
+			cx.observe(&session, |_, _, cx| cx.notify()).detach();
+			cx.subscribe_in(&session, window, |this, session, refused: &Refused, window, cx| {
+				// a push goes on after another repository was opened here, whose window this is now
+				if this.session() == Some(session) {
+					let read = session.downgrade();
+					let closed = move |cx: &mut App| {
+						read.update(cx, Session::refusal_was_read).ok();
+					};
+					Question::show_refusal(&refused.0, window, cx, closed)
+				}
+			})
+			.detach();
+			cx.subscribe_in(&session, window, |this, session, _: &NowWaits, window, cx| {
+				if this.session() == Some(session) {
+					// what i write in a sheet or a field is never meant for the files
+					let is_writing = window.has_active_dialog(cx) || window.has_focused_input(cx);
+					let writing = window.focused(cx).filter(|_| is_writing);
+					this.show(Section::WorkingCopy, window, cx);
+					if let Some(writing) = writing {
+						writing.focus(window, cx);
+					}
+					return;
+				}
+				// one that i left shows it when i come back
+				let mut kept = this.kept.iter_mut();
+				if let Some(open) = kept.find(|open| open.session == *session) {
+					open.section = Section::WorkingCopy;
+				}
+			})
+			.detach();
+			cx.subscribe(&session, |this, session, _: &Refreshed, _| {
+				if let Some(open) = this.open_of(&session) {
+					open.trees.take();
+				}
+			})
+			.detach();
+			cx.subscribe(&session, |this, session, renamed: &Renamed, cx| this.branch_renamed(&session, renamed, cx))
+				.detach();
+			cx.subscribe(&session, |this, session, deleted: &Deleted, cx| this.branch_deleted(&session, deleted, cx))
+				.detach();
+			cx.subscribe_in(&session, window, Self::branch_made).detach();
+			session.update(cx, Session::watch);
+			cx.subscribe_in(&session, window, Self::related_ended).detach();
+			let related = cx.new(|cx| Related::new(session.clone(), cx));
+			cx.observe(&related, |_, _, cx| cx.notify()).detach();
+			Announcement::follow(&session, cx);
+			Quitting::follow(&session, cx);
+			BackgroundFetch::begin(&session, cx);
+			// asked for wherever files or lines show, and shown in the history
+			cx.subscribe_in(&session, window, Self::show_wanted).detach();
+			cx.subscribe_in(&session, window, Self::show_file_history).detach();
+			let lines_unasked = self.settings.lines_unasked;
+			let draft = self.drafts.remove(&folder);
+			let working_copy = cx.new(|cx| WorkingCopy::new(session.clone(), view, closed, lines_unasked, window, cx));
+			if let Some(draft) = draft {
+				let commit_area = working_copy.read(cx).commit_area().cloned();
+				if let Some(commit_area) = commit_area {
+					commit_area.update(cx, |area, cx| area.take_over(draft, window, cx));
+				}
+			}
+			cx.subscribe(&working_copy, move |this, _, remember: &Remember, cx| this.remember(&folder, remember, cx))
+				.detach();
+			let history = cx.new(|cx| History::new(session.clone(), window, cx));
+			let stashes = cx.new(|cx| Stashes::new(session.clone(), window, cx));
+			let settings = cx.new(|cx| RepositorySettings::new(session.clone(), cx));
+			cx.subscribe_in(&settings, window, |this, _, allowed: &Allowed, window, cx| {
+				this.allow(allowed.clone(), window, cx)
+			})
+			.detach();
+			Open {
+				settings,
+				session,
+				working_copy,
+				history,
+				stashes,
+				related,
+				branches: Picked::default(),
+				made: BTreeSet::new(),
+				were_picked: BTreeSet::new(),
+				trees: OnceCell::new(),
+				section,
+			}
+		});
+		let section = open.as_ref().map_or(Section::WorkingCopy, |open| open.section);
+		self.open = Some(open.into());
+		// the list of repositories had the keyboard, and one that was put aside does not ask for it
+		self.bring(section, window, cx);
 	}
 
 	/// the heading that the folders of the file list are remembered under, beside the ones of the sidebar
@@ -669,6 +686,13 @@ impl MainWindow {
 			});
 		}
 		self.bring(section, window, cx);
+	}
+
+	/// shows the view that stands at a place in the sidebar, where a tool can have fewer than there are shortcuts
+	fn show_view(&mut self, &ShowView(place): &ShowView, window: &mut Window, cx: &mut Context<Self>) {
+		if let Some(section) = Section::views(self.tool(cx)).get(place) {
+			self.show(*section, window, cx);
+		}
 	}
 
 	/// brings a view on screen as it was left, and has the others stop reading
@@ -1244,28 +1268,28 @@ impl MainWindow {
 		let remote =
 			|label, icon, asks, acts| ToolbarButton::with_option(label, icon, asks, acts).enabled(self.ready().is_some());
 		let going = |label, icon, action| ToolbarButton::sends(label, icon, action).enabled(self.ready().is_some());
-		let groups = [
-			vec![open],
-			vec![
-				remote("Fetch", IconName::CloudDownload, Box::new(Fetch), Box::new(QuickFetch)),
-				remote("Pull", IconName::ArrowDownToLine, Box::new(Pull), Box::new(QuickPull)),
-				remote("Push", IconName::ArrowUpFromLine, Box::new(Push), Box::new(QuickPush)).enabled(self.knows_head(cx)),
+		let finder = going("Finder", IconName::Folder, Box::new(ShowInFinder));
+		let terminal = going("Terminal", IconName::SquareTerminal, Box::new(OpenInTerminal));
+		let groups = match self.tool(cx) {
+			Tool::Git => vec![
+				vec![open],
+				vec![
+					remote("Fetch", IconName::CloudDownload, Box::new(Fetch), Box::new(QuickFetch)),
+					remote("Pull", IconName::ArrowDownToLine, Box::new(Pull), Box::new(QuickPull)),
+					remote("Push", IconName::ArrowUpFromLine, Box::new(Push), Box::new(QuickPush)).enabled(self.knows_head(cx)),
+				],
+				vec![
+					apply_stash.enabled(session.is_some_and(Stashes::can_apply)),
+					save_stash.enabled(session.is_some_and(Stashes::can_save)),
+				],
+				vec![
+					joining("Merge", IconName::GitMerge, Box::new(Merge), Box::new(QuickMerge)),
+					joining("Rebase", IconName::Layers, Box::new(Rebase), Box::new(QuickRebase)),
+				],
+				vec![finder, terminal, activity, undo],
 			],
-			vec![
-				apply_stash.enabled(session.is_some_and(Stashes::can_apply)),
-				save_stash.enabled(session.is_some_and(Stashes::can_save)),
-			],
-			vec![
-				joining("Merge", IconName::GitMerge, Box::new(Merge), Box::new(QuickMerge)),
-				joining("Rebase", IconName::Layers, Box::new(Rebase), Box::new(QuickRebase)),
-			],
-			vec![
-				going("Finder", IconName::Folder, Box::new(ShowInFinder)),
-				going("Terminal", IconName::SquareTerminal, Box::new(OpenInTerminal)),
-				activity,
-				undo,
-			],
-		];
+			Tool::Jj => vec![vec![open], vec![finder, terminal, activity]],
+		};
 		let apart = |width| div().w(px(width)).into_any_element();
 		let buttons = groups.into_iter().flat_map(|group| {
 			let buttons = group.into_iter();
@@ -1332,7 +1356,8 @@ impl MainWindow {
 	}
 
 	/// what is open, in words, without one for a single file
-	fn title(repository: &str, section: Section, status: Option<&Status>) -> String {
+	fn title(repository: &str, section: Section, tool: Tool, status: Option<&Status>) -> String {
+		let view = section.label(tool);
 		let details = match (section, status) {
 			(Section::WorkingCopy, Some(status)) => {
 				let files = Changeset::counted(status.files.len(), "Changed File", "Changed Files");
@@ -1343,7 +1368,7 @@ impl MainWindow {
 			}
 			_ => String::new(),
 		};
-		format!("{repository} \u{2013} {section}{details}")
+		format!("{repository} \u{2013} {view}{details}")
 	}
 
 	/// the window has its title in the window menu, in mission control and in the dock
@@ -1351,7 +1376,7 @@ impl MainWindow {
 		let title = match &self.open {
 			Some(Loaded::Ready(open)) => {
 				let session = open.session.read(cx);
-				Self::title(&Self::name(session), self.section, session.status.ready())
+				Self::title(&Self::name(session), self.section, session.repository.tool(), session.status.ready())
 			}
 			Some(_) => String::from("Gooey"),
 			None => String::from("Repositories"),
@@ -1387,10 +1412,10 @@ impl MainWindow {
 			commit_area.is_some_and(|area| area.read(cx).has_focus(window, cx))
 		});
 		let undoable = self.undoable(cx).filter(|_| !is_typing);
-		let undo = format!("Undo {}", undoable.unwrap_or_default());
-		if self.undo != undo {
-			cx.set_menus(Gooey::menus(undo.trim_end()));
-			self.undo = undo;
+		let in_menu = (format!("Undo {}", undoable.unwrap_or_default()), self.tool(cx));
+		if self.in_menu.as_ref() != Some(&in_menu) {
+			cx.set_menus(Gooey::menus(in_menu.0.trim_end(), in_menu.1));
+			self.in_menu = Some(in_menu);
 		}
 	}
 
@@ -1484,6 +1509,9 @@ impl MainWindow {
 			.child(div().invisible().group_hover(title, |arrow| arrow.visible()).child(Icon::new(arrow).xsmall()))
 			.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&folder, title, cx)))
 			.debug_selector(|| format!("heading {title}"));
+		if self.tool(cx) == Tool::Jj {
+			return heading.into_any_element();
+		}
 		let (target, creates, action): (_, _, Box<dyn gpui::Action>) = match title {
 			"Branches" => (Some(Target::Branches), "Create New Branch\u{2026}", Box::new(CreateNewBranch)),
 			"Tags" => (Some(Target::Tags), "Create New Tag\u{2026}", Box::new(CreateNewTag)),
@@ -1555,10 +1583,12 @@ impl MainWindow {
 	/// a branch, a tag, a remote or a folder of them, by the slashes in the names
 	fn tree_row(&self, index: usize, line: &TreeLine, open: &Open, cx: &Context<Self>) -> AnyElement {
 		let (title, row, branch) = (line.title, &line.row, &line.branch);
+		let session = open.session.read(cx);
+		let is_git = session.repository.tool() == Tool::Git;
 		let path = format!("{title}/{}", row.path);
 		let (icon, is_open, on_click) = match (row.kind, branch) {
 			(TreeKind::Folder { is_open }, _) => {
-				let repository = open.session.read(cx).repository.folder().to_path_buf();
+				let repository = session.repository.folder().to_path_buf();
 				let folder = path.clone();
 				let toggle: OnClick = Box::new(cx.listener(move |this, _, _, cx| this.toggle_folder(&repository, &folder, cx)));
 				let icon = match title == "Remotes" && row.depth == 0 {
@@ -1570,7 +1600,7 @@ impl MainWindow {
 			(TreeKind::Name(_), Some(branch)) if !matches!(branch.kind, BranchKind::Server(_)) => {
 				// a click shows the history of the branch, and a double click checks one of mine out
 				let is_tag = matches!(branch.kind, BranchKind::Tag(_));
-				let check_out = branch.checks_out().filter(|_| !is_tag);
+				let check_out = branch.checks_out().filter(|_| is_git && !is_tag);
 				let picked = branch.clone();
 				let session = open.session.downgrade();
 				let click: OnClick = Box::new(cx.listener(move |this, click: &ClickEvent, window, cx| {
@@ -1584,14 +1614,14 @@ impl MainWindow {
 				}));
 				let icon = match is_tag {
 					true => IconName::Tag,
-					false => IconName::GitBranch,
+					false if is_git => IconName::GitBranch,
+					false => IconName::Bookmark,
 				};
 				(icon, None, Some(click))
 			}
 			// a remote that nothing was fetched from has nothing to open and no history to show
 			(TreeKind::Name(_), _) => (IconName::Server, None, None),
 		};
-		let session = open.session.read(cx);
 		let arrives = branch.as_ref().is_some_and(|branch| match &branch.kind {
 			BranchKind::Local(name) => session.is_switching_to(name),
 			_ => false,
@@ -1604,18 +1634,20 @@ impl MainWindow {
 			label: row.label.clone().into(),
 			icon,
 			marks: line.marks.clone(),
-			sign: None,
+			sign: Mark::sign(&line.marks),
 			arrives,
 			selected: (branch.as_ref()).is_some_and(|branch| self.is_picked(&branch.reference, open, cx)),
 			on_click,
-			drags: branch.clone().filter(|branch| !matches!(branch.kind, BranchKind::Server(_) | BranchKind::Commit)),
+			drags: branch
+				.clone()
+				.filter(|branch| is_git && !matches!(branch.kind, BranchKind::Server(_) | BranchKind::Commit)),
 			// by the time of its turn, what is dropped on the checked-out branch would go into another one
 			takes: branch
 				.clone()
-				.filter(|branch| !session.moves_head() || !branch.marks.contains(&Mark::Head))
+				.filter(|branch| is_git && (!session.moves_head() || !branch.marks.contains(&Mark::Head)))
 				.map(|branch| Self::drop_place(Target::Row(branch), open, cx)),
 		};
-		match branch.clone() {
+		match branch.clone().filter(|_| is_git) {
 			None => sidebar_row.into_any_element(),
 			Some(branch) => self.with_menu(path, sidebar_row, branch, open, cx),
 		}
@@ -1649,6 +1681,8 @@ impl MainWindow {
 	/// one of the views of the repository
 	fn view_row(&self, index: usize, section: Section, open: &Open, cx: &Context<Self>) -> AnyElement {
 		let session = open.session.read(cx);
+		let tool = session.repository.tool();
+		let takes_changes = section == Section::WorkingCopy && tool == Tool::Git;
 		let mark = session.status.ready().and_then(|status| match section {
 			// the sign takes the place of the number
 			Section::WorkingCopy if session.waits().is_some() => Some(Mark::Waits),
@@ -1662,7 +1696,7 @@ impl MainWindow {
 			index,
 			depth: None,
 			open: None,
-			label: section.to_string().into(),
+			label: section.label(tool).into(),
 			icon: section.icon(),
 			marks: Vec::from_iter(mark),
 			sign: None,
@@ -1670,11 +1704,11 @@ impl MainWindow {
 			selected: self.section == section && self.picked(open, cx).is_none() && open.related.read(cx).picked.is_none(),
 			on_click: Some(Box::new(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))),
 			drags: None,
-			takes: (section == Section::WorkingCopy).then(|| Self::drop_place(Target::WorkingCopy, open, cx)),
+			takes: takes_changes.then(|| Self::drop_place(Target::WorkingCopy, open, cx)),
 		};
 		// the menu for the working copy
-		match section {
-			Section::WorkingCopy => div()
+		match takes_changes {
+			true => div()
 				.id(index)
 				.debug_selector(|| String::from("working copy"))
 				.child(row)
@@ -1684,7 +1718,7 @@ impl MainWindow {
 					})
 				})
 				.into_any_element(),
-			_ => row.into_any_element(),
+			false => row.into_any_element(),
 		}
 	}
 
@@ -1776,6 +1810,7 @@ impl Render for MainWindow {
 		self.set_title(window, cx);
 		self.set_undo(window, cx);
 		let is_undoable = self.undoable(cx).is_some();
+		let is_git = self.tool(cx) == Tool::Git;
 		let body = match (&self.runner, &self.open) {
 			(Err(error), _) => {
 				Self::message(format!("{error}. Gooey doesn't run Git without its activity log"), cx).into_any_element()
@@ -1838,15 +1873,19 @@ impl Render for MainWindow {
 			.when(is_undoable, |window| {
 				window.on_action(cx.listener(|this, _: &Undo, _, cx| this.act(Action::Undo(None), cx)))
 			})
-			.when(self.can_join(cx), |window| {
+			.when(self.ready().is_some(), |window| {
+				window.on_action(cx.listener(Self::show_in_finder)).on_action(cx.listener(Self::open_in_terminal))
+			})
+			// what only git has, whose menu items are gray in a repository of jj, where its shortcuts do nothing
+			.when(is_git && self.can_join(cx), |window| {
 				window
 					.on_action(cx.listener(Self::merge))
 					.on_action(cx.listener(Self::quick_merge))
 					.on_action(cx.listener(Self::rebase))
 					.on_action(cx.listener(Self::quick_rebase))
 			})
-			.when(self.knows_head(cx), |window| window.on_action(cx.listener(Self::push)))
-			.when(self.ready().is_some(), |window| {
+			.when(is_git && self.knows_head(cx), |window| window.on_action(cx.listener(Self::push)))
+			.when(is_git && self.ready().is_some(), |window| {
 				window
 					.on_action(cx.listener(Self::fetch))
 					.on_action(cx.listener(|this, _: &QuickFetch, _, cx| {
@@ -1860,24 +1899,23 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::create_worktree))
 					.on_action(cx.listener(Self::publish_tag))
 					.on_action(cx.listener(Self::add_remote))
-					.on_action(cx.listener(Self::show_in_finder))
-					.on_action(cx.listener(Self::open_in_terminal))
 			})
-			.on_action(cx.listener(|this, _: &StageAll, _, cx| this.act(Action::StageAll, cx)))
-			.on_action(cx.listener(|this, _: &UnstageAll, _, cx| this.act(Action::UnstageAll, cx)))
-			.on_action(cx.listener(Self::create_branch))
-			.on_action(cx.listener(Self::check_out_revision))
-			.on_action(cx.listener(Self::save_stash))
-			.on_action(cx.listener(Self::apply_stash))
-			.on_action(cx.listener(Self::commit))
-			.on_action(cx.listener(Self::focus_commit))
-			.on_action(cx.listener(Self::discard_selected))
-			.on_action(cx.listener(Self::discard_all))
+			.when(is_git, |window| {
+				window
+					.on_action(cx.listener(|this, _: &StageAll, _, cx| this.act(Action::StageAll, cx)))
+					.on_action(cx.listener(|this, _: &UnstageAll, _, cx| this.act(Action::UnstageAll, cx)))
+					.on_action(cx.listener(Self::create_branch))
+					.on_action(cx.listener(Self::check_out_revision))
+					.on_action(cx.listener(Self::save_stash))
+					.on_action(cx.listener(Self::apply_stash))
+					.on_action(cx.listener(Self::commit))
+					.on_action(cx.listener(Self::focus_commit))
+					.on_action(cx.listener(Self::discard_selected))
+					.on_action(cx.listener(Self::discard_all))
+					.on_action(cx.listener(Self::show_head_branch))
+			})
 			.on_action(cx.listener(Self::pick_all))
-			.on_action(cx.listener(|this, _: &ShowWorkingCopy, window, cx| this.show(Section::WorkingCopy, window, cx)))
-			.on_action(cx.listener(|this, _: &ShowHistory, window, cx| this.show(Section::History, window, cx)))
-			.on_action(cx.listener(|this, _: &ShowStashes, window, cx| this.show(Section::Stashes, window, cx)))
-			.on_action(cx.listener(Self::show_head_branch))
+			.on_action(cx.listener(Self::show_view))
 			.bg(theme.background)
 			.text_color(theme.foreground)
 			.child(self.toolbar(cx))
@@ -1896,7 +1934,7 @@ mod tests {
 	use {
 		super::{CommitWanted, CreateNewBranch, Loaded, MainWindow, Open, Section, Session, Signatures, ToolbarButton},
 		crate::{
-			command::Standing,
+			command::{Effect, Standing},
 			git::{
 				Action, Allowed, Done, Hooks, MergeCommit, NamedProgram, NewBranch, PullFrom, PushTo, Repository, SignOff,
 			},
@@ -1910,18 +1948,20 @@ mod tests {
 				announcement::Announcement,
 				browser::{BlameWindow, FileHistoryWanted},
 				commit_area::CommitArea,
+				main_window::Shown,
 				preferences::Preferences,
 				question::Question,
 				repositories::Wanted,
 				session::{Finished, Refreshed},
 			},
-			vcs::{Failure, Head, Signature, Status},
+			vcs::{Failure, Head, Signature, Status, Tool},
 		},
 		gpui::{
 			AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
-			IntoElement, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
-			ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, SystemNotificationResponse,
-			TestAppContext, TestDispatcher, VisualTestContext, WeakEntity, Window, div, point, px, size,
+			IntoElement, KeyUpEvent, Keystroke, MenuItem, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+			OperatingSystem, OwnedMenuItem, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
+			SystemNotificationResponse, TestAppContext, TestDispatcher, VisualTestContext, WeakEntity, Window, div, point,
+			px, size,
 		},
 		gpui_base::TextSelection,
 		gpui_component::{
@@ -4370,7 +4410,7 @@ mod tests {
 		let shown = |cx: &VisualTestContext| window.read_with(cx, |window, _| window.section);
 		let show =
 			|section, cx: &mut VisualTestContext| window.update_in(cx, |main, window, cx| main.show(section, window, cx));
-		for section in Section::ALL {
+		for section in Section::views(Tool::Git).iter().copied() {
 			show(section, cx);
 			cx.simulate_keystrokes("cmd-ctrl-r");
 			window.read_with(cx, |window, _| assert!(window.open.is_none()));
@@ -4592,7 +4632,7 @@ mod tests {
 		let folder = sandbox.committed("lab", &[("file", b"1\n")]);
 		let title = |section: Section| {
 			let status = smol::block_on(sandbox.open(&folder).status()).expect("a status");
-			MainWindow::title("lab", section, Some(&status))
+			MainWindow::title("lab", section, Tool::Git, Some(&status))
 		};
 		assert_eq!(title(Section::WorkingCopy), "lab \u{2013} Working Tree (main \u{2013} 0 Changed Files)");
 		fs::write(folder.join("file"), "2\n").expect("written");
@@ -4611,7 +4651,7 @@ mod tests {
 		sandbox.git(&folder, &["stash", "push", "--quiet"]);
 		assert_eq!(title(Section::Stashes), "lab \u{2013} Stashes (1 Stash)");
 		// nothing is claimed about files that are not read yet
-		assert_eq!(MainWindow::title("lab", Section::WorkingCopy, None), "lab \u{2013} Working Tree");
+		assert_eq!(MainWindow::title("lab", Section::WorkingCopy, Tool::Git, None), "lab \u{2013} Working Tree");
 	}
 
 	#[test]
@@ -6142,5 +6182,141 @@ mod tests {
 		MainWindow::until_status(&view, cx, |status| status.files.len() == 2);
 		// the same file is still picked
 		assert_eq!(staged(cx), "a");
+	}
+
+	impl Gooey {
+		/// the entries of the menus with these names, or of all of them where none is named
+		fn entries_of(menus: &[&str], tool: Tool) -> Vec<(String, Box<dyn gpui::Action>)> {
+			let all = Self::menus("Undo", tool).into_iter();
+			let named = all.filter(|menu| menus.is_empty() || menus.contains(&&menu.name[..]));
+			let entries = named.flat_map(|menu| menu.items).filter_map(|item| match item {
+				MenuItem::Action { name, action, .. } => Some((name.to_string(), action)),
+				_ => None,
+			});
+			entries.collect()
+		}
+
+		/// the shortcut that an action has wherever the keyboard is
+		fn shortcut(action: &dyn gpui::Action) -> Option<String> {
+			let mut keys = Self::keys().into_iter().filter(|key| key.predicate().is_none());
+			let key = keys.find(|key| key.action().partial_eq(action))?;
+			let strokes = key.keystrokes().iter().map(|stroke| stroke.inner().unparse(OperatingSystem::Mac));
+			Some(strokes.collect::<Vec<_>>().join(" "))
+		}
+	}
+
+	#[test]
+	fn views_test_git_has_what_it_had() {
+		let labels = |tool| Section::views(tool).iter().map(|section| section.label(tool)).collect::<Vec<_>>();
+		assert_eq!(labels(Tool::Git), ["Working Tree", "History", "Stashes", "Settings"]);
+		assert_eq!(labels(Tool::Jj), ["History", "Working Copy", "Settings"]);
+		// command and a number show the view that stands at this place in the sidebar
+		let shown = |tool| {
+			let entries = Gooey::entries_of(&["View"], tool).into_iter();
+			let keys = entries.map(|(name, action)| (name, Gooey::shortcut(&*action).unwrap_or_default()));
+			keys.skip(1).collect::<Vec<_>>()
+		};
+		let written = |views: &[&str]| {
+			let numbered = views.iter().zip(1..).map(|(view, place)| (format!("Show {view}"), format!("cmd-{place}")));
+			let others = [("Show HEAD Branch", "cmd-0"), ("Refresh", "cmd-r")];
+			let others = others.map(|(name, key)| (String::from(name), String::from(key)));
+			numbered.chain(others).collect::<Vec<_>>()
+		};
+		for tool in [Tool::Git, Tool::Jj] {
+			assert_eq!(shown(tool), written(&labels(tool)));
+		}
+		let titles = |tool| Gooey::menus("Undo", tool).map(|menu| menu.name.to_string());
+		assert_eq!(titles(Tool::Git), ["Gooey", "File", "Edit", "View", "Repository", "Working Tree", "Window"]);
+		assert_eq!(titles(Tool::Jj), ["Gooey", "File", "Edit", "View", "Repository", "Working Copy", "Window"]);
+	}
+
+	#[test]
+	fn menu_test_entries_of_git_are_off_in_a_jj_repository() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let in_bar = |shown: &mut Shown| {
+			let menus = shown.cx.update(|_, cx| cx.get_menus()).expect("a menu bar");
+			menus.into_iter().map(|menu| menu.name.to_string()).collect::<Vec<_>>()
+		};
+		assert!(in_bar(&mut shown).contains(&String::from("Working Copy")));
+		let on = |shown: &mut Shown, menus: &[&str], tool| {
+			shown.cx.update(|window, cx| {
+				let entries = Gooey::entries_of(menus, tool).into_iter();
+				let on = entries.filter(|(_, action)| window.is_action_available(&**action, cx));
+				on.map(|(name, _)| name).collect::<Vec<_>>()
+			})
+		};
+		let of_git = ["Repository", "Working Copy"];
+		assert_eq!(on(&mut shown, &of_git, Tool::Jj), Vec::<String>::new());
+		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
+		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
+		let file = on(&mut shown, &["File"], Tool::Jj);
+		assert!(file.ends_with(&["Reveal in Finder", "Open in Terminal"].map(String::from)), "{file:?}");
+		// and they are back with the next repository of git
+		shown.open(&sandbox.root().join("beside"));
+		assert!(in_bar(&mut shown).contains(&String::from("Working Tree")));
+		let back = on(&mut shown, &["Repository", "Working Tree"], Tool::Git);
+		for name in ["Fetch\u{2026}", "Create New Branch\u{2026}", "Stage All Local Changes", "Stash\u{2026}"] {
+			assert!(back.contains(&String::from(name)), "{name}: {back:?}");
+		}
+		assert!(on(&mut shown, &["View"], Tool::Git).contains(&String::from("Show HEAD Branch")));
+		for (place, view) in Section::views(Tool::Git).iter().enumerate().rev() {
+			shown.cx.simulate_keystrokes(&format!("cmd-{}", place + 1));
+			assert_eq!(shown.main.read_with(shown.cx, |main, _| main.section), *view);
+		}
+	}
+
+	#[test]
+	fn key_test_shortcut_of_git_does_nothing_in_a_jj_repository() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let section = |shown: &mut Shown| shown.main.read_with(shown.cx, |main, _| main.section);
+		assert_eq!(section(&mut shown), Section::History);
+		for (key, shows) in [
+			("cmd-2", Section::WorkingCopy),
+			("cmd-3", Section::Settings),
+			// there is no fourth one
+			("cmd-4", Section::Settings),
+			("cmd-1", Section::History),
+		] {
+			shown.cx.simulate_keystrokes(key);
+			assert_eq!(section(&mut shown), shows, "{key}");
+		}
+		let commands = sandbox.entries().len();
+		let of_git = Gooey::entries_of(&["Repository", "Working Copy"], Tool::Jj).into_iter();
+		let keys = of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>();
+		assert!(keys.len() > 10, "{keys:?}");
+		for key in keys.iter().map(String::as_str).chain(["cmd-0"]) {
+			shown.cx.simulate_keystrokes(key);
+			shown.cx.run_until_parked();
+			assert!(!shown.asks(), "{key}");
+			assert!(shown.session(|session| !session.is_busy() && session.report.is_none()), "{key}");
+			assert_eq!(section(&mut shown), Section::History, "{key}");
+		}
+		let wrote = sandbox.entries().split_off(commands).into_iter().filter(|entry| entry.effect == Effect::Writes);
+		assert_eq!(wrote.count(), 0);
+	}
+
+	#[test]
+	fn toolbar_test_jj_has_only_what_works_with_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		for name in ["toolbar Finder", "toolbar Terminal", "toolbar Activity"] {
+			shown.place(name);
+		}
+		let of_git = ["toolbar Fetch", "toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase", "toolbar Undo"];
+		for name in of_git {
+			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
+		}
+		shown.open(&sandbox.root().join("beside"));
+		for name in of_git {
+			shown.place(name);
+		}
 	}
 }

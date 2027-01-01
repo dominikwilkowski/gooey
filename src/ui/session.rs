@@ -18,7 +18,7 @@ use {
 		},
 		jj::{self, HeldBack, Saved},
 		settings::{Settings, SettingsFile},
-		vcs::{self, Failure, FileStatus, References, Status},
+		vcs::{self, Failure, FileStatus, References, Status, Tool},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -566,7 +566,8 @@ impl Session {
 	/// still goes on, and says whether there was something to fetch from
 	pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) -> bool {
 		// a fetch in the background would not begin while the remotes are asked, so the next round makes it
-		if self.asking.is_some() {
+		// in a repository of jj every fetch moves my bookmarks along, so there i ask for each one
+		if self.asking.is_some() || self.repository.tool() == Tool::Jj {
 			return false;
 		}
 		let references = self.references.ready();
@@ -3406,8 +3407,8 @@ mod tests {
 	#[test]
 	fn act_test_no_action_of_git_ever_runs_in_a_repository_of_jj() {
 		let sandbox = Sandbox::new();
-		let folder = sandbox.jj_repository("refused");
-		sandbox.jj_commit(&folder, "first");
+		// with a remote, without which nothing would be fetched anyway
+		let (folder, _) = sandbox.jj_clone();
 		fs::write(folder.join("file"), "1").expect("written");
 		let mut opened = Opened::with(sandbox.open_jj(&folder));
 		opened.until(|session| session.refreshing.is_none());
@@ -3424,6 +3425,8 @@ mod tests {
 		);
 		// and a question that comes before one is none that git is asked
 		let commands = sandbox.entries().len();
+		// the timer of the fetches in the background begins none and says nothing
+		assert!(!opened.session.update(&mut opened.cx, Session::fetch_in_background));
 		let session = opened.session.downgrade();
 		opened.cx.update(gpui_component::init);
 		let (_, window) = opened.cx.add_window_view(|window, cx| Root::new(cx.new(|_| Empty), window, cx));

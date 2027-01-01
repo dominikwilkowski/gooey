@@ -96,8 +96,8 @@ use {
 	clearing::Old,
 	gh_warning::GhWarning,
 	gpui::{
-		AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityId, Global, Hsla, KeyBinding, Menu,
-		MenuItem, Render, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
+		Action, AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityId, Global, Hsla, KeyBinding,
+		Menu, MenuItem, Render, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
 		WindowOptions, actions, http_client::Url, point, px, size,
 	},
 	gpui_component::{
@@ -106,7 +106,7 @@ use {
 		dialog::{Cancel, Confirm},
 		spinner::Spinner,
 	},
-	main_window::MainWindow,
+	main_window::{MainWindow, Section},
 	palette::Palette,
 	preferences::Preferences,
 	quitting::Quitting,
@@ -123,6 +123,11 @@ use {
 	undo_list::UndoWindow,
 	updates::Updates,
 };
+
+/// shows the view at a place in the workspace part of the sidebar, counted from zero
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = gooey, no_json)]
+struct ShowView(usize);
 
 actions!(
 	gooey,
@@ -154,9 +159,6 @@ actions!(
 		DiscardSelected,
 		TrashSelected,
 		DiscardAll,
-		ShowWorkingCopy,
-		ShowHistory,
-		ShowStashes,
 		ShowHeadBranch,
 		CreateNewBranch,
 		CheckOutRevision,
@@ -322,9 +324,10 @@ impl Gooey {
 			KeyBinding::new("up", SelectPrevious, Some("Sidebar")),
 			KeyBinding::new("enter", RenameBranch, Some("Sidebar")),
 			KeyBinding::new("backspace", DeleteBranches, Some("Sidebar")),
-			KeyBinding::new("cmd-1", ShowWorkingCopy, None),
-			KeyBinding::new("cmd-2", ShowHistory, None),
-			KeyBinding::new("cmd-3", ShowStashes, None),
+			KeyBinding::new("cmd-1", ShowView(0), None),
+			KeyBinding::new("cmd-2", ShowView(1), None),
+			KeyBinding::new("cmd-3", ShowView(2), None),
+			KeyBinding::new("cmd-4", ShowView(3), None),
 			KeyBinding::new("cmd-shift-s", SaveStash, None),
 			KeyBinding::new("cmd-alt-shift-s", ApplyStash, None),
 			KeyBinding::new("down", SelectNext, Some("Stashes")),
@@ -346,8 +349,16 @@ impl Gooey {
 		[keys, RepositoriesView::keys()].concat()
 	}
 
-	/// the menu bar, with the name that the undo has at the moment
-	fn menus(undo: &str) -> [Menu; 7] {
+	/// the menu bar, with the name that the undo has at the moment and the views in the order of a tool
+	fn menus(undo: &str, tool: Tool) -> [Menu; 7] {
+		let views = Section::views(tool).iter().enumerate();
+		let views = views.map(|(place, view)| MenuItem::action(format!("Show {}", view.label(tool)), ShowView(place)));
+		let show = vec![MenuItem::action("Show Repositories", ShowRepositories), MenuItem::separator()].into_iter();
+		let show = show.chain(views).chain([
+			MenuItem::action("Show HEAD Branch", ShowHeadBranch),
+			MenuItem::separator(),
+			MenuItem::action("Refresh", Refresh),
+		]);
 		[
 			Menu::new("Gooey").items([
 				MenuItem::action("About Gooey", ShowAbout),
@@ -371,16 +382,7 @@ impl Gooey {
 			]),
 			Menu::new("Edit")
 				.items([MenuItem::action(String::from(undo), Undo), MenuItem::action("Undo History", ShowUndoList)]),
-			Menu::new("View").items([
-				MenuItem::action("Show Repositories", ShowRepositories),
-				MenuItem::separator(),
-				MenuItem::action("Show Working Tree", ShowWorkingCopy),
-				MenuItem::action("Show History", ShowHistory),
-				MenuItem::action("Show Stashes", ShowStashes),
-				MenuItem::action("Show HEAD Branch", ShowHeadBranch),
-				MenuItem::separator(),
-				MenuItem::action("Refresh", Refresh),
-			]),
+			Menu::new("View").items(show),
 			Menu::new("Repository").items([
 				MenuItem::action("Fetch…", Fetch),
 				MenuItem::action("Quick Fetch", QuickFetch),
@@ -398,7 +400,7 @@ impl Gooey {
 				MenuItem::action("Create New Tag…", CreateNewTag),
 				MenuItem::action("Add New Worktree…", CreateNewWorktree),
 			]),
-			Menu::new("Working Tree").items([
+			Menu::new(Section::WorkingCopy.label(tool)).items([
 				MenuItem::action("Checkout Revision…", CheckOutRevision),
 				MenuItem::separator(),
 				MenuItem::action("Merge…", Merge),
@@ -479,7 +481,7 @@ impl Gooey {
 			}
 			let clicked = gooey.clone();
 			Announcement::when_clicked(cx, move |folder, cx| clicked.show_window(Some(folder), cx));
-			cx.set_menus(Self::menus("Undo"));
+			cx.set_menus(Self::menus("Undo", Tool::default()));
 			gooey.show_window(env::args_os().nth(1).map(PathBuf::from), cx);
 			#[cfg(feature = "debug-screen")]
 			debug_screen::DebugWindow::begin(&gooey, cx);

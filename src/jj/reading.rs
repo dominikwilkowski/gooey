@@ -275,6 +275,12 @@ impl Repository {
 		Ok(self.git.in_progress(&status).await?.map(|waits| waits.operation))
 	}
 
+	/// the current change as it was saved last, for a look from the outside, which saves nothing
+	pub async fn last_status(&self) -> Result<Status, Failure> {
+		self.git.check_programs().await?;
+		self.status("@").await
+	}
+
 	/// the current change and its files in one state of the repository
 	async fn status(&self, operation: &str) -> Result<Status, Failure> {
 		let options = ["log", "--no-graph", "--config=ui.log-word-wrap=false", "--revisions=@"];

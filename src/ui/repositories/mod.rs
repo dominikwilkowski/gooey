@@ -24,7 +24,7 @@ use {
 		git::Repository,
 		repository::{Folder, ListError, Listed, Move},
 		settings::{Settings, SettingsFile},
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	details::Details,
 	gpui::{
@@ -103,6 +103,8 @@ pub struct RepositoriesView {
 	split: Entity<ResizableState>,
 	/// the folders that are gone, as far as their disks have answered
 	missing: HashSet<PathBuf>,
+	/// the listed folders that are repositories of jj
+	of_jj: HashSet<PathBuf>,
 	/// the folders whose disk has not answered yet, which are not asked about again
 	looking: HashSet<PathBuf>,
 	details: Option<(Folder, Loaded<Details>)>,
@@ -197,6 +199,7 @@ impl RepositoriesView {
 			scroll: UniformListScrollHandle::new(),
 			split: cx.new(|_| ResizableState::default()),
 			missing: HashSet::new(),
+			of_jj: HashSet::new(),
 			looking: HashSet::new(),
 			details: None,
 			reading: None,
@@ -291,8 +294,14 @@ impl RepositoriesView {
 		self.missing.contains(AsRef::<Path>::as_ref(folder))
 	}
 
-	/// asks for each folder whether it is still there, each on its own and away from the window, because a disk
-	/// that is away can take long to answer and must hold up neither the window nor the other folders
+	/// whether a repository can go elsewhere, which one of jj can't, because its other workspaces would not find it
+	/// there, and only one goes at a time
+	fn can_move(&self, folder: &Folder) -> bool {
+		!self.is_missing(folder) && !self.of_jj.contains(AsRef::<Path>::as_ref(folder)) && self.moving.is_none()
+	}
+
+	/// asks for each folder whether it is still there and what it is, each on its own and away from the window, because
+	/// a disk that is away can take long to answer and must hold up neither the window nor the other folders
 	fn look(&mut self, cx: &mut Context<Self>) {
 		let listed = self.settings.repositories.listed().iter();
 		let folders = listed.map(|listed| listed.folder.clone());
@@ -303,10 +312,14 @@ impl RepositoriesView {
 			}
 			let look = smol::unblock(move || folder.is_missing());
 			cx.spawn(async move |this, cx| {
-				let is_missing = look.await;
+				let (is_missing, tool) = (look.await, Tool::of(&path).await);
 				this
 					.update(cx, |this, cx| {
 						this.looking.remove(&path);
+						match tool {
+							Some(Tool::Jj) => this.of_jj.insert(path.clone()),
+							_ => this.of_jj.remove(&path),
+						};
 						let changed = match is_missing {
 							true => this.missing.insert(path),
 							false => this.missing.remove(&path),
@@ -934,8 +947,12 @@ impl RepositoriesView {
 					.gap_2()
 					.child(div().min_w_0().child(SharedString::from(details.head.clone())))
 					.children(Mark::pill(&details.waiting, theme.background));
+				let checked_out = match details.tool {
+					Tool::Git => "Branch:",
+					Tool::Jj => "Change:",
+				};
 				let mut facts = vec![
-					fact("Branch:", branch.into_any_element()),
+					fact(checked_out, branch.into_any_element()),
 					fact("Changed Files:", words(details.changed_files.to_string())),
 				];
 				let address = details.address.clone();
@@ -1068,6 +1085,7 @@ mod tests {
 			sandbox::Sandbox,
 			settings::{Settings, SettingsFile},
 			ui::{Gooey, session::Loaded},
+			vcs::Tool,
 		},
 		gpui::{AppContext, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, WindowExt},
@@ -2140,5 +2158,37 @@ mod tests {
 		shown.cx.simulate_keystrokes("enter");
 		assert_eq!(answered.take(), [moving]);
 		assert!(!is_open(shown.cx));
+	}
+
+	#[gpui::test]
+	fn move_test_not_offered_with_jj(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let (git, jj) = (sandbox.repository("git"), sandbox.jj_repository("jj"));
+		let shown = Shown::new(&sandbox, sandbox.runner(), &[&git, &jj], cx);
+		shown.view.read_with(shown.cx, |view, _| {
+			assert!(view.can_move(&Folder::of(&git)));
+			assert!(!view.can_move(&Folder::of(&jj)));
+			assert!(!view.is_missing(&Folder::of(&jj)));
+		});
+	}
+
+	#[gpui::test]
+	fn read_details_test_change_of_jj_is_shown_and_nothing_is_saved(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.runner().save_when_asked(false);
+		fs::write(folder.join("new"), "1\n").expect("written");
+		let (before, change) = (sandbox.jj_id(&folder, "@"), sandbox.jj_change(&folder, "@"));
+		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[&folder], cx);
+		shown.view.update(shown.cx, |view, cx| view.pick(Picked::Repository(Folder::of(&folder)), cx));
+		shown.until(|view| view.details.as_ref().is_some_and(|(_, details)| details.ready().is_some()));
+		let details = shown.view.read_with(shown.cx, |view, _| view.details.as_ref()?.1.ready().cloned());
+		let details = details.expect("read");
+		assert_eq!(details.tool, Tool::Jj);
+		assert!(details.head.contains(&change[..8]), "{}", details.head);
+		// the new file is none yet for jj, which was not asked to look
+		assert_eq!(details.changed_files, 0);
+		assert_eq!(sandbox.jj_id(&folder, "@"), before);
+		assert!(details.address.is_some_and(|address| address.ends_with("names.git")));
 	}
 }

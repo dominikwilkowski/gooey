@@ -5,7 +5,7 @@ use {
 	},
 	crate::{
 		command::Runner,
-		git::{self, Allowed, NamedProgram, Side},
+		git::{self, Allowed, NamedProgram, Remote, Side},
 		jj,
 		query::Query,
 	},
@@ -81,6 +81,11 @@ impl Repository {
 	/// the programs that may run here, although the config of the repository names them
 	pub fn allowed_here(&self) -> Vec<NamedProgram> {
 		self.kept_by().allowed_here()
+	}
+
+	/// the remotes with their addresses, which are settings of the git that keeps the commits
+	pub async fn remotes(&self) -> Result<Vec<Remote>, Failure> {
+		self.kept_by().remotes().await
 	}
 
 	/// takes over what i allowed or took back since this repository was opened

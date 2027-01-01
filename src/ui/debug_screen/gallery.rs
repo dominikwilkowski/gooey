@@ -40,7 +40,7 @@ use {
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
-	std::path::PathBuf,
+	std::{path::PathBuf, slice},
 };
 
 /// how a button looks before anything is said about its size or state
@@ -295,6 +295,11 @@ impl Render for Lists {
 			vec![Mark::Files(3), Mark::Waits],
 		];
 		let marks = marks.map(|marks| Mark::pill(&marks, theme.background));
+		// what only the bookmarks of jj have, which stands beside the pill
+		let of_jj = [Mark::Behind(2), Mark::Immutable, Mark::InConflict].map(|mark| {
+			let sign = Mark::sign(slice::from_ref(&mark)).map(|sign| Icon::new(sign).size_3p5());
+			h_flex().children(Mark::behind(slice::from_ref(&mark), theme.muted_foreground)).children(sign)
+		});
 		let badges = [
 			(BadgeKind::Head, "HEAD"),
 			(BadgeKind::Branch, "main"),
@@ -339,7 +344,7 @@ impl Render for Lists {
 			.child(DebugWindow::section("Sidebar", "Click to select.", cx).child(sidebar))
 			.child(
 				DebugWindow::section("Marks and Badges", "", cx)
-					.child(DebugWindow::wrapped().children(marks.into_iter().flatten()))
+					.child(DebugWindow::wrapped().children(marks.into_iter().flatten()).children(of_jj))
 					.child(DebugWindow::wrapped().children(badges)),
 			)
 			.child(

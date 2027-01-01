@@ -216,7 +216,7 @@ mod tests {
 		}
 
 		/// a clone that jj made of a remote with one commit, and a clone of git beside it that pushes more there
-		fn jj_clone(&self) -> (PathBuf, PathBuf) {
+		pub fn jj_clone(&self) -> (PathBuf, PathBuf) {
 			let (_, elsewhere) = self.with_remote("names");
 			// another branch at the very same commit, which comes first in every list
 			self.git(&elsewhere, &["push", "--quiet", "origin", "main:alike", "main:theirs", "main:topic"]);

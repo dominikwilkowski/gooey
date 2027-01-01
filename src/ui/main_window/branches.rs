@@ -17,7 +17,7 @@ use {
 			sidebar::{BranchKind, BranchRow, Mark},
 			working_copy::Picked,
 		},
-		vcs::{Head, References},
+		vcs::{Head, References, Tool},
 	},
 	gpui::{
 		App, Bounds, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Modifiers, Pixels, Point, ScrollStrategy,
@@ -271,10 +271,11 @@ impl MainWindow {
 				lines.extend(below);
 			}
 		};
-		add("Workspace", Section::ALL.map(Line::View).into());
+		let tool = session.repository.tool();
+		add("Workspace", Section::views(tool).iter().copied().map(Line::View).collect());
 		if let Some(references) = session.references.ready() {
 			let head = session.status.ready().map(|status| &status.head);
-			for tree in open.trees.get_or_init(|| Tree::all(head, references)) {
+			for tree in open.trees.get_or_init(|| Tree::all(tool, head, references)) {
 				let title = tree.title;
 				// what is checked out or picked and a branch that was just made stay in sight, and so does what was
 				// picked before, because a row that goes away with a click moves the ones below it, and the second
@@ -386,6 +387,10 @@ impl MainWindow {
 		if let Some(row) = self.picked_related(cx) {
 			return self.follow_related(RelatedMenu::Remove, &row, window, cx);
 		}
+		// what is asked and done below is for git alone
+		if self.tool(cx) == Tool::Jj {
+			return;
+		}
 		if let Some(open) = self.ready() {
 			let branches = self.picked_to_delete(open, cx);
 			Session::delete_branches(&open.session.downgrade(), branches, window, cx);
@@ -397,6 +402,9 @@ impl MainWindow {
 	pub(super) fn rename_branch(&mut self, _: &RenameBranch, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(row) = self.picked_related(cx) {
 			return self.follow_related(RelatedMenu::Open, &row, window, cx);
+		}
+		if self.tool(cx) == Tool::Jj {
+			return;
 		}
 		let picked = self.ready().and_then(|open| {
 			let picked = self.picked(open, cx)?;
@@ -549,6 +557,7 @@ pub(super) mod tests {
 	use {
 		super::{BranchList, Line, MainWindow, Picked, Section},
 		crate::{
+			command::Effect,
 			git::{Action, Hooks, InProgress, MergeCommit, NewBranch, NewWorktree, PushTo, Risk, SignOff, TreeBranch},
 			sandbox::Sandbox,
 			settings::SettingsFile,
@@ -628,6 +637,21 @@ pub(super) mod tests {
 					(references.is_some() && open.folder(cx) == folder).then_some(())
 				})
 			});
+		}
+
+		/// a window that goes from a repository of git to one of jj, which no folder opens as by itself yet
+		pub fn with_jj(sandbox: &Sandbox, folder: &Path, app: &'app mut TestAppContext) -> Self {
+			let beside = sandbox.repository("beside");
+			let mut shown = Self::new(sandbox, &beside, app);
+			shown.place("Workspace Stashes");
+			let repository = Ok(vcs::Repository::from(sandbox.open_jj(folder)));
+			shown.main.update_in(shown.cx, |main, window, cx| {
+				main.put_aside(window, cx);
+				main.arrive(repository, folder, window, cx);
+				cx.notify();
+			});
+			shown.place("Workspaces clone");
+			shown
 		}
 
 		pub fn place(&mut self, selector: &'static str) -> Point<Pixels> {
@@ -3268,5 +3292,56 @@ pub(super) mod tests {
 		assert_eq!(shown.picked(), ["refs/tags/v1"]);
 		shown.click("More/Tags", Modifiers::none());
 		assert_eq!(shown.tree("Tags"), ["v v1", "  v1.0", "  v1.1", "t00", "t01", "t02", "t03", "v1", "Show More (16)"]);
+	}
+
+	#[test]
+	fn sidebar_test_jj_has_its_own_sections() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj(&folder, &["tag", "set", "v1", "--revision=main"]);
+		sandbox.jj(&folder, &["bookmark", "create", "mine", "--revision=@"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let titles = shown.main.read_with(shown.cx, |main, cx| {
+			let lines = main.lines(main.ready().expect("open"), cx).into_iter();
+			let titles = lines.filter_map(|line| match line {
+				Line::Heading(title) => Some(title),
+				_ => None,
+			});
+			titles.collect::<Vec<_>>()
+		});
+		assert_eq!(titles, ["Workspace", "Bookmarks", "Tags", "Remotes", "Workspaces"]);
+		assert_eq!(shown.tree("Bookmarks"), ["main", "mine"]);
+		assert_eq!(shown.tree("Tags"), ["v1"]);
+		// nothing that only git has begins with a click, a key or a menu in the rows
+		let commands = sandbox.entries().len();
+		for (row, name) in [("Bookmarks main", "main"), ("Tags v1", "v1")] {
+			shown.click(row, Modifiers::none());
+			let place = shown.place(row);
+			for click_count in 1..=2 {
+				let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+				shown.cx.simulate_event(MouseDownEvent {
+					position: place,
+					button,
+					click_count,
+					modifiers,
+					..MouseDownEvent::default()
+				});
+				shown.cx.simulate_event(MouseUpEvent { position: place, button, click_count, modifiers });
+			}
+			shown.cx.run_until_parked();
+			assert!(shown.picked()[0].ends_with(name));
+			shown.cx.simulate_keystrokes("enter");
+			shown.cx.simulate_keystrokes("backspace");
+			shown.cx.run_until_parked();
+			assert!(!shown.asks(), "{name}");
+			shown.carry(row, "Workspace Working Copy", Modifiers::none());
+			assert_eq!(shown.lit(), Vec::<String>::new());
+			shown.drop("Workspace Working Copy", Modifiers::none());
+			assert!(!shown.asks(), "{name}");
+		}
+		assert!(shown.session(|session| !session.is_busy() && session.report.is_none()));
+		let wrote = sandbox.entries().split_off(commands).into_iter().filter(|entry| entry.effect == Effect::Writes);
+		assert_eq!(wrote.count(), 0);
 	}
 }

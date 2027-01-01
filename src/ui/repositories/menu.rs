@@ -36,11 +36,11 @@ impl RepositoryMenu {
 
 	/// whether the entry can be chosen, where a folder that is gone can only be looked for, and one that is there
 	/// needs no looking for
-	fn is_on(self, is_missing: bool, is_moving: bool) -> bool {
+	fn is_on(self, is_missing: bool, can_move: bool) -> bool {
 		match self {
 			Self::Rename | Self::Group | Self::Remove => true,
 			Self::Locate => is_missing,
-			Self::MoveTo => !is_missing && !is_moving,
+			Self::MoveTo => can_move,
 			_ => !is_missing,
 		}
 	}
@@ -53,11 +53,11 @@ impl RepositoryMenu {
 		cx: &mut Context<PopupMenu>,
 	) -> PopupMenu {
 		// the list or the repository in it may be gone by the time the menu opens
-		let Ok(Some((listed, is_missing, is_moving, repositories))) = view.read_with(cx, |view, _| {
+		let Ok(Some((listed, is_missing, can_move, repositories))) = view.read_with(cx, |view, _| {
 			let listed = view.listed(folder)?.clone();
 			let repositories = view.settings.repositories.clone();
 			let is_missing = view.is_missing(folder);
-			Some((listed, is_missing, view.moving.is_some(), repositories))
+			Some((listed, is_missing, view.can_move(folder), repositories))
 		}) else {
 			return menu;
 		};
@@ -73,7 +73,7 @@ impl RepositoryMenu {
 				entry => {
 					let (entry, folder, view) = (*entry, listed.folder.clone(), view.clone());
 					let item = PopupMenuItem::new(entry.to_string());
-					let item = item.off(!entry.is_on(is_missing, is_moving));
+					let item = item.off(!entry.is_on(is_missing, can_move));
 					menu.item(item.on_click(move |_, window, cx| {
 						view.update(cx, |view, cx| view.follow(entry, &folder, window, cx)).ok();
 					}))

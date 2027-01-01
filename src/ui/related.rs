@@ -7,7 +7,7 @@ use {
 	},
 	crate::{
 		git::{Action, Repository, Submodule, SubmoduleState, Worktree},
-		vcs::{Commit, Failure},
+		vcs::{Commit, Failure, Workspace},
 	},
 	gpui::{AppContext, Context, Entity, WeakEntity},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -33,9 +33,14 @@ pub enum RelatedKind {
 		is_missing: bool,
 	},
 	Submodule(Submodule),
+	/// what a worktree is for git, in a repository of jj
+	Workspace {
+		workspace: Workspace,
+		is_missing: bool,
+	},
 }
 
-/// a worktree or a submodule as the sidebar lists it, each of which opens as a repository of its own
+/// a worktree, a submodule or a workspace as the sidebar lists it, each of which opens as a repository of its own
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelatedRow {
 	pub folder: PathBuf,
@@ -48,12 +53,13 @@ impl RelatedRow {
 		match self.kind {
 			RelatedKind::Worktree { .. } => Related::WORKTREES,
 			RelatedKind::Submodule(_) => Related::SUBMODULES,
+			RelatedKind::Workspace { .. } => Related::WORKSPACES,
 		}
 	}
 
 	pub fn icon(&self) -> IconName {
 		match self.kind {
-			RelatedKind::Worktree { .. } => IconName::FolderGit2,
+			RelatedKind::Worktree { .. } | RelatedKind::Workspace { .. } => IconName::FolderGit2,
 			RelatedKind::Submodule(_) => IconName::Package,
 		}
 	}
@@ -71,10 +77,13 @@ impl RelatedRow {
 	/// the sign at the end of the row with what it means, and none where everything is as it should be
 	pub fn sign(&self) -> Option<(IconName, String)> {
 		let words = String::from;
+		let missing =
+			|| (IconName::FolderX, words("Its folder is missing. It was deleted or moved, or its disk isn't connected"));
+		let is_open_here = || (IconName::Check, words("Open in this window"));
 		Some(match &self.kind {
 			RelatedKind::Worktree { tree, is_open, is_missing, .. } => {
 				if *is_missing {
-					(IconName::FolderX, words("Its folder is missing. It was deleted or moved, or its disk isn't connected"))
+					missing()
 				} else if let Some(reason) = &tree.locked {
 					let reason = reason.to_string_lossy();
 					let locked = match reason.is_empty() {
@@ -83,11 +92,17 @@ impl RelatedRow {
 					};
 					(IconName::Lock, locked)
 				} else if *is_open {
-					(IconName::Check, words("Open in this window"))
+					is_open_here()
 				} else {
 					return None;
 				}
 			}
+			RelatedKind::Workspace { workspace: Workspace { folder: None, .. }, .. } => {
+				(IconName::FolderX, words("jj doesn't know where its folder is"))
+			}
+			RelatedKind::Workspace { is_missing: true, .. } => missing(),
+			RelatedKind::Workspace { workspace: Workspace { is_current: true, .. }, .. } => is_open_here(),
+			RelatedKind::Workspace { .. } => return None,
 			RelatedKind::Submodule(submodule) => {
 				let recorded = submodule.recorded.as_ref();
 				match &submodule.state {
@@ -120,6 +135,10 @@ impl RelatedRow {
 	/// where it is, what is checked out there and what its sign means
 	pub fn hint(&self) -> String {
 		let mut lines = vec![self.folder.to_string_lossy().into_owned()];
+		// jj goes by this name, which can be another one than that of the folder
+		if let RelatedKind::Workspace { workspace, .. } = &self.kind {
+			lines.push(format!("Workspace \u{201c}{}\u{201d}", workspace.name.display()));
+		}
 		if let RelatedKind::Worktree { tree, .. } = &self.kind {
 			lines.push(match (&tree.branch, &tree.commit) {
 				_ if tree.is_bare => String::from("Bare: only the history, no files"),
@@ -149,6 +168,7 @@ impl RelatedRow {
 					| SubmoduleState::InConflict { is_cloned: false }
 					| SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere)
 			),
+			RelatedKind::Workspace { workspace, is_missing } => !workspace.is_current && !is_missing,
 		}
 	}
 
@@ -159,15 +179,19 @@ impl RelatedRow {
 }
 
 impl Display for RelatedRow {
-	/// a submodule goes by its place in the repository, and a worktree, which can be anywhere, by its folder
+	/// a submodule goes by its place in the repository, and the others, which can be anywhere, by their folder
 	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
 		let name = match &self.kind {
-			RelatedKind::Worktree { .. } => Path::new(self.folder.file_name().unwrap_or(self.folder.as_os_str())),
+			RelatedKind::Worktree { .. } | RelatedKind::Workspace { .. } => {
+				Path::new(self.folder.file_name().unwrap_or(self.folder.as_os_str()))
+			}
 			RelatedKind::Submodule(submodule) => &submodule.path,
 		};
 		formatter.write_str(&FileRow::one_line(&name.to_string_lossy()))?;
 		match self.kind {
-			RelatedKind::Worktree { is_missing: true, .. } => formatter.write_str(" (missing)"),
+			RelatedKind::Worktree { is_missing: true, .. } | RelatedKind::Workspace { is_missing: true, .. } => {
+				formatter.write_str(" (missing)")
+			}
 			_ => Ok(()),
 		}
 	}
@@ -187,8 +211,12 @@ pub enum RelatedMenu {
 impl RelatedMenu {
 	/// the entries that stand together, with a line between one group and the next
 	fn groups(row: &RelatedRow) -> &'static [&'static [Self]] {
-		let RelatedKind::Submodule(submodule) = &row.kind else {
-			return &[&[Self::Open], &[Self::ShowInFinder, Self::OpenInTerminal], &[Self::Remove]];
+		let submodule = match &row.kind {
+			RelatedKind::Submodule(submodule) => submodule,
+			RelatedKind::Worktree { .. } => {
+				return &[&[Self::Open], &[Self::ShowInFinder, Self::OpenInTerminal], &[Self::Remove]];
+			}
+			RelatedKind::Workspace { .. } => return &[&[Self::Open], &[Self::ShowInFinder, Self::OpenInTerminal]],
 		};
 		match submodule.state {
 			SubmoduleState::NotInitialized => {
@@ -210,7 +238,10 @@ impl RelatedMenu {
 			(Self::Update, RelatedKind::Submodule(submodule)) => {
 				!matches!(submodule.state, SubmoduleState::AtRecordedCommit | SubmoduleState::InConflict { .. })
 			}
-			(Self::ShowInFinder | Self::OpenInTerminal, RelatedKind::Worktree { is_missing, .. }) => !is_missing,
+			(
+				Self::ShowInFinder | Self::OpenInTerminal,
+				RelatedKind::Worktree { is_missing, .. } | RelatedKind::Workspace { is_missing, .. },
+			) => !is_missing,
 			_ => true,
 		}
 	}
@@ -242,7 +273,7 @@ impl Display for RelatedMenu {
 	}
 }
 
-/// the worktrees and the submodules of a repository
+/// the worktrees and the submodules of a repository, or its workspaces in one of jj
 /// they are read beside every refresh and not in it, because git has to look into each submodule by itself
 pub struct Related {
 	session: Entity<Session>,
@@ -261,6 +292,7 @@ pub struct Related {
 impl Related {
 	pub const SUBMODULES: &'static str = "Submodules";
 	pub const WORKTREES: &'static str = "Worktrees";
+	pub const WORKSPACES: &'static str = "Workspaces";
 
 	pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
 		cx.subscribe(&session, |this, _, _: &Refreshed, cx| this.read(cx)).detach();
@@ -275,7 +307,7 @@ impl Related {
 		}
 	}
 
-	/// reads both lists away from the window, and once more afterwards where something changed meanwhile
+	/// reads the lists away from the window, and once more afterwards where something changed meanwhile
 	/// one that runs is never given up for a newer one, because with many submodules none would ever get to its end
 	fn read(&mut self, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);
@@ -283,44 +315,20 @@ impl Related {
 		if session.asks_for().is_some() {
 			return;
 		}
-		let Some(repository) = session.repository.git().cloned() else {
-			return;
-		};
 		if self.is_reading {
 			self.is_stale = true;
 			return;
 		}
 		self.is_reading = true;
-		let reading = cx.background_spawn(async move {
-			let open = repository.folder();
-			let (trees, submodules) = future::zip(repository.several_worktrees(), repository.named_submodules()).await;
-			// one list that can't be read is no reason to hide the other
-			let failure = submodules.as_ref().err().or(trees.as_ref().err()).cloned();
-			let submodules = submodules.unwrap_or_default().into_iter();
-			let submodules = submodules
-				.map(|submodule| RelatedRow { folder: open.join(&submodule.path), kind: RelatedKind::Submodule(submodule) });
-			let mut rows = submodules.collect::<Vec<_>>();
-			let trees = trees.unwrap_or_default();
-			// a repository whose other worktrees are all gone from its list has only the one that is open
-			let several = trees.len() > 1;
-			// git goes on listing a folder in the letters it was made with, or through a link
-			let real = fs::canonicalize(open).await;
-			let real = real.unwrap_or_else(|_| open.to_path_buf());
-			for (place, tree) in trees.into_iter().enumerate().filter(|_| several) {
-				// git says nothing about the folder of a worktree that is locked
-				let there = fs::canonicalize(&tree.path).await;
-				rows.push(RelatedRow {
-					folder: tree.path.clone(),
-					kind: RelatedKind::Worktree {
-						is_open: there.as_ref().is_ok_and(|there| *there == real),
-						is_main: place == 0,
-						is_missing: there.is_err_and(|error| error.kind() == ErrorKind::NotFound),
-						tree,
-					},
-				});
+		let reading = match session.repository.git().cloned() {
+			Some(repository) => cx.background_spawn(Self::of_git(repository)),
+			None => {
+				// jj named them together with its bookmarks, and the sidebar says it where that failed
+				let workspaces = session.references.ready().map(|references| references.workspaces.clone());
+				let open = session.repository.folder().to_path_buf();
+				cx.background_spawn(Self::of_jj(workspaces.unwrap_or_default(), open))
 			}
-			(rows, failure)
-		});
+		};
 		cx.spawn(async move |this, cx| {
 			let read = reading.await;
 			this
@@ -341,6 +349,55 @@ impl Related {
 		.detach();
 	}
 
+	async fn of_git(repository: Repository) -> (Vec<RelatedRow>, Option<Failure>) {
+		let open = repository.folder();
+		let (trees, submodules) = future::zip(repository.several_worktrees(), repository.named_submodules()).await;
+		// one list that can't be read is no reason to hide the other
+		let failure = submodules.as_ref().err().or(trees.as_ref().err()).cloned();
+		let submodules = submodules.unwrap_or_default().into_iter();
+		let submodules = submodules
+			.map(|submodule| RelatedRow { folder: open.join(&submodule.path), kind: RelatedKind::Submodule(submodule) });
+		let mut rows = submodules.collect::<Vec<_>>();
+		let trees = trees.unwrap_or_default();
+		// a repository whose other worktrees are all gone from its list has only the one that is open
+		let several = trees.len() > 1;
+		// git goes on listing a folder in the letters it was made with, or through a link
+		let real = fs::canonicalize(open).await;
+		let real = real.unwrap_or_else(|_| open.to_path_buf());
+		for (place, tree) in trees.into_iter().enumerate().filter(|_| several) {
+			// git says nothing about the folder of a worktree that is locked
+			let there = fs::canonicalize(&tree.path).await;
+			rows.push(RelatedRow {
+				folder: tree.path.clone(),
+				kind: RelatedKind::Worktree {
+					is_open: there.as_ref().is_ok_and(|there| *there == real),
+					is_main: place == 0,
+					is_missing: there.is_err_and(|error| error.kind() == ErrorKind::NotFound),
+					tree,
+				},
+			});
+		}
+		(rows, failure)
+	}
+
+	/// the workspaces where they were the last time that jj looked, which the folder that is open here knows better
+	async fn of_jj(workspaces: Vec<Workspace>, open: PathBuf) -> (Vec<RelatedRow>, Option<Failure>) {
+		let mut rows = Vec::with_capacity(workspaces.len());
+		for mut workspace in workspaces {
+			if workspace.is_current {
+				workspace.folder = Some(open.clone());
+			}
+			let is_missing = match &workspace.folder {
+				Some(folder) => fs::metadata(folder).await.is_err_and(|error| error.kind() == ErrorKind::NotFound),
+				None => true,
+			};
+			// without a folder its name is what tells its row from the others
+			let folder = workspace.folder.clone().unwrap_or_else(|| PathBuf::from(&workspace.name));
+			rows.push(RelatedRow { folder, kind: RelatedKind::Workspace { workspace, is_missing } });
+		}
+		(rows, None)
+	}
+
 	/// asks for a change of the row with this folder
 	pub fn begin(&mut self, action: Action, folder: PathBuf, cx: &mut Context<Self>) {
 		let ticket = self.session.update(cx, |session, cx| session.act(action, cx));
@@ -354,7 +411,7 @@ impl Related {
 
 	/// the headings that have rows, with the rows
 	pub fn sections(&self) -> impl Iterator<Item = (&'static str, Vec<RelatedRow>)> {
-		let sections = [Self::SUBMODULES, Self::WORKTREES].into_iter();
+		let sections = [Self::SUBMODULES, Self::WORKTREES, Self::WORKSPACES].into_iter();
 		let sections = sections.map(|title| {
 			let rows = self.rows.iter().filter(|row| row.title() == title);
 			(title, rows.cloned().collect::<Vec<_>>())
@@ -384,7 +441,7 @@ mod tests {
 			fs,
 			path::Path,
 			rc::Rc,
-			thread,
+			slice, thread,
 			time::{Duration, Instant},
 		},
 	};
@@ -618,5 +675,44 @@ mod tests {
 		let signs = rows.iter().map(|row| (&row.folder, row.sign().is_some()));
 		assert_eq!(signs.collect::<Vec<_>>(), [(&folder, false), (&tree, true)]);
 		assert!(!rows[1].can_open() && !rows[1].can_go());
+	}
+
+	#[test]
+	fn read_test_workspaces_of_jj_are_listed_with_the_one_that_is_open_and_one_that_is_gone() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("shared");
+		let read = || {
+			let mut opened = Opened::with(sandbox.open_jj(&folder));
+			let session = opened.session.clone();
+			let related = opened.cx.new(|cx| Related::new(session, cx));
+			opened.session.update(&mut opened.cx, Session::refresh);
+			let began = Instant::now();
+			loop {
+				opened.cx.run_until_parked();
+				let rows = related.read_with(&opened.cx, |related, _| {
+					assert!(related.sections().all(|(title, _)| title == Related::WORKSPACES));
+					related.rows.clone()
+				});
+				if !rows.is_empty() {
+					return rows
+						.iter()
+						.map(|row| (row.to_string(), row.sign().map(|sign| sign.0), row.menu()))
+						.collect::<Vec<_>>();
+				}
+				assert!(began.elapsed() < Duration::from_secs(20), "never read");
+				thread::sleep(Duration::from_millis(5));
+			}
+		};
+		let menu = |is_open| match is_open {
+			true => String::from("Open | Reveal in Finder, Open in Terminal"),
+			false => String::from("-Open | Reveal in Finder, Open in Terminal"),
+		};
+		let current = (String::from("shared"), Some(IconName::Check), menu(false));
+		assert_eq!(read(), slice::from_ref(&current));
+		sandbox.jj(&folder, &["workspace", "add", "--name=second", "../beside"]);
+		assert_eq!(read(), [current.clone(), (String::from("beside"), None, menu(true))]);
+		fs::remove_dir_all(sandbox.root().join("beside")).expect("removed");
+		let gone = String::from("-Open | -Reveal in Finder, -Open in Terminal");
+		assert_eq!(read(), [current, (String::from("beside (missing)"), Some(IconName::FolderX), gone)]);
 	}
 }

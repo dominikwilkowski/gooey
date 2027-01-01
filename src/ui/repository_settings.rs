@@ -10,14 +10,14 @@ use {
 	},
 	crate::{
 		git::{
-			Action, Allowed, Committer, Login, LoginKey, NamedProgram, Origin, Repository, Setting, Setup, SigningKey,
-			SignsWith,
+			Action, Allowed, Committer, Login, LoginKey, NamedProgram, Origin, Remote, Repository, Setting, Setup,
+			SigningKey, SignsWith,
 		},
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	gpui::{
-		App, Context, Div, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, Styled,
-		Subscription, Task, WeakEntity, Window, div,
+		App, AppContext, Context, Div, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
+		Styled, Subscription, Task, WeakEntity, Window, div,
 	},
 	gpui_component::{ActiveTheme, Size, StyledExt, button::Button, scroll::ScrollableElement, v_flex},
 	std::path::PathBuf,
@@ -28,6 +28,8 @@ pub struct RepositorySettings {
 	session: Entity<Session>,
 	/// the keys that this repository can sign and log in with
 	keys: SigningKeys,
+	/// what the settings of a repository of jj show in the place of who commits there
+	remotes: Loaded<Vec<Remote>>,
 	reading: Option<Task<()>>,
 	/// keys can be made in a terminal, and nothing looks for them before these settings are shown for the first time
 	returning: Option<Subscription>,
@@ -42,11 +44,23 @@ impl RepositorySettings {
 
 	pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
 		cx.observe(&session, |_, _, cx| cx.notify()).detach();
-		Self { session, keys: SigningKeys::default(), reading: None, returning: None }
+		Self { session, keys: SigningKeys::default(), remotes: Loaded::Loading, reading: None, returning: None }
 	}
 
 	fn read(&mut self, cx: &mut Context<Self>) {
-		let Some(signing) = self.session.read(cx).repository.git().map(Repository::signing) else {
+		let repository = &self.session.read(cx).repository;
+		let Some(signing) = repository.git().map(Repository::signing) else {
+			let repository = repository.clone();
+			let remotes = cx.background_spawn(async move { repository.remotes().await });
+			self.reading = Some(cx.spawn(async move |this, cx| {
+				let remotes = remotes.await.into();
+				this
+					.update(cx, |this, cx| {
+						this.remotes = remotes;
+						cx.notify();
+					})
+					.ok();
+			}));
 			return;
 		};
 		self.reading = Some(cx.spawn(async move |this, cx| {
@@ -219,6 +233,31 @@ impl RepositorySettings {
 		Some(Preferences::row("Programs:", programs))
 	}
 
+	/// what the settings of a repository of jj have for now, where nothing can be changed yet
+	fn of_jj(&self, cx: &Context<Self>) -> Div {
+		let theme = cx.theme();
+		let quiet = || div().text_xs().text_color(theme.muted_foreground);
+		let remotes = match &self.remotes {
+			Loaded::Loading => Vec::new(),
+			Loaded::Failed(error) => vec![div().text_color(theme.danger).child(error.to_string())],
+			Loaded::Ready(remotes) if remotes.is_empty() => vec![div().child("None")],
+			Loaded::Ready(remotes) => {
+				let remotes = remotes.iter().map(|remote| {
+					let fetched = remote.fetch.iter().map(|address| quiet().child(address.clone()));
+					let pushed = remote.push.iter().map(|address| quiet().child(format!("Pushes to {address}")));
+					let name = remote.name.to_string_lossy().into_owned();
+					v_flex().child(name).children(fetched).children(pushed)
+				});
+				remotes.collect()
+			}
+		};
+		v_flex()
+			.p_6()
+			.gap_4()
+			.child(Preferences::row("Remotes:", Preferences::lines(v_flex().gap_2().children(remotes))))
+			.children(self.programs(cx))
+	}
+
 	fn rows(committer: &Committer) -> [(&'static str, String, Option<&Origin>); 3] {
 		let text = |value: &Option<Vec<u8>>| match value {
 			Some(value) => String::from_utf8_lossy(value).into_owned(),
@@ -246,6 +285,10 @@ impl Render for RepositorySettings {
 			self.returning = Some(returning);
 			cx.observe_global::<OwnSettingsChanged>(Self::read).detach();
 			self.read(cx);
+		}
+		let page = |content: Div| div().size_full().child(v_flex().size_full().overflow_y_scrollbar().child(content));
+		if self.session.read(cx).repository.tool() == Tool::Jj {
+			return page(self.of_jj(cx));
 		}
 		let theme = cx.theme();
 		let committer = &self.session.read(cx).committer;
@@ -288,7 +331,7 @@ impl Render for RepositorySettings {
 			.children(signs_with)
 			.children(logs_in_with)
 			.children(self.programs(cx));
-		div().size_full().child(v_flex().size_full().overflow_y_scrollbar().child(content))
+		page(content)
 	}
 }
 
@@ -308,7 +351,10 @@ mod tests {
 		},
 		gpui::{AppContext, TestAppContext, VisualTestContext, px, size},
 		gpui_component::{Root, WindowExt},
-		std::{fs, thread, time::Duration},
+		std::{
+			fs, thread,
+			time::{Duration, Instant},
+		},
 	};
 
 	#[test]
@@ -652,5 +698,36 @@ mod tests {
 			words,
 			"Commits are signed with the SSH key that a command in the Git settings names each time, tags aren't"
 		);
+	}
+
+	#[test]
+	fn read_test_jj_shows_its_remotes_without_a_password_and_nobody_who_commits() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("remotes");
+		sandbox.jj(&folder, &["git", "remote", "add", "origin", "https://me:secret@example.invalid/a.git"]);
+		let mut app = TestAppContext::single();
+		app.update(gpui_component::init);
+		let repository = sandbox.open_jj(&folder);
+		let mut view = None;
+		let (_, cx) = app.add_window_view(|window, cx| {
+			let session = cx.new(|cx| Session::new(repository, cx));
+			let view = view.insert(cx.new(|cx| RepositorySettings::new(session, cx)));
+			view.update(cx, |view, cx| view.read(cx));
+			Root::new(view.clone(), window, cx)
+		});
+		let view = view.expect("a view");
+		let began = Instant::now();
+		let remotes = loop {
+			cx.run_until_parked();
+			if let Some(remotes) = view.read_with(cx, |view, _| view.remotes.ready().cloned()) {
+				break remotes;
+			}
+			assert!(began.elapsed() < Duration::from_secs(20), "never read");
+			thread::sleep(Duration::from_millis(5));
+		};
+		assert_eq!(remotes.len(), 1);
+		assert_eq!(remotes[0].name, "origin");
+		let shown = format!("{remotes:?}");
+		assert!(shown.contains("example.invalid/a.git") && !shown.contains("secret"), "{shown}");
 	}
 }

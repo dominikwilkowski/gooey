@@ -5,7 +5,7 @@ use {
 		git::{Repository, Stays, Still, WorkingTree},
 		settings::{SettingsError, SettingsFile},
 		undo,
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	rustix::fs::{
 		CWD, RenameFlags, XattrFlags, fsync, lgetxattr, lgetxattr_query, llistxattr, llistxattr_query, lsetxattr,
@@ -39,6 +39,8 @@ pub enum MoveError {
 	/// as it is
 	Exists,
 	IntoItself,
+	/// the other workspaces of a repository of jj look for it in its old folder
+	UsesJj,
 	Stays(Stays),
 	/// the folder would not open as a repository, or git would not take a working tree of its own elsewhere
 	Git(Failure),
@@ -84,6 +86,9 @@ impl Display for MoveError {
 			Self::IntoItself => {
 				formatter.write_str("The new folder is inside the repository itself")
 			}
+			Self::UsesJj => formatter.write_str(
+				"Gooey can't move a repository that uses jj, because its other workspaces wouldn't find it anymore",
+			),
 			Self::Stays(stays) => stays.fmt(formatter),
 			Self::Git(error) => error.fmt(formatter),
 			Self::Unfinished => formatter.write_str(
@@ -839,6 +844,9 @@ impl Move {
 		}
 		if route.real_to.starts_with(&route.real_from) {
 			return Err(MoveError::IntoItself);
+		}
+		if Tool::of(from).await == Some(Tool::Jj) {
+			return Err(MoveError::UsesJj);
 		}
 		let opened = Repository::open(from, Arc::clone(runner), &allowed).await;
 		let repository = opened.map_err(MoveError::Git)?;
@@ -4265,6 +4273,18 @@ mod tests {
 			};
 			assert_eq!(sandbox.restarted().1, Ok(said), "{original_is_gone}");
 			assert_eq!(sandbox.listed_on_disk(), to, "{original_is_gone}");
+		}
+	}
+
+	#[test]
+	fn carry_out_test_repository_of_jj_stays_where_its_workspaces_look_for_it() {
+		let sandbox = Sandbox::new();
+		let from = sandbox.jj_repository("shared");
+		let to = sandbox.root().join("elsewhere");
+		let mut settings = sandbox.listing(&[&from]);
+		for disk in Sandbox::BOTH_WAYS {
+			assert_eq!(sandbox.moved(disk, &from, &to, &mut settings), Err(MoveError::UsesJj), "{disk:?}");
+			assert!(from.join(".jj").exists() && !to.exists());
 		}
 	}
 }

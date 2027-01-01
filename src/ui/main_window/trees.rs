@@ -5,7 +5,7 @@ use {
 			sidebar::{BranchRow, Mark},
 			tree::{TreeKind, TreeRow},
 		},
-		vcs::{Head, References},
+		vcs::{Head, References, Tool},
 	},
 	std::{
 		ffi::{OsStr, OsString},
@@ -68,10 +68,14 @@ impl Tree {
 	/// how much of what is loose in a folder shows at first
 	const FIRST: usize = 4;
 
-	pub fn all(head: Option<&Head>, references: &References) -> [Self; 3] {
-		let tags = references.tags.iter().map(|tag| BranchRow::tag(&tag.name));
+	pub fn all(tool: Tool, head: Option<&Head>, references: &References) -> [Self; 3] {
+		let tags = references.tags.iter().map(|tag| BranchRow::tag(&tag.name, tag.is_immutable));
+		let mine = match tool {
+			Tool::Git => "Branches",
+			Tool::Jj => "Bookmarks",
+		};
 		[
-			Self::of("Branches", BranchRow::local(head, references), &[]),
+			Self::of(mine, BranchRow::local(head, references), &[]),
 			Self::of("Tags", tags.collect(), &[]),
 			Self::of("Remotes", BranchRow::remote(references), &references.remotes),
 		]
@@ -169,7 +173,7 @@ impl Tree {
 mod tests {
 	use {
 		super::Tree,
-		crate::{sandbox::Sandbox, ui::sidebar::BranchKind},
+		crate::{sandbox::Sandbox, ui::sidebar::BranchKind, vcs::Tool},
 		std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt},
 	};
 
@@ -184,7 +188,7 @@ mod tests {
 		fs::write(folder.join(".git/config"), config).expect("written");
 		sandbox.look_alikes(&folder, &[("remotes/", "/main")]);
 		let references = smol::block_on(sandbox.open(&folder).references()).expect("references");
-		let [_, _, remotes] = Tree::all(None, &references);
+		let [_, _, remotes] = Tree::all(Tool::Git, None, &references);
 		let folders = remotes.lines.iter().filter(|line| line.row.depth == 0);
 		let folders = folders.map(|line| {
 			let remote = line.branch.as_ref().map(|branch| branch.kind.clone());

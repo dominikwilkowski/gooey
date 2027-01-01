@@ -146,6 +146,10 @@ impl Render for GeneralPreferences {
 		let unusable =
 			self.unusable.map(|unusable| div().text_color(theme.danger).child(SharedString::from(unusable.to_string())));
 		let explained = |words: &'static str| div().text_color(theme.muted_foreground).child(words);
+		let interval = Preferences::line(Select::new(&self.interval).w(px(Self::CHOICE)).menu_width(px(Self::CHOICE)))
+			.debug_selector(|| String::from("interval"));
+		let interval =
+			v_flex().gap_1().child(interval).child(explained("Repositories that use jj are only fetched when you ask"));
 		let folder = v_flex()
 			.gap_1()
 			.child(Preferences::line(folder.flex_1().min_w_0()))
@@ -193,11 +197,7 @@ impl Render for GeneralPreferences {
 		v_flex()
 			.gap_5()
 			.child(Preferences::row("Default folder:", folder))
-			.child(Preferences::row(
-				"Fetch in the background:",
-				Preferences::line(Select::new(&self.interval).w(px(Self::CHOICE)).menu_width(px(Self::CHOICE)))
-					.debug_selector(|| String::from("interval")),
-			))
+			.child(Preferences::row("Fetch in the background:", interval))
 			.child(Preferences::row(
 				"Keep undo history:",
 				Preferences::line(Select::new(&self.undo_kept).w(px(Self::CHOICE)).menu_width(px(Self::CHOICE)))
