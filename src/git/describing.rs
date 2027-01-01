@@ -1,5 +1,5 @@
 use {
-	super::{Action, MergeCommit, NewWorktree, PushTo, TreeBranch},
+	super::{Action, Consequences, Described, MergeCommit, NewWorktree, PushTo, Reach, TreeBranch},
 	crate::vcs::{Commit, FileDiff, References},
 	std::{
 		ffi::OsString,
@@ -7,53 +7,6 @@ use {
 		slice,
 	},
 };
-
-/// where a change takes place, which decides when the sidebar shows it
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-	Fetch,
-	/// a fetch that nobody asked for, which says nothing but what its line does
-	BackgroundFetch,
-	Pull,
-	Push,
-	/// the files move to another commit
-	CheckOut,
-	/// only what is staged changes, which the lists of the files show by themselves
-	Index,
-	Local,
-}
-
-/// a change in words
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Described {
-	pub reach: Reach,
-	/// what is said while it waits or runs, once it is over, and in front of what a failure is about
-	pub words: [&'static str; 3],
-	/// what it is about, such as the remote and, where only one is meant, the branch there
-	pub what: String,
-}
-
-/// what a change can bring with it, which others have to know before it is over
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Consequences {
-	/// whether nobody asked for it, and so nobody waits for it
-	pub in_background: bool,
-	/// the branch that it goes to
-	pub switches_to: Option<OsString>,
-	/// whether something else can be checked out because of it
-	pub moves_head: bool,
-	/// whether a push that asks nothing can go somewhere else because of it
-	pub moves_push: bool,
-	/// whether it can end in a conflict that only git's own words tell of, while a rebase has an error for that
-	pub can_stop_at_a_conflict: bool,
-	/// the new branch that is there once it is done
-	pub makes_branch: Option<OsString>,
-	pub makes_tree: Option<PathBuf>,
-	/// the old name of a branch and its new one
-	pub renames: Option<(OsString, OsString)>,
-	/// a branch or a tag, named in full
-	pub deletes: Option<OsString>,
-}
 
 impl Action {
 	fn files(paths: &[PathBuf]) -> String {

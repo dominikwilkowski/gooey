@@ -143,7 +143,7 @@ impl Samples {
 			Failure::Jj(_) => [Failure::Jj(BinaryError::NoVersion(Tool::Jj))],
 			Failure::NotColocated(_) => [Failure::NotColocated(Self::path("/Users/somebody/project"))],
 			Failure::NamesPrograms(_) => [Failure::NamesPrograms(Self::allowed())],
-			Failure::OnlyInGit => [Failure::OnlyInGit],
+			Failure::OnlyIn(_) => [Tool::Git, Tool::Jj].map(Failure::OnlyIn),
 			Failure::Invocation(_) => [Failure::Invocation(InvocationError::OperandLooksLikeOption)],
 			Failure::Journal(_) => [
 				Failure::Journal(JournalError::Damaged),

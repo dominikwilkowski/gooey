@@ -1,3 +1,4 @@
+mod action;
 mod blame;
 mod branch_lines;
 mod commit;
@@ -17,6 +18,7 @@ mod tool;
 
 pub(crate) use field::Field;
 pub use {
+	action::{Action, Consequences, Described, Done, Reach, Undoable},
 	blame::{Blame, BlamedCommit, BlamedLine},
 	branch_lines::{BranchLine, NamedGraph, NamedRow},
 	commit::{Commit, Edge, Search, Waiting},

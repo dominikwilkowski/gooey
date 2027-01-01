@@ -54,7 +54,6 @@ pub use {
 	branches::{MergeCommit, NewBranch, OwnCommits},
 	committer::{Committer, Origin, SignsWith},
 	conflicts::{InProgress, Operation, Rebase, Replayed, Squashed, Stopped, TerminalCommand},
-	describing::{Consequences, Described, Reach},
 	discarding::Upto,
 	host_keys::{HostChange, HostKey, HostKeys, HostLogin, HostName, HostSigning, HostUse},
 	identities::{ActiveIdentity, Identity},
@@ -81,9 +80,10 @@ pub use {
 	stashes::{Stash, StashedFile},
 	submodules::{Submodule, SubmoduleState},
 	tags::NewTag,
-	undoing::{Action, Done, Undoable},
+	undoing::Action,
 	worktrees::{AtStake, NewWorktree, TreeBranch, Worktree},
 };
+pub use crate::vcs::{Consequences, Described, Done, Reach, Undoable};
 
 use {
 	crate::{

@@ -1,6 +1,6 @@
 use {
 	super::{Committer, Failure, InProgress, Repository, Resolved, Undoable},
-	crate::vcs::{References, Status},
+	crate::vcs::{References, Status, Tool},
 	smol::future,
 };
 
@@ -23,7 +23,7 @@ impl Reading {
 		Self {
 			status,
 			references,
-			committer: Err(Failure::OnlyInGit),
+			committer: Err(Failure::OnlyIn(Tool::Git)),
 			undoable: Undoable::default(),
 			in_progress: Ok(None),
 			solved: Vec::new(),
