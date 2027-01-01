@@ -4,7 +4,7 @@ use {
 		activities::{Activities, Job, Stops},
 		command::{Effect, Invocation, Outcome, Runner},
 		ui::Gooey,
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	gpui::{App, Div, ParentElement, Window, div},
 	gpui_kit_assets::IconName,
@@ -42,10 +42,16 @@ pub enum Practice {
 	NoRepository,
 	NoFolder,
 	Broken,
+	Bookmarks,
+	ConflictedChange,
+	DivergentChange,
+	NotColocated,
+	LargeFile,
+	StaleWorkspace,
 }
 
 impl Practice {
-	pub const ALL: [Self; 19] = [
+	pub const ALL: [Self; 25] = [
 		Self::ManyChanges,
 		Self::NoCommits,
 		Self::LongHistory,
@@ -65,7 +71,25 @@ impl Practice {
 		Self::NoRepository,
 		Self::NoFolder,
 		Self::Broken,
+		Self::Bookmarks,
+		Self::ConflictedChange,
+		Self::DivergentChange,
+		Self::NotColocated,
+		Self::LargeFile,
+		Self::StaleWorkspace,
 	];
+
+	fn tool(self) -> Tool {
+		match self {
+			Self::Bookmarks
+			| Self::ConflictedChange
+			| Self::DivergentChange
+			| Self::NotColocated
+			| Self::LargeFile
+			| Self::StaleWorkspace => Tool::Jj,
+			_ => Tool::Git,
+		}
+	}
 
 	/// its name on the button, and that of its folder
 	pub fn label(self) -> &'static str {
@@ -89,6 +113,12 @@ impl Practice {
 			Self::NoRepository => "Not a Repository",
 			Self::NoFolder => "Missing Folder",
 			Self::Broken => "Broken Repository",
+			Self::Bookmarks => "Bookmarks",
+			Self::ConflictedChange => "Conflicted Change",
+			Self::DivergentChange => "Divergent Change",
+			Self::NotColocated => "Not Colocated",
+			Self::LargeFile => "Large File",
+			Self::StaleWorkspace => "Stale Workspace",
 		}
 	}
 
@@ -113,6 +143,12 @@ impl Practice {
 			Self::NoRepository => "An empty folder",
 			Self::NoFolder => "A folder that isn't there",
 			Self::Broken => "HEAD holds garbage",
+			Self::Bookmarks => "A remote, a bookmark ahead of it, and elided revisions",
+			Self::ConflictedChange => "A merge of two changes to the same line",
+			Self::DivergentChange => "One change described in two ways at once",
+			Self::NotColocated => "No .git folder",
+			Self::LargeFile => "A new file over jj's limit of 1 MiB",
+			Self::StaleWorkspace => "Its change was abandoned in another workspace",
 		}
 	}
 
@@ -159,7 +195,8 @@ impl Practice {
 				Bench::written(fs::create_dir_all(&bench.folder))?;
 				return Ok(bench.folder);
 			}
-			_ => bench.begin().await?,
+			_ if self.tool() == Tool::Git => bench.begin().await?,
+			_ => bench.begin_jj(self != Self::NotColocated).await?,
 		}
 		match self {
 			Self::ManyChanges => bench.many_changes().await?,
@@ -229,6 +266,40 @@ impl Practice {
 				bench.write("app.txt", "commit me\n")?;
 			}
 			Self::Broken => bench.write(".git/HEAD", "garbage\n")?,
+			Self::Bookmarks => bench.bookmarks().await?,
+			Self::ConflictedChange => {
+				bench.change("shared.txt", "at first\n", "Start").await?;
+				bench.change("shared.txt", "as main has it\n", "Change it on main").await?;
+				bench.jj(&["bookmark", "create", "main", "--revision=@-"]).await?;
+				bench.jj(&["new", "main-"]).await?;
+				bench.change("shared.txt", "as topic has it\n", "Change it on topic").await?;
+				bench.jj(&["bookmark", "create", "topic", "--revision=@-"]).await?;
+				bench.jj(&["new", "main", "topic", "--message=Merge topic"]).await?;
+			}
+			Self::DivergentChange => {
+				bench.change("idea.txt", "an idea\n", "An idea").await?;
+				bench.jj(&["describe", "@-", "--message=The idea, as one says it"]).await?;
+				bench.jj(&["describe", "@-", "--message=The idea, as another says it", "--at-operation=@-"]).await?;
+			}
+			Self::NotColocated => {
+				bench.change("README.md", "only jj knows this one\n", "Start").await?;
+				bench.write("README.md", "only jj knows this one, and this isn't saved yet\n")?;
+			}
+			Self::LargeFile => {
+				bench.change("README.md", "a large file beside it\n", "Start").await?;
+				bench.write("README.md", "a larger file beside it\n")?;
+				bench.write("large.bin", vec![0; 2 * 1024 * 1024])?;
+			}
+			Self::StaleWorkspace => {
+				bench.change("README.md", "two workspaces\n", "Start").await?;
+				bench.write("edited.txt", "saved\n")?;
+				let beside = bench.folder.with_file_name("beside");
+				let add = Invocation::jj(Effect::Writes, &bench.folder, &["workspace", "add"]);
+				bench.must(add.operand(beside.as_os_str())?).await?;
+				let beside = Bench { runner: Arc::clone(&bench.runner), folder: beside };
+				beside.jj(&["abandon", "default@"]).await?;
+				bench.write("edited.txt", "saved, and this isn't yet\n")?;
+			}
 			Self::NoRepository | Self::NoFolder => {}
 		}
 		Ok(bench.folder)
@@ -236,19 +307,25 @@ impl Practice {
 
 	/// the page with a button for each of them
 	pub fn page(gooey: &Gooey, _: &mut Window, cx: &mut App) -> Div {
-		let rows = Self::ALL.map(|practice| {
-			let gooey = gooey.clone();
-			let button = DebugWindow::button(practice.label(), move |_, cx| practice.open(&gooey, cx));
-			DebugWindow::line(button, practice.about(), cx)
-		});
-		div().child(
-			DebugWindow::section(
-				"Practice Repositories",
-				"Each click makes a new one in the debug screen's own home and opens it. They're real, so break them.",
-				cx,
+		let rows = |tool, cx: &App| {
+			let practices = Self::ALL.into_iter().filter(|practice| practice.tool() == tool);
+			let rows = practices.map(|practice| {
+				let gooey = gooey.clone();
+				let button = DebugWindow::button(practice.label(), move |_, cx| practice.open(&gooey, cx));
+				DebugWindow::line(button, practice.about(), cx)
+			});
+			rows.collect::<Vec<_>>()
+		};
+		div()
+			.child(
+				DebugWindow::section(
+					"Practice Repositories",
+					"Each click makes a new one in the debug screen's own home and opens it. They're real, so break them.",
+					cx,
+				)
+				.children(rows(Tool::Git, cx)),
 			)
-			.children(rows),
-		)
+			.child(DebugWindow::section("The Same for Jujutsu", "They need jj on this Mac.", cx).children(rows(Tool::Jj, cx)))
 	}
 }
 
@@ -289,6 +366,44 @@ impl Bench {
 	async fn begin(&self) -> Result<(), Failure> {
 		Self::written(fs::create_dir_all(&self.folder))?;
 		self.git(&["init", "--quiet", "--initial-branch=main"]).await
+	}
+
+	async fn jj(&self, options: &[&'static str]) -> Result<(), Failure> {
+		self.must(Invocation::jj(Effect::Writes, &self.folder, options)).await
+	}
+
+	async fn begin_jj(&self, colocated: bool) -> Result<(), Failure> {
+		Self::written(fs::create_dir_all(&self.folder))?;
+		self.jj(&["git", "init", if colocated { "--colocate" } else { "--no-colocate" }]).await
+	}
+
+	/// writes a file and begins a new change after the one that it goes into
+	async fn change(&self, file: &str, content: &str, message: &str) -> Result<(), Failure> {
+		self.write(file, content)?;
+		self.must(Invocation::jj(Effect::Writes, &self.folder, &["commit"]).option("--message", message)).await
+	}
+
+	/// a bookmark that is ahead of its remote, and an old one that leaves main where the list leaves commits out
+	async fn bookmarks(&self) -> Result<(), Failure> {
+		let there = self.folder.with_file_name("remote.git");
+		let make = self.invocation(&["init", "--quiet", "--bare", "--initial-branch=main"]);
+		self.must(make.operand(there.as_os_str())?).await?;
+		let add = Invocation::jj(Effect::Writes, &self.folder, &["git", "remote", "add"]);
+		self.must(add.operand("origin")?.operand(there.as_os_str())?).await?;
+		self.change("README.md", "a repository with bookmarks\n", "Start").await?;
+		self.change("idea.txt", "an old idea\n", "An old idea").await?;
+		self.jj(&["bookmark", "create", "old-idea", "--revision=@-"]).await?;
+		self.jj(&["new", "old-idea-"]).await?;
+		for (text, message) in [("one\n", "One"), ("two\n", "Two"), ("three\n", "Three"), ("four\n", "Four")] {
+			self.change("numbers.txt", text, message).await?;
+		}
+		self.jj(&["bookmark", "create", "main", "--revision=@-"]).await?;
+		self.change("login.txt", "log in\n", "Add a login").await?;
+		self.jj(&["bookmark", "create", "feature/login", "--revision=@-"]).await?;
+		self.jj(&["git", "push", "--bookmark=main", "--bookmark=feature/login"]).await?;
+		self.change("login.txt", "log in with a password\n", "Ask for a password").await?;
+		self.jj(&["bookmark", "move", "feature/login", "--to=@-"]).await?;
+		self.write("login.txt", "log in with a password, and not done yet\n")
 	}
 
 	fn write(&self, file: &str, content: impl AsRef<[u8]>) -> Result<(), Failure> {
@@ -501,9 +616,10 @@ mod tests {
 	use {
 		super::{Bench, Practice},
 		crate::{
+			jj::{HeldBack, Repository},
 			sandbox::Sandbox,
 			ui::image_heading::ImageHeading,
-			vcs::{Failure, Head},
+			vcs::{Commit, Edge, Failure, Head, Revision, Tool},
 		},
 		gpui::ImageFormat,
 		std::{collections::BTreeSet, fs, sync::Arc},
@@ -515,7 +631,7 @@ mod tests {
 		// as in the home of the debug screen
 		let config = "[protocol \"file\"]\n\tallow = always\n";
 		fs::write(sandbox.root().join("home/.gitconfig"), config).expect("a config");
-		for practice in Practice::ALL {
+		for practice in Practice::ALL.into_iter().filter(|practice| practice.tool() == Tool::Git) {
 			let made = practice.make(sandbox.root(), Arc::clone(sandbox.runner()));
 			let folder = smol::block_on(made).unwrap_or_else(|error| panic!("{practice:?}: {error}"));
 			assert_eq!(folder.exists(), practice != Practice::NoFolder, "{practice:?}");
@@ -537,6 +653,38 @@ mod tests {
 			);
 			let asks = matches!(smol::block_on(repository.check_programs()), Err(Failure::NamesPrograms(_)));
 			assert_eq!(asks, practice == Practice::Programs, "{practice:?}");
+		}
+	}
+
+	#[test]
+	fn make_test_every_practice_repository_of_jj_is_what_its_name_says() {
+		let sandbox = Sandbox::new();
+		// writes the config of jj too
+		sandbox.jj_repository("config");
+		for practice in Practice::ALL.into_iter().filter(|practice| practice.tool() == Tool::Jj) {
+			let made = practice.make(sandbox.root(), Arc::clone(sandbox.runner()));
+			let folder = smol::block_on(made).unwrap_or_else(|error| panic!("{practice:?}: {error}"));
+			assert_eq!(smol::block_on(Tool::of(&folder)), Some(Tool::Jj), "{practice:?}");
+			let opened = smol::block_on(Repository::open(&folder, Arc::clone(sandbox.runner()), &[]));
+			assert_eq!(matches!(opened, Err(Failure::NotColocated(_))), practice == Practice::NotColocated, "{practice:?}");
+			let Ok(repository) = opened else {
+				continue;
+			};
+			let saved = smol::block_on(repository.reading(true)).saved;
+			let is_stale = matches!(saved, Err(HeldBack::Stale));
+			assert_eq!(is_stale, practice == Practice::StaleWorkspace, "{practice:?}");
+			let leaves_out = saved.is_ok_and(|saved| !saved.left_out.is_empty());
+			assert_eq!(leaves_out, practice == Practice::LargeFile, "{practice:?}");
+			let history = smol::block_on(repository.history(0, 100)).unwrap_or_else(|error| panic!("{practice:?}: {error}"));
+			let any = |is: fn(&Revision) -> bool| {
+				let mut revisions = history.iter().filter_map(|commit: &Commit| commit.revision.as_deref());
+				revisions.any(is)
+			};
+			assert_eq!(any(|revision| revision.is_conflicted), practice == Practice::ConflictedChange, "{practice:?}");
+			assert_eq!(any(Revision::is_divergent), practice == Practice::DivergentChange, "{practice:?}");
+			let mut edges = history.iter().flat_map(|commit| &commit.edges);
+			let has_gap = edges.any(|edge| matches!(edge, Edge::Indirect(_)));
+			assert_eq!(has_gap, practice == Practice::Bookmarks, "{practice:?}");
 		}
 	}
 

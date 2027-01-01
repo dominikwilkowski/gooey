@@ -9,8 +9,8 @@ use {
 	},
 	crate::vcs::{Branch, ChangeId, Details, Head, References},
 	gpui::{
-		AppContext, Context, Div, Entity, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled,
-		Subscription, Task, Window, div, prelude::*, px, relative,
+		AppContext, Context, Div, Entity, IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled,
+		Subscription, Task, Window, div, prelude::*, px,
 	},
 	gpui_component::{ActiveTheme, h_flex, scroll::ScrollableElement},
 	std::ffi::OsStr,
@@ -81,6 +81,8 @@ impl CurrentChange {
 		here.or_else(|| after.min_by_key(|(behind, _)| *behind))
 	}
 
+	const HEADING: Pixels = px(24.);
+
 	/// the change and what it is on top of, at the top of the list of its files
 	pub fn heading(&self, cx: &Context<impl Render>) -> Option<Div> {
 		let theme = cx.theme();
@@ -101,7 +103,8 @@ impl CurrentChange {
 		let on_top = (!parents.is_empty()).then(|| {
 			h_flex()
 				.debug_selector(|| String::from("on top of"))
-				.min_w_0()
+				.flex_none()
+				.h(Self::HEADING)
 				.gap_1p5()
 				.text_color(theme.muted_foreground)
 				.child(div().flex_none().child("on top of"))
@@ -114,21 +117,32 @@ impl CurrentChange {
 			h_flex()
 				.debug_selector(|| format!("{after} after {name}"))
 				.flex_none()
-				.max_w(relative(0.5))
+				.h(Self::HEADING)
+				.ml_auto()
 				.gap_1p5()
 				.text_xs()
 				.text_color(theme.muted_foreground)
-				.children(words.map(|words| div().min_w_0().truncate().child(words)))
+				.children(words)
 				.child(Badge { kind: BadgeKind::Branch, name }.render(cx))
 		});
-		let ids = h_flex()
-			.min_w_0()
-			.overflow_hidden()
-			.gap_1p5()
-			.text_sm()
-			.child(div().debug_selector(|| String::from("current change id")).child(CopiedHash::change(&change, true)))
-			.children(on_top);
-		Some(h_flex().flex_1().min_w_0().gap_2().child(ids).child(div().flex_1()).children(closest))
+		let id = h_flex()
+			.debug_selector(|| String::from("current change id"))
+			.flex_none()
+			.h(Self::HEADING)
+			.child(CopiedHash::change(&change, true));
+		// what has no room goes into a second line that nobody sees, so that no id or name is cut in the middle
+		let parts = h_flex().debug_selector(|| String::from("change heading")).flex_1().min_w_0().h(Self::HEADING);
+		Some(
+			parts
+				.flex_wrap()
+				.content_start()
+				.overflow_hidden()
+				.gap_x_1p5()
+				.text_sm()
+				.child(id)
+				.children(on_top)
+				.children(closest),
+		)
 	}
 }
 
@@ -224,6 +238,29 @@ mod tests {
 		for revset in ["@", "left", "right"] {
 			shown.place(sandbox.shown_id(&folder, revset));
 		}
+	}
+
+	#[test]
+	fn heading_test_part_without_room_goes_away_whole() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_keystrokes("cmd-2");
+		sandbox.jj(&folder, &["bookmark", "create", "near", "--revision=@"]);
+		shown.settle();
+		let bounds = |shown: &mut Shown, part: &'static str| shown.until(part, |shown| shown.cx.debug_bounds(part));
+		let heading = bounds(&mut shown, "change heading");
+		for part in ["current change id", "on top of", "0 after near"] {
+			let place = bounds(&mut shown, part);
+			assert!(place.top() == heading.top() && place.right() <= heading.right(), "{part}: {place:?}, {heading:?}");
+		}
+		const LONG: &str = "a-bookmark-whose-name-is-so-long-that-nothing-else-has-room-beside-it";
+		sandbox.jj(&folder, &["bookmark", "rename", "near", LONG]);
+		shown.settle();
+		let place = bounds(&mut shown, format!("0 after {LONG}").leak());
+		assert!(place.top() >= heading.bottom(), "{place:?}, {heading:?}");
+		assert_eq!(bounds(&mut shown, "on top of").top(), heading.top());
 	}
 
 	#[test]

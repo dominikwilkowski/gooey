@@ -5,6 +5,7 @@ use {
 		ui::{
 			Gooey,
 			assets::Assets,
+			bar::Bar,
 			conflict_view::{UseWhole, WholeView},
 			conflicts::{Side, Source},
 			copied::{CopiedHash, CopiedLine, CopyButton},
@@ -21,6 +22,7 @@ use {
 			sidebar::Mark,
 			sideways::Sideways,
 			sticky::StickyHeading,
+			working_copy::WorkingCopy,
 		},
 		vcs::{Branch, Change, Commit, Conflict, Edge, FileState, Immutable, NamedGraph, References, Tool, Waiting},
 	},
@@ -270,7 +272,8 @@ impl Render for Lists {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let theme = cx.theme().clone();
 		let this = cx.entity();
-		let sidebar = MainWindow::pretended_sidebar(self.picked, move |place, _, cx| {
+		let tool = DebugWindow::tool(cx);
+		let sidebar = MainWindow::pretended_sidebar(tool, self.picked, move |place, _, cx| {
 			this.update(cx, |this, cx| {
 				this.picked = place;
 				cx.notify();
@@ -283,7 +286,7 @@ impl Render for Lists {
 			.border_1()
 			.border_color(theme.border)
 			.bg(theme.sidebar)
-			.child(MainWindow::heading("BRANCHES", cx))
+			.child(MainWindow::heading(if tool == Tool::Jj { "BOOKMARKS" } else { "BRANCHES" }, cx))
 			.children(sidebar);
 		let marks = [
 			vec![Mark::Head],
@@ -294,7 +297,9 @@ impl Render for Lists {
 			vec![Mark::Waits],
 			vec![Mark::Files(3), Mark::Waits],
 		];
-		let marks = marks.map(|marks| Mark::pill(&marks, theme.background));
+		// neither a head nor a stash is anything in jj
+		let has = |mark: &Mark| tool == Tool::Git || !matches!(mark, Mark::Head | Mark::Stashes(_));
+		let marks = marks.map(|marks| Mark::pill(&marks.into_iter().filter(has).collect::<Vec<_>>(), theme.background));
 		// what only the bookmarks of jj have, which stands beside the pill
 		let of_jj = [Mark::Behind(2), Mark::Immutable(Immutable::InTrunk), Mark::InConflict].map(|mark| {
 			let sign = Mark::sign(slice::from_ref(&mark), Some("main")).map(|(sign, words)| {
@@ -302,19 +307,22 @@ impl Render for Lists {
 			});
 			h_flex().children(Mark::behind(slice::from_ref(&mark), theme.muted_foreground)).children(sign)
 		});
+		let of_jj = of_jj.into_iter().filter(|_| tool == Tool::Jj);
 		let badges = [
 			(BadgeKind::Head, "HEAD"),
 			(BadgeKind::Branch, "main"),
-			(BadgeKind::Remote, "origin/main"),
+			(BadgeKind::Remote, if tool == Tool::Jj { "main@origin" } else { "origin/main" }),
 			(BadgeKind::Tag, "v1.0.0"),
 			(BadgeKind::Branch, "feature/a-name-that-just-goes-on-and-on"),
 		];
-		let badges = badges.map(|(kind, name)| Badge { kind, name: name.into() }.render(cx));
+		let badges = badges.into_iter().filter(|(kind, _)| tool == Tool::Git || !matches!(kind, BadgeKind::Head));
+		let badges = badges.map(|(kind, name)| Badge { kind, name: name.into() }.render(cx)).collect::<Vec<_>>();
 		let outlines = [("Square", Outline::Square), ("Round", Outline::Round)].map(|(label, outline)| {
 			let row = h_flex().id(label).h(px(28.)).px_2().rounded_md().hover(|row| row.bg(theme.secondary)).child(label);
 			RowMenu::new(row, format!("about {label}"), outline, |menu, _, _| Self::menu(menu))
 		});
-		let files = Samples::files().into_iter().enumerate().map(|(place, file)| {
+		let states = if tool == Tool::Jj { Samples::files_in_change() } else { Samples::files() };
+		let files = states.into_iter().enumerate().map(|(place, file)| {
 			let is_picked = self.files.contains(&place);
 			h_flex()
 				.id(("file", place))
@@ -339,6 +347,7 @@ impl Render for Lists {
 		});
 		div()
 			.child(DebugWindow::section("Toolbar", "", cx).child(h_flex().gap_2().children(MainWindow::pretended_toolbar(
+				tool,
 				|label, _, cx| {
 					DebugWindow::say(format!("Clicked {label}"), cx);
 				},
@@ -360,7 +369,7 @@ impl Render for Lists {
 			.child(
 				DebugWindow::section(
 					"States of a File",
-					"Every state that Git has for one. The real lists are in the practice repositories.",
+					"Every state that there is for one. The real lists are in the practice repositories.",
 					cx,
 				)
 				.gap_0p5()
@@ -446,11 +455,13 @@ impl Render for Drawings {
 			behind: 0,
 		};
 		let references = References { branches: vec![main], ..References::default() };
+		let tool = DebugWindow::tool(cx);
 		let mut graph = NamedGraph::of(Some(&references), None);
 		let graph = commits.map(|(hash, parents, subject)| {
 			let commit = Commit {
 				hash: String::from(hash),
 				edges: match hash {
+					_ if tool == Tool::Git => parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
 					"h" => vec![Edge::Indirect(String::from("i"))],
 					"i" => vec![Edge::Missing],
 					_ => parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
@@ -458,14 +469,22 @@ impl Render for Drawings {
 				subject: subject.into(),
 				..Default::default()
 			};
-			let (node, tool) = match hash {
-				"e" => (Node::Current, Tool::Jj),
-				"d" | "h" | "i" => (Node::Immutable, Tool::Jj),
-				_ => (Node::Plain, Tool::Jj),
+			let node = match hash {
+				_ if tool == Tool::Git => Node::Plain,
+				"e" => Node::Current,
+				"d" | "h" | "i" => Node::Immutable,
+				_ => Node::Plain,
 			};
 			let cell = GraphCell::render(graph.row(&commit), node, tool, cx);
 			h_flex().h(px(28.)).gap_2().child(cell).child(format!("Commit {hash}"))
 		});
+		let about = match tool {
+			Tool::Git => "Hold the pointer over a line for the name of its branch.",
+			Tool::Jj => {
+				"Hold the pointer over a line for the name of its bookmark. The list leaves commits out where a line is \
+				 dashed or ends."
+			}
+		};
 		let whole = self.whole.iter().map(|view| {
 			div().w_full().h(px(230.)).border_1().border_color(theme.border).overflow_hidden().child(view.clone())
 		});
@@ -473,10 +492,7 @@ impl Render for Drawings {
 			.child(
 				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
 			)
-			.child(
-				DebugWindow::section("The Graph", "In the signs of jj. Hold the pointer over a line for the name of its bookmark. The list leaves commits out where a line is dashed or ends.", cx)
-					.child(v_flex().children(graph)),
-			)
+			.child(DebugWindow::section("The Graph", about, cx).child(v_flex().children(graph)))
 			.child(
 				DebugWindow::section(
 					"A Conflict Without Lines",
@@ -507,8 +523,15 @@ impl Parts {
 			.map(IntoElement::into_any_element)
 			.unwrap_or_else(|| DebugWindow::button("Bring It Back", move |_, cx| toggled.write(cx, true)).into_any_element());
 		let hash = "3f1c9a7b2d4e5f60718293a4b5c6d7e8f9012345";
+		let bar = Bar::new(
+			"Something is so right now, and you may want to do something about it. It never blocks anything.",
+			[DebugWindow::button("Show Why", |_, cx| DebugWindow::say("Clicked Show Why", cx))],
+		);
+		let left_out = WorkingCopy::left_out_row("large.bin", "What jj says about it", 0, cx);
 		div()
 			.child(DebugWindow::section("A Card", "", cx).child(h_flex().child(card)))
+			.child(DebugWindow::section("A Bar", "On top of a view.", cx).child(bar))
+			.child(DebugWindow::section("A File That jj Left Out", "Point at it for why.", cx).child(left_out))
 			.child(
 				DebugWindow::section("Things to Copy", "They really copy.", cx)
 					.child(CopiedLine::new("command", "brew install gh".into()))
@@ -571,7 +594,7 @@ impl Looks {
 		});
 		div()
 			.child(
-				DebugWindow::section("Colors", "Switch between light and dark at the top.", cx)
+				DebugWindow::section("Colors", "Switch between light and dark, and Git and Jujutsu, at the top.", cx)
 					.child(DebugWindow::wrapped().children(swatches)),
 			)
 			.child(

@@ -478,14 +478,27 @@ impl Samples {
 		}
 	}
 
+	fn file(path: &str, state: FileState) -> FileStatus {
+		FileStatus { path: Self::path(path), original: None, state, submodule: false, is_gone: false }
+	}
+
+	/// the files of a change of jj
+	pub fn files_in_change() -> Vec<FileStatus> {
+		let file = |path: &str, change, is_conflicted| Self::file(path, FileState::InChange { change, is_conflicted });
+		vec![
+			file("src/main.rs", Some(Change::Modified), false),
+			file("new.txt", Some(Change::Added), false),
+			file("gone.txt", Some(Change::Deleted), false),
+			FileStatus { original: Some(Self::path("old name.txt")), ..file("new name.txt", Some(Change::Renamed), false) },
+			file("copy.txt", Some(Change::Copied), false),
+			file("link", Some(Change::TypeChanged), false),
+			file("edited in conflict.txt", Some(Change::Modified), true),
+			file("only in conflict.txt", None, true),
+		]
+	}
+
 	pub fn files() -> Vec<FileStatus> {
-		let file = |path: &str, state| FileStatus {
-			path: Self::path(path),
-			original: None,
-			state,
-			submodule: false,
-			is_gone: false,
-		};
+		let file = Self::file;
 		let changed = |staged, unstaged| FileState::Changed { staged, unstaged };
 		let conflicts = [
 			Conflict::BothModified,

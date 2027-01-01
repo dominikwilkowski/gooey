@@ -45,6 +45,8 @@ struct Page {
 	group: &'static str,
 	label: &'static str,
 	icon: IconName,
+	/// whether it looks another way in a repository of jj
+	differs: bool,
 	open: fn(&Gooey, &mut Window, &mut App) -> AnyView,
 }
 
@@ -99,6 +101,11 @@ struct Look(Option<ThemeMode>);
 
 impl Global for Look {}
 
+/// the tool whose repositories the gallery looks as if it were in
+struct Like(Tool);
+
+impl Global for Like {}
+
 /// a second window that makes up whatever can happen in the app, and shows every part of the interface to play with
 pub struct DebugWindow {
 	gooey: Gooey,
@@ -118,78 +125,91 @@ impl DebugWindow {
 			group: Self::EVENTS,
 			label: "Practice Repositories",
 			icon: IconName::FolderGit2,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Practice::page, cx),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "Git Actions",
 			icon: IconName::GitCommitHorizontal,
+			differs: false,
 			open: |_, window, cx| cx.new(|cx| ChangesPage::new(window, cx)).into(),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "Questions",
 			icon: IconName::Info,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Questions::page, cx),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "Activities",
 			icon: IconName::ScrollText,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Events::activities, cx),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "Notifications",
 			icon: IconName::Bell,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Notices::page, cx),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "Updates and gh",
 			icon: IconName::CloudDownload,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Events::updates, cx),
 		},
 		Page {
 			group: Self::EVENTS,
 			label: "App States",
 			icon: IconName::TriangleAlert,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Events::states, cx),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Buttons and Ticks",
 			icon: IconName::CircleCheck,
+			differs: true,
 			open: |gooey, _, cx| Plain::open(gooey, Controls::page, cx),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Fields",
 			icon: IconName::Pencil,
+			differs: false,
 			open: |_, window, cx| cx.new(|cx| Fields::new(window, cx)).into(),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Rows and Menus",
 			icon: IconName::Menu,
+			differs: true,
 			open: |_, _, cx| cx.new(|_| Lists::default()).into(),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Diff, Graph, Conflict",
 			icon: IconName::GitMerge,
+			differs: true,
 			open: |_, _, cx| cx.new(Drawings::new).into(),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Cards, Copy, Progress",
 			icon: IconName::Copy,
+			differs: false,
 			open: |gooey, _, cx| Plain::open(gooey, Parts::page, cx),
 		},
 		Page {
 			group: Self::GALLERY,
 			label: "Icons and Colors",
 			icon: IconName::Image,
+			differs: true,
 			open: |gooey, _, cx| Plain::open(gooey, Looks::page, cx),
 		},
 	];
@@ -231,8 +251,17 @@ impl DebugWindow {
 			..WindowOptions::default()
 		};
 		let gooey = gooey.clone();
-		Gooey::open_window(options, |_, _| Tool::Git, cx, move |window, cx| cx.new(|cx| Self::new(gooey, window, cx)))
-			.detach();
+		Gooey::open_window(options, Self::color, cx, move |window, cx| cx.new(|cx| Self::new(gooey, window, cx))).detach();
+	}
+
+	/// the tool that the gallery shows itself in
+	fn tool(cx: &App) -> Tool {
+		cx.try_global::<Like>().map_or_else(Tool::default, |like| like.0)
+	}
+
+	/// the tool whose color this window has, where a page without a choice is as the app is without a repository
+	fn color(&self, cx: &App) -> Tool {
+		if Self::PAGES[self.shown].differs { Self::tool(cx) } else { Tool::default() }
 	}
 
 	fn new(gooey: Gooey, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -363,6 +392,23 @@ impl DebugWindow {
 				},
 			)
 		});
+		let tools = Self::PAGES[self.shown].differs.then(|| {
+			let tools = [("Git", Tool::Git), ("Jujutsu", Tool::Jj)].map(|(label, tool)| {
+				Button::new(label)
+					.debug_selector(move || format!("like {label}"))
+					.label(label)
+					.custom(Gooey::quiet(cx))
+					.xsmall()
+					.selected(Self::tool(cx) == tool)
+					.on_click(cx.listener(move |_, _, _, cx| {
+						cx.set_global(Like(tool));
+						// the color comes with the window being told, and the page is a view of its own
+						cx.notify();
+						cx.refresh_windows();
+					}))
+			});
+			h_flex().gap_1().ml_2().pl_3().border_l_1().border_color(theme.border).children(tools)
+		});
 		let still = Checkbox::new("reduce-motion").label("Reduce motion").small().checked(cx.reduce_motion()).on_click(
 			|is_still: &bool, _, cx| {
 				let wish = if *is_still { ReduceMotionPreference::Reduce } else { ReduceMotionPreference::Allow };
@@ -378,6 +424,7 @@ impl DebugWindow {
 			.border_b_1()
 			.border_color(theme.border)
 			.children(looks)
+			.children(tools)
 			.child(div().flex_1())
 			.child(still)
 	}
@@ -434,9 +481,10 @@ mod tests {
 		crate::{
 			sandbox::Sandbox,
 			ui::{Gooey, main_window::MainWindow, preferences::Preferences},
+			vcs::Tool,
 		},
-		gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size},
-		gpui_component::{Root, Theme, ThemeMode},
+		gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size},
+		gpui_component::{ActiveTheme, Root, Theme, ThemeMode},
 		std::path::Path,
 	};
 
@@ -488,14 +536,52 @@ mod tests {
 		let debug = opened.expect("the view is made with the window");
 		// so high that nothing is left out of the drawing
 		cx.simulate_resize(size(px(860.), px(9000.)));
-		for mode in [ThemeMode::Light, ThemeMode::Dark] {
-			cx.update(|_, cx| Theme::change(mode, None, cx));
+		let looks = [ThemeMode::Light, ThemeMode::Dark].map(|mode| [(mode, Tool::Git), (mode, Tool::Jj)]);
+		for (mode, tool) in looks.into_iter().flatten() {
+			cx.update(|_, cx| {
+				Theme::change(mode, None, cx);
+				cx.set_global(super::Like(tool));
+			});
 			for place in 0..DebugWindow::PAGES.len() {
 				cx.update(|window, cx| debug.update(cx, |debug, cx| debug.show(place, window, cx)));
 				cx.run_until_parked();
 				assert_eq!(debug.read_with(cx, |debug, _| debug.shown), place);
 			}
 		}
+	}
+
+	#[test]
+	fn color_test_only_pages_that_differ_have_the_choice_and_its_color() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		app.update(|cx| {
+			gpui_component::init(cx);
+			Gooey::apply_theme(cx);
+		});
+		let gooey = Gooey::sandboxed(&sandbox);
+		app.update(|cx| DebugWindow::open(&gooey, cx));
+		app.run_until_parked();
+		let (window, debug) = app.update(|cx| Gooey::front::<DebugWindow>(cx)).expect("the window");
+		window.update(&mut app, |_, window, _| window.activate_window()).expect("it is open");
+		let cx = &mut VisualTestContext::from_window(window, &app);
+		let shows = |label: &str, cx: &mut VisualTestContext| {
+			let place = DebugWindow::PAGES.iter().position(|page| page.label == label).expect("a page");
+			cx.update(|window, cx| debug.update(cx, |debug, cx| debug.show(place, window, cx)));
+			cx.run_until_parked();
+			cx.update(|_, cx| cx.theme().primary)
+		};
+		let pink = shows("Buttons and Ticks", cx);
+		let jj = cx.debug_bounds("like Jujutsu").expect("the choice");
+		cx.simulate_click(jj.center(), Modifiers::none());
+		let blue = shows("Buttons and Ticks", cx);
+		assert_ne!(blue, pink);
+		// the choice stays for the next page that has one
+		assert_eq!(shows("Fields", cx), pink);
+		assert!(cx.debug_bounds("like Jujutsu").is_none());
+		assert_eq!(shows("Icons and Colors", cx), blue);
+		let git = cx.debug_bounds("like Git").expect("the choice");
+		cx.simulate_click(git.center(), Modifiers::none());
+		assert_eq!(shows("Icons and Colors", cx), pink);
 	}
 
 	#[test]

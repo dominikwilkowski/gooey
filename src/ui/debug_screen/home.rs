@@ -15,12 +15,14 @@ use {
 pub struct Home;
 
 impl Home {
-	/// what would lead git, gh or ssh back to my own things
-	const LEADS_AWAY: [&str; 6] =
-		["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GNUPGHOME"];
+	/// what would lead git, gh, jj or ssh back to my own things
+	const LEADS_AWAY: [&str; 7] =
+		["JJ_CONFIG", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GNUPGHOME"];
 	/// a commit needs a name, my keychain has no business here, and the practice repositories have submodules and
 	/// remotes in folders beside them
 	const CONFIG: &str = "[user]\n\tname = Debra Bugg\n\temail = debra@example.com\n[init]\n\tdefaultBranch = main\n[credential]\n\thelper =\n[protocol \"file\"]\n\tallow = always\n[maintenance]\n\tauto = false\n";
+	/// jj reads no name from the config of git
+	const JJ_CONFIG: &str = "[user]\nname = \"Debra Bugg\"\nemail = \"debra@example.com\"\n";
 	const TRASH: &str = "#!/bin/sh\n[ \"$1\" = --stopOnError ] || exit 9\nshift\ninto=$(mktemp -d \"$(dirname \"$0\")/trashed/XXXXXX\") || exit 1\nmv \"$@\" \"$into/\"\n";
 
 	/// makes a new home and moves in, and gives back what the runner of the app needs for it
@@ -54,6 +56,7 @@ impl Home {
 		};
 		fs::create_dir(home.join("trashed"))?;
 		fs::write(home.join(".gitconfig"), Self::CONFIG)?;
+		fs::write(home.join(".jjconfig.toml"), Self::JJ_CONFIG)?;
 		let trash = home.join("trash");
 		fs::write(&trash, Self::TRASH)?;
 		fs::set_permissions(trash, Permissions::from_mode(0o755))?;

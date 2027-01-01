@@ -988,12 +988,12 @@ impl WorkingCopy {
 	}
 
 	/// a file that is no part of the change, which can only be seen, and pointing at it says why
-	fn left_out_row(label: &str, reason: &str, index: usize, cx: &Context<Self>) -> AnyElement {
+	pub fn left_out_row(label: &str, reason: &str, index: usize, cx: &App) -> AnyElement {
 		let theme = cx.theme();
 		let name = h_flex()
 			.size_full()
-			// the border takes a pixel, so that the letter and the name stand in line with the ones above
-			.pl(px(11.))
+			// the margin and the border take five pixels, so that the letter and the name stand in line with the ones above
+			.pl(px(9.))
 			.pr_1()
 			.gap_1()
 			.border_1()
@@ -1550,7 +1550,7 @@ impl WorkingCopy {
 					Some(file) if file.is_gone => "This file is deleted, and Git lists no change of it.",
 					Some(_) => "This file is the same as in the last commit, so Git lists no change.",
 					None if self.is_only_in_conflict(&selection.shown.path, cx) => {
-						"This file was in conflict before this change, and nothing else is different"
+						"This file is in conflict, and this change doesn't edit it"
 					}
 					None => "No content to show",
 				};
@@ -1614,9 +1614,11 @@ impl WorkingCopy {
 
 impl Render for WorkingCopy {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		// the heading of a change says more than the name of a branch
+		let width = px(if self.current.is_some() { 420. } else { 360. });
 		let panes = h_resizable("working-copy")
 			.with_state(&self.split)
-			.child(resizable_panel().size(px(360.)).size_range(px(240.)..px(700.)).child(self.file_list(cx)))
+			.child(resizable_panel().size(width).size_range(px(240.)..px(700.)).child(self.file_list(cx)))
 			.child(resizable_panel().child(self.diff(cx)));
 		let held_back = self.held_back(cx);
 		v_flex()

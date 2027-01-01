@@ -4,7 +4,7 @@ use {
 		command::LogError,
 		settings::SettingsError,
 		ui::{Gooey, repositories::RepositoriesView, sidebar::Mark},
-		vcs::{Failure, Waiting},
+		vcs::{Failure, Immutable, Tool, Waiting},
 	},
 	gpui::{AnyElement, App, Context, Entity, IntoElement, Window},
 	gpui_kit_assets::IconName,
@@ -73,7 +73,11 @@ impl MainWindow {
 	}
 
 	/// buttons of the toolbar that hand on their name, of which the last one has nothing to do
-	pub fn pretended_toolbar(clicked: impl Fn(&'static str, &mut Window, &mut App) + 'static) -> Vec<AnyElement> {
+	/// jj has neither a pull nor a merge of its own
+	pub fn pretended_toolbar(
+		tool: Tool,
+		clicked: impl Fn(&'static str, &mut Window, &mut App) + 'static,
+	) -> Vec<AnyElement> {
 		let clicked = Rc::new(clicked);
 		let buttons = [
 			("Fetch", IconName::CloudDownload),
@@ -82,6 +86,8 @@ impl MainWindow {
 			("Merge", IconName::GitMerge),
 			("Nothing to Do", IconName::Archive),
 		];
+		let buttons = buttons.into_iter().filter(|(label, _)| tool == Tool::Git || !matches!(*label, "Pull" | "Merge"));
+		let buttons = buttons.collect::<Vec<_>>();
 		let last = buttons.len() - 1;
 		let buttons = buttons.into_iter().enumerate().map(|(place, (label, icon))| {
 			let clicked = Rc::clone(&clicked);
@@ -92,19 +98,39 @@ impl MainWindow {
 	}
 
 	/// rows of the sidebar with everything that can stand in one
-	pub fn pretended_sidebar(picked: usize, clicked: impl Fn(usize, &mut Window, &mut App) + 'static) -> Vec<AnyElement> {
+	pub fn pretended_sidebar(
+		tool: Tool,
+		picked: usize,
+		clicked: impl Fn(usize, &mut Window, &mut App) + 'static,
+	) -> Vec<AnyElement> {
 		let clicked = Rc::new(clicked);
 		let to_push = |commits| Mark::Commits(Waiting::ToPush, commits);
-		let rows = [
-			(0, None, "main", IconName::GitBranch, vec![Mark::Head, to_push(2), Mark::Default], None, false),
-			(0, Some(true), "feature", IconName::Folder, Vec::new(), None, false),
-			(1, None, "login", IconName::GitBranch, vec![to_push(1), Mark::Commits(Waiting::ToPull, 40)], None, false),
-			(1, None, "is being checked out", IconName::GitBranch, Vec::new(), None, true),
-			(1, None, "a-name-that-does-not-fit-into-the-sidebar", IconName::GitBranch, vec![to_push(1)], None, false),
-			(0, Some(false), "closed", IconName::Folder, Vec::new(), None, false),
-			(0, None, "locked worktree", IconName::FolderGit2, Vec::new(), Some(IconName::Lock), false),
-			(0, None, "conflicts", IconName::File, vec![Mark::Files(3), Mark::Waits], None, false),
-		];
+		let to_pull = |commits| Mark::Commits(Waiting::ToPull, commits);
+		let rows = match tool {
+			Tool::Git => [
+				(0, None, "main", IconName::GitBranch, vec![Mark::Head, to_push(2), Mark::Default], None, false),
+				(0, Some(true), "feature", IconName::Folder, Vec::new(), None, false),
+				(1, None, "login", IconName::GitBranch, vec![to_push(1), to_pull(40)], None, false),
+				(1, None, "is being checked out", IconName::GitBranch, Vec::new(), None, true),
+				(1, None, "a-name-that-does-not-fit-into-the-sidebar", IconName::GitBranch, vec![to_push(1)], None, false),
+				(0, Some(false), "closed", IconName::Folder, Vec::new(), None, false),
+				(0, None, "locked worktree", IconName::FolderGit2, Vec::new(), Some(IconName::Lock), false),
+				(0, None, "conflicts", IconName::File, vec![Mark::Files(3), Mark::Waits], None, false),
+			],
+			Tool::Jj => {
+				let bookmark = IconName::Bookmark;
+				[
+					(0, None, "main", bookmark, vec![Mark::Default, Mark::Immutable(Immutable::InTrunk)], None, false),
+					(0, Some(true), "feature", IconName::Folder, Vec::new(), None, false),
+					(1, None, "login", bookmark, vec![Mark::Behind(2), to_push(1), to_pull(40)], None, false),
+					(1, None, "moved twice", bookmark, vec![Mark::InConflict], None, false),
+					(1, None, "a-name-that-does-not-fit-into-the-sidebar", bookmark, vec![to_push(1)], None, false),
+					(0, Some(false), "closed", IconName::Folder, Vec::new(), None, false),
+					(0, None, "workspace", IconName::FolderGit2, Vec::new(), Some(IconName::Check), false),
+					(0, None, "conflicts", IconName::File, vec![Mark::Files(3), Mark::Waits], None, false),
+				]
+			}
+		};
 		let rows = rows.into_iter().enumerate().map(|(index, (depth, open, label, icon, marks, sign, arrives))| {
 			let clicked = Rc::clone(&clicked);
 			let row = SidebarRow {
@@ -114,8 +140,10 @@ impl MainWindow {
 				open,
 				label: label.into(),
 				icon,
+				sign: sign
+					.map(|sign| (sign, None))
+					.or_else(|| Mark::sign(&marks, Some("main")).map(|(sign, words)| (sign, Some(words)))),
 				marks,
-				sign: sign.map(|sign| (sign, None)),
 				arrives,
 				selected: index == picked,
 				on_click: Some(Box::new(move |_, window, cx| clicked(index, window, cx))),
