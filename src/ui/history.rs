@@ -11,7 +11,7 @@ use {
 		session::{Activity, Refreshed, Session},
 	},
 	crate::{
-		git::{Commit, GitError, Graph, GraphRow, Head, References, Repository, Search, Waiting},
+		git::{Commit, GitError, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
 		query::Query,
 	},
 	gpui::{
@@ -420,14 +420,14 @@ impl Badges {
 /// one commit of the list, with the lines of the graph beside it where the list has a graph
 struct Listed {
 	commit: Commit,
-	graph: Option<GraphRow>,
+	graph: Option<NamedRow>,
 }
 
 /// what is read at once: some commits of the list, and with the first ones what else holds for the whole list
 struct Part {
 	listed: Vec<Listed>,
 	/// the lanes of the graph below these commits
-	lanes: Graph,
+	lanes: NamedGraph,
 	/// only the first part brings them
 	waiting: Option<HashMap<String, Waiting>>,
 	is_similar: bool,
@@ -442,7 +442,7 @@ pub struct History {
 	is_similar: bool,
 	commits: Vec<Listed>,
 	/// the lanes of the graph below the last commit that is read, where the next part goes on
-	lanes: Graph,
+	lanes: NamedGraph,
 	pages: Pages,
 	failure: Option<GitError>,
 	/// what the list was read from, and nothing before it was read at all
@@ -489,7 +489,7 @@ impl History {
 			scope: Scope::Everything,
 			is_similar: false,
 			commits: Vec::new(),
-			lanes: Graph::default(),
+			lanes: NamedGraph::default(),
 			pages: Pages::after(0),
 			failure: None,
 			seen: None,
@@ -642,7 +642,10 @@ impl History {
 	/// first part is as long as what is shown of it
 	fn read_anew(&mut self, shown: usize, cx: &mut Context<Self>) {
 		self.pages = Pages::after(shown);
-		self.lanes = Graph::default();
+		// the lines are named by what the list is read from
+		let seen = self.seen.as_ref();
+		self.lanes =
+			NamedGraph::of(seen.and_then(|seen| seen.references.as_ref()), seen.and_then(|seen| seen.head.as_ref()));
 		self.failure = None;
 		self.read_on(0, cx);
 		cx.notify();
@@ -1073,7 +1076,7 @@ mod tests {
 			sandbox::{Random, Sandbox},
 			ui::signatures::Signatures,
 		},
-		gpui::{App, AppContext, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, px, size},
+		gpui::{App, AppContext, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, point, px, size},
 		gpui_component::{Root, input::InputEvent},
 		jiff::tz::TimeZone,
 		std::{
@@ -2026,6 +2029,39 @@ mod tests {
 		sandbox.git(&folder, &["branch", long]);
 		sandbox.git(&folder, &["tag", "v1"]);
 		assert!(hint(format!("hint HEAD\n{long}\nv1").leak()));
+	}
+
+	#[test]
+	fn commit_row_test_lines_of_the_graph_say_their_branch_and_a_click_on_one_still_picks_the_commit() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("lines", &[("file", b"1\n")]);
+		sandbox.git(&folder, &["checkout", "--quiet", "-b", "topic"]);
+		sandbox.commit(&folder, "topic", "1\n");
+		sandbox.git(&folder, &["checkout", "--quiet", "main"]);
+		sandbox.commit(&folder, "main", "1\n");
+		sandbox.git(&folder, &["merge", "--quiet", "--no-ff", "--no-edit", "topic"]);
+		sandbox.git(&folder, &["branch", "--quiet", "--delete", "topic"]);
+		let first = sandbox.text(&folder, &["rev-list", "--max-parents=0", "HEAD"]);
+		// each place is tried in a window of its own, because a hint stays for a moment
+		let hint_at = |lane: f32, hint: &'static str| {
+			let mut app = TestAppContext::single();
+			let (view, mut cx) = History::in_window(&sandbox, &folder, &mut app);
+			// the lower end of the newest row, which is the merge
+			let row = cx.debug_bounds("commit 0").expect("a row");
+			let place = point(row.left() + px(4. + 12. * (lane + 0.5)), row.bottom() - px(5.));
+			cx.simulate_mouse_move(place, None, Modifiers::none());
+			cx.executor().advance_clock(Duration::from_secs(1));
+			cx.run_until_parked();
+			let is_shown = cx.debug_bounds(hint).is_some();
+			let last = cx.debug_bounds("commit 3").expect("four commits");
+			let place = point(last.left() + px(4. + 12. * 0.5), last.top() + px(5.));
+			cx.simulate_click(place, Modifiers::none());
+			cx.run_until_parked();
+			assert_eq!(view.read_with(&cx, |history, _| history.selected.clone()).as_ref(), Some(&first));
+			is_shown
+		};
+		assert!(hint_at(0., "hint main"));
+		assert!(hint_at(1., "hint topic, merged"));
 	}
 
 	#[test]

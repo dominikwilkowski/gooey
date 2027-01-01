@@ -1,7 +1,7 @@
 use {
 	super::{DebugWindow, Picker, samples::Samples},
 	crate::{
-		git::{Change, Commit, Conflict, FileState, Graph, NoLines, Waiting},
+		git::{Branch, Change, Commit, Conflict, FileState, NamedGraph, NoLines, References, Waiting},
 		ui::{
 			Gooey,
 			assets::Assets,
@@ -413,20 +413,23 @@ impl Render for Drawings {
 		let diff = self.sideways.pane(pane.border_1().border_color(theme.border), rows);
 		// two branches that leave and come back, from the newest commit down
 		let commits = [
-			("a", &["b", "e"][..]),
-			("b", &["c"]),
-			("e", &["f"]),
-			("f", &["d", "g"]),
-			("c", &["d"]),
-			("g", &["d"]),
-			("d", &["h"]),
-			("h", &[]),
+			("a", &["b", "e"][..], "Merge branch 'topic'"),
+			("b", &["c"], ""),
+			("e", &["f"], ""),
+			("f", &["d", "g"], "A merge without a name"),
+			("c", &["d"], ""),
+			("g", &["d"], ""),
+			("d", &["h"], ""),
+			("h", &[], ""),
 		];
-		let mut graph = Graph::default();
-		let graph = commits.map(|(hash, parents)| {
+		let main = Branch { name: "main".into(), commit: "a".into(), upstream: None, follows: None, is_head: true };
+		let references = References { branches: vec![main], ..References::default() };
+		let mut graph = NamedGraph::of(Some(&references), None);
+		let graph = commits.map(|(hash, parents, subject)| {
 			let commit = Commit {
 				hash: String::from(hash),
 				parents: parents.iter().copied().map(String::from).collect(),
+				subject: subject.into(),
 				..Default::default()
 			};
 			h_flex().h(px(28.)).gap_2().child(GraphCell::render(graph.row(&commit))).child(format!("Commit {hash}"))
@@ -438,7 +441,10 @@ impl Render for Drawings {
 			.child(
 				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
 			)
-			.child(DebugWindow::section("The Graph", "", cx).child(v_flex().children(graph)))
+			.child(
+				DebugWindow::section("The Graph", "Hold the pointer over a line for the name of its branch.", cx)
+					.child(v_flex().children(graph)),
+			)
 			.child(
 				DebugWindow::section(
 					"A Conflict Without Lines",

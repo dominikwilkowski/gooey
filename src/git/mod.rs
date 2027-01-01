@@ -1,4 +1,5 @@
 mod blame;
+mod branch_lines;
 mod branches;
 mod browsing;
 mod cloning;
@@ -55,6 +56,7 @@ mod worktrees;
 pub(crate) use field::Field;
 pub use {
 	blame::{Blame, BlamedCommit, BlamedLine},
+	branch_lines::{BranchLine, NamedGraph, NamedRow},
 	branches::{MergeCommit, NewBranch, OwnCommits},
 	browsing::Content,
 	committer::{Committer, Origin, SignsWith},
