@@ -1353,7 +1353,7 @@ mod tests {
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(format!("Amend \u{201c}{message}\u{201d}"))));
 		let shown = "Amend \u{201c}fetch from https://alice:[removed]@host.example/repo.git\u{201d}";
 		let repository = sandbox.open(&folder);
-		assert_eq!(repository.undoable().title, shown);
+		assert_eq!(repository.undoable().title.as_deref(), Some(shown));
 		let past = repository.past().expect("readable");
 		assert_eq!(past[0].title, shown);
 		assert!(!format!("{past:?}").contains("DEMO_PASSWORD"), "{past:?}");

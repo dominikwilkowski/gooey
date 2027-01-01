@@ -6,10 +6,6 @@ mod history;
 mod names;
 mod reading;
 
-pub use {
-	action::Action,
-	reading::{HeldBack, LeftOut, Reading, Saved},
-};
 use {
 	crate::{
 		command::{Effect, Invocation, Runner},
@@ -25,6 +21,10 @@ use {
 		path::{Path, PathBuf},
 		sync::{Arc, Mutex},
 	},
+};
+pub use {
+	action::Action,
+	reading::{HeldBack, LeftOut, Reading, Saved},
 };
 
 /// one repository of jj on disk and everything the app asks jj about it
@@ -75,6 +75,11 @@ impl Repository {
 
 	pub fn folder(&self) -> &Path {
 		self.git.folder()
+	}
+
+	/// the same repository, for something that shows already for as long as it goes on
+	pub(crate) fn told_elsewhere(&self) -> Self {
+		Self { git: self.git.told_elsewhere(), ..self.clone() }
 	}
 
 	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from

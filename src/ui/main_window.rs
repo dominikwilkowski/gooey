@@ -1171,8 +1171,8 @@ impl MainWindow {
 			Err(error) => (error.to_string(), theme.danger),
 		};
 		// the button means the action of this line, and says so when something else was done since
-		let entry = report.as_ref().ok().and_then(|report| report.undo);
-		let undo = entry.map(|entry| {
+		let undo = report.as_ref().ok().and_then(|report| report.undo.clone());
+		let undo = undo.map(|undo| {
 			let session = open.session.clone();
 			Button::new("undo-reported").debug_selector(|| String::from("undo reported")).label("Undo").small().on_click(
 				move |click, window, cx| {
@@ -1180,7 +1180,7 @@ impl MainWindow {
 						return window.dispatch_action(Box::new(ShowUndoList), cx);
 					}
 					session.update(cx, |session, cx| {
-						session.act(Action::Undo(Some(entry)), cx);
+						session.act(undo.clone(), cx);
 					});
 				},
 			)

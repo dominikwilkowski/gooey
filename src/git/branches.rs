@@ -1742,7 +1742,7 @@ mod tests {
 		fs::write(folder.join("secrets.env"), b"nowhere else\n").expect("written");
 		let aborted = sandbox.snapshot(&folder);
 		// an undo is about what the menu names, and nothing is left of that here
-		assert_eq!(sandbox.open(&folder).undoable().title, "Merge other");
+		assert_eq!(sandbox.open(&folder).undoable().title.as_deref(), Some("Merge other"));
 		let said = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
 			said.map(|done| done.to_string()),

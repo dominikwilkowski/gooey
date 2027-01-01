@@ -206,9 +206,9 @@ impl Session {
 		};
 		let act = Self::acting(this);
 		question.ask(this, window, cx, move |answer, _, cx| {
-			if let Action::DeleteBranch(_, own_commits) = answer.action {
+			if let Some(&Action::DeleteBranch(_, own_commits)) = answer.action.git() {
 				for branch in &branches {
-					act(Action::DeleteBranch(branch.clone(), own_commits), cx);
+					act(Action::DeleteBranch(branch.clone(), own_commits).into(), cx);
 				}
 			}
 		});
@@ -252,7 +252,7 @@ mod tests {
 		sandbox.git(&folder, &["branch", long]);
 		let mut opened = Opened::new(&sandbox, &folder);
 		let rebase = Action::Rebase(OsString::from("onto"), Risk::Main);
-		let reset = Question::reset("to").action;
+		let reset = Question::reset("to").action.git().expect("an action of git").clone();
 		let amend = |rewrite| Question::amend(&rewrite, rebase.clone());
 		let names = vec![String::from("origin/main")];
 		let warnings = [

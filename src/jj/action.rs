@@ -1,7 +1,7 @@
 use crate::vcs::{Consequences, Described};
 
 /// one change of a repository that the app makes with jj, which is none so far, so that none can be asked for
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {}
 
 impl Action {

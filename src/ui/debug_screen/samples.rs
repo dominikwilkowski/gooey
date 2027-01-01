@@ -298,7 +298,7 @@ impl Samples {
 	pub fn done() -> Vec<Done> {
 		let title = || String::from("Commit");
 		let files = || vec![Self::path("src/main.rs"), Self::path("README.md")];
-		let next = || Undoable { entries: vec![Self::ENTRY], title: title() };
+		let next = || Undoable { entries: vec![Self::ENTRY], title: Some(title()) };
 		let entry = Self::ENTRY;
 		samples! {
 			Done::Quietly => [Done::Quietly],
@@ -700,9 +700,8 @@ mod tests {
 		let errors = variants(include_str!("../../vcs/failure.rs"), "pub enum Failure {");
 		assert!(errors.len() > 80);
 		assert_eq!(names(&Samples::errors()), errors);
-		let undoing = include_str!("../../git/undoing.rs");
-		assert_eq!(names(&Samples::done()), variants(undoing, "pub enum Done {"));
-		let mut actions = variants(undoing, "pub enum Action {");
+		assert_eq!(names(&Samples::done()), variants(include_str!("../../vcs/action.rs"), "pub enum Done {"));
+		let mut actions = variants(include_str!("../../git/undoing.rs"), "pub enum Action {");
 		// only git itself can make these
 		for made_by_git in ["Resolve", "Reopen", "Configure"] {
 			assert!(actions.remove(made_by_git));

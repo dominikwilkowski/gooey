@@ -140,7 +140,7 @@ impl Notices {
 	fn fire(notice: &Notice, after: Duration, cx: &mut App) {
 		let (action, end) = ((notice.action)(), (notice.end)());
 		DebugWindow::in_repository(cx, |session, _, cx| {
-			session.update(cx, |session, cx| session.pretend(&action, Some((after, end)), cx));
+			session.update(cx, |session, cx| session.pretend(action, Some((after, end)), cx));
 		});
 	}
 

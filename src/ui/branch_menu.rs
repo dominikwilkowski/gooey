@@ -154,7 +154,7 @@ impl BranchMenu {
 			Some(Chosen::Ask(Box::new(question)))
 		};
 		match (self, &row.kind) {
-			(Self::CheckOut, _) => row.checks_out().map(Chosen::Act),
+			(Self::CheckOut, _) => row.checks_out().map(|action| Chosen::Act(action.into())),
 			(Self::Pull, BranchKind::Local(_)) => Some(Chosen::Same(Box::new(Pull))),
 			(Self::Pull, _) => ask(Question::pull_from(&row.name)),
 			(Self::Push, _) => Some(Chosen::Same(Box::new(Push))),
@@ -176,9 +176,10 @@ impl BranchMenu {
 			(Self::CreateWorktree, _) => Some(Chosen::Worktree(row.reference.clone())),
 			(Self::Fetch, _) => ask(Question::fetch().with(Field::Remote, &row.name)),
 			(Self::Prune, BranchKind::Server(remote)) => {
-				Some(Chosen::Act(Action::Fetch(FetchFrom { remote: Some(remote.clone()), prunes: true })))
+				let fetch = FetchFrom { remote: Some(remote.clone()), prunes: true };
+				Some(Chosen::Act(Action::Fetch(fetch).into()))
 			}
-			(Self::PushAllTags, BranchKind::Server(remote)) => Some(Chosen::Act(Question::all_tags(remote))),
+			(Self::PushAllTags, BranchKind::Server(remote)) => Some(Chosen::Act(Question::all_tags(remote).into())),
 			(Self::EditConnection, BranchKind::Server(remote)) => Some(Chosen::AboutRemote(RemoteTask::Edit, remote.clone())),
 			(Self::Rename, BranchKind::Server(remote)) => Some(Chosen::AboutRemote(RemoteTask::Rename, remote.clone())),
 			(Self::Delete, BranchKind::Server(remote)) => Some(Chosen::AboutRemote(RemoteTask::Delete, remote.clone())),
@@ -310,6 +311,7 @@ mod tests {
 				remote_questions::RemoteTask,
 				sidebar::{BranchKind, BranchRow, Mark},
 			},
+			vcs,
 		},
 		std::{
 			ffi::{OsStr, OsString},
@@ -550,7 +552,7 @@ mod tests {
 		assert_eq!(sandbox.apply(&folder, made), Ok(Done::Quietly));
 		assert_eq!(sandbox.text(&folder, &["rev-parse", "new"]), tagged);
 		// and the tag itself is what is checked out and deleted
-		let Some(Chosen::Act(check_out)) = BranchMenu::CheckOut.chosen(&row) else {
+		let Some(Chosen::Act(vcs::Action::Git(check_out))) = BranchMenu::CheckOut.chosen(&row) else {
 			panic!("nothing to ask");
 		};
 		assert!(matches!(sandbox.apply(&folder, check_out), Ok(Done::CheckedOut(_))));
@@ -573,7 +575,7 @@ mod tests {
 		let row = BranchRow::sample("shown", Vec::new(), BranchKind::Local(branch.clone()));
 		assert!(matches!(
 			BranchMenu::CheckOut.chosen(&row),
-			Some(Chosen::Act(Action::Switch(name))) if name == branch
+			Some(Chosen::Act(vcs::Action::Git(Action::Switch(name)))) if name == branch
 		));
 		let row = BranchRow::sample("origin/topic", Vec::new(), BranchKind::Remote);
 		assert!(BranchMenu::CheckOut.chosen(&row).is_none());

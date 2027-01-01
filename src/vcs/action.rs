@@ -1,6 +1,7 @@
 use {
 	super::{Failure, Place, References, Tool},
 	crate::{
+		activities::Stops,
 		git::{self, News},
 		jj,
 		undo::Entry,
@@ -13,7 +14,8 @@ use {
 };
 
 /// one change of a repository that the app makes, with the tool that only one of them belongs to
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+#[expect(clippy::large_enum_variant, reason = "jj has no action yet, and its first one brings the sizes together")]
 pub enum Action {
 	Git(git::Action),
 	Jj(jj::Action),
@@ -32,6 +34,14 @@ impl From<jj::Action> for Action {
 }
 
 impl Action {
+	/// the action of git, where it is one
+	pub fn git(&self) -> Option<&git::Action> {
+		match self {
+			Self::Git(action) => Some(action),
+			Self::Jj(_) => None,
+		}
+	}
+
 	pub fn tool(&self) -> Tool {
 		match self {
 			Self::Git(_) => Tool::Git,
@@ -101,6 +111,8 @@ pub struct Consequences {
 	pub renames: Option<(OsString, OsString)>,
 	/// a branch or a tag, named in full
 	pub deletes: Option<OsString>,
+	/// how it ends once it runs and i call it off, while one that still waits never begins then
+	pub stops: Stops,
 }
 
 /// what an action did, as far as it is worth a word
@@ -199,8 +211,9 @@ pub enum Done {
 pub struct Undoable {
 	/// the numbers of the actions, the newest first
 	pub entries: Vec<u64>,
-	/// the newest one in the words of the undo menu, and nothing where it can't be read
-	pub title: String,
+	/// the newest one in the words of the undo menu, which are empty where it can't be read, and nothing where there
+	/// is none to take back
+	pub title: Option<String>,
 }
 
 impl Display for Done {
@@ -292,9 +305,9 @@ impl Display for Done {
 					false => "never happened",
 				};
 				write!(formatter, "\u{201c}{title}\u{201d} {why}")?;
-				match &next.title[..] {
-					"" => Ok(()),
-					next => write!(formatter, ". Undo now takes back \u{201c}{next}\u{201d}"),
+				match next.title.as_deref() {
+					None | Some("") => Ok(()),
+					Some(next) => write!(formatter, ". Undo now takes back \u{201c}{next}\u{201d}"),
 				}
 			}
 			Self::NothingToUndo => formatter.write_str("Nothing to undo"),

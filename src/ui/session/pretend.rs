@@ -1,9 +1,6 @@
 use {
 	super::{Finished, Loaded, NowWaits, Report, Running, Session},
-	crate::{
-		git::{Action, Done, Reach},
-		vcs::Failure,
-	},
+	crate::vcs::{self, Done, Failure, Reach},
 	gpui::Context,
 	smol::channel::{self, Sender},
 	std::{
@@ -23,11 +20,11 @@ impl Session {
 	/// the repository, while everything around it hears the same as of a real one
 	pub fn pretend(
 		&mut self,
-		action: &Action,
+		action: impl Into<vcs::Action>,
 		ends: Option<(Duration, Result<Done, Failure>)>,
 		cx: &mut Context<Self>,
 	) -> u64 {
-		let ticket = self.announce(action, cx);
+		let ticket = self.announce(&action.into(), cx);
 		let clock = cx.background_executor().clone();
 		let began = clock.now();
 		let (stop, stopped) = channel::bounded(1);
@@ -154,7 +151,7 @@ mod tests {
 		}
 
 		fn pretend(&mut self, action: &Action, ends: Option<(Duration, Result<Done, Failure>)>) -> u64 {
-			self.cx.update(|cx| self.session.update(cx, |session, cx| session.pretend(action, ends, cx)))
+			self.cx.update(|cx| self.session.update(cx, |session, cx| session.pretend(action.clone(), ends, cx)))
 		}
 	}
 

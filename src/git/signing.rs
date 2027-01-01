@@ -3940,10 +3940,10 @@ mod tests {
 		sandbox.commit(&folder, "file", "2\n");
 		let commit = sandbox.text(&folder, &["rev-parse", "HEAD"]);
 		assert_eq!(sandbox.signatures_of(&folder, &[&commit]), [Signature::Unsigned]);
-		assert_eq!(signing.undoable().title, "Stop signing commits");
+		assert_eq!(signing.undoable().title.as_deref(), Some("Stop signing commits"));
 		assert_eq!(smol::block_on(signing.undo(None)), Ok(Done::Undone(String::from("Stop signing commits"))));
 		assert_eq!(switches(), [true, true]);
-		assert_eq!(signing.undoable().title, "Set up signing");
+		assert_eq!(signing.undoable().title.as_deref(), Some("Set up signing"));
 	}
 
 	#[test]
@@ -4206,7 +4206,7 @@ mod tests {
 		assert_eq!(smol::block_on(signing.undo(Some(cut_short.id))), Ok(Done::NothingToUndo));
 		// the change before it stays until its own button is pressed, which has its name now
 		assert_eq!(sandbox.settings_of_mine(), written);
-		assert_eq!(signing.undoable().title, "Set the allowed signers file");
+		assert_eq!(signing.undoable().title.as_deref(), Some("Set the allowed signers file"));
 	}
 
 	#[test]

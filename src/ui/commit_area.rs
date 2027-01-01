@@ -13,7 +13,7 @@ use {
 	crate::{
 		git::{Action, Hooks, LastCommit, Operation, Repository, SignOff},
 		settings::{Hooked, SettingsFile},
-		vcs::{Failure, Head},
+		vcs::{self, Failure, Head},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, ParentElement, Pixels, Render,
@@ -680,7 +680,7 @@ impl CommitArea {
 	}
 
 	/// hands a commit or an amend to the session, and remembers the message that the fields held for it
-	fn send(&mut self, action: Action, message: (String, String), cx: &mut Context<Self>) {
+	fn send(&mut self, action: impl Into<vcs::Action>, message: (String, String), cx: &mut Context<Self>) {
 		let ticket = self.session.update(cx, |session, cx| session.act(action, cx));
 		self.committing = Some(Committing { ticket, message });
 		cx.notify();
@@ -884,7 +884,7 @@ mod tests {
 				Commit, Gooey, Undo, announcement::Announcement, main_window::MainWindow, message_view::MessageView,
 				question::Question, session::Session,
 			},
-			vcs::{Failure, Unreadable},
+			vcs::{self, Failure, Unreadable},
 		},
 		gpui::{
 			AppContext, Context, Entity, EntityId, Focusable, InteractiveElement, IntoElement, KeyBinding, Modifiers,
@@ -1243,11 +1243,11 @@ mod tests {
 			let (sent, question) = before("abc", last).expect("an answer");
 			let asked = question.map(|question| question.action);
 			assert_eq!(asked.is_some(), rewrite != Rewrite::Local, "{rewrite:?}");
-			for action in [Some(sent), asked].into_iter().flatten() {
+			for action in [Some(sent.into()), asked].into_iter().flatten() {
 				assert!(
 					matches!(
 						&action,
-						Action::Amend(message, SignOff::No, Hooks::Skipped, last)
+						vcs::Action::Git(Action::Amend(message, SignOff::No, Hooks::Skipped, last))
 							if message == "better\n" && *last == described
 					),
 					"{action:?}"

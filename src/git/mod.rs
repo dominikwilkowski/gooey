@@ -50,6 +50,7 @@ mod watching;
 mod whole_file;
 mod worktrees;
 
+pub use crate::vcs::{Consequences, Described, Done, Reach, Undoable};
 pub use {
 	branches::{MergeCommit, NewBranch, OwnCommits},
 	committer::{Committer, Origin, SignsWith},
@@ -83,7 +84,6 @@ pub use {
 	undoing::Action,
 	worktrees::{AtStake, NewWorktree, TreeBranch, Worktree},
 };
-pub use crate::vcs::{Consequences, Described, Done, Reach, Undoable};
 
 use {
 	crate::{

@@ -3,7 +3,7 @@ use {
 		command::{ActivityLog, Effect, Entry, Invocation, Outcome, Runner},
 		git::{Action, Done, Repository, Side},
 		undo::{Journal, JournalError},
-		vcs::{Body, Failure, FileDiff, FileState, LineId, LineKind},
+		vcs::{self, Body, Failure, FileDiff, FileState, LineId, LineKind},
 	},
 	smol::{Timer, future},
 	std::{
@@ -503,7 +503,8 @@ impl Sandbox {
 
 	/// on a stack of half the size that the threads behind the interface have, because a change that needs more
 	/// ends the whole app
-	pub fn apply(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
+	pub fn apply(&self, folder: &Path, action: impl Into<vcs::Action>) -> Result<Done, Failure> {
+		let vcs::Action::Git(action) = action.into();
 		let repository = self.open(folder);
 		thread::scope(|scope| {
 			let small = thread::Builder::new().stack_size(384 * 1024);

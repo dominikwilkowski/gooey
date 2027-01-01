@@ -80,7 +80,7 @@ pub enum Half {
 }
 
 /// how a file in conflict is resolved, with the file as it was shown, which it must still be
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Solution {
 	/// one pick for each of its conflicts
 	Lines(Conflicted, Vec<Pick>),

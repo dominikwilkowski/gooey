@@ -1,15 +1,15 @@
 use {
 	super::{
-		Blame, Commit, Content, Details, Failure, FileDiff, FileStatus, Search, Signature, SignedBy, Tool, Version,
-		VersionContent, Waiting,
+		Action, Blame, Commit, Content, Details, Done, Failure, FileDiff, FileStatus, References, Search, Signature,
+		SignedBy, Tool, Undoable, Version, VersionContent, Waiting,
 	},
 	crate::{
 		command::Runner,
-		git::{self, Allowed, NamedProgram, Remote, Side},
+		git::{self, Allowed, InProgress, NamedProgram, Remote, Side},
 		jj,
 		query::Query,
 	},
-	smol::channel::Sender,
+	smol::channel::{Receiver, Sender},
 	std::{
 		collections::HashMap,
 		ffi::OsStr,
@@ -102,11 +102,52 @@ impl Repository {
 		self.kept_by().allow(allowed);
 	}
 
+	/// the same repository, for something that shows already for as long as it goes on
+	pub(crate) fn told_elsewhere(&self) -> Self {
+		match self {
+			Self::Git(repository) => Self::Git(repository.told_elsewhere()),
+			Self::Jj(repository) => Self::Jj(repository.told_elsewhere()),
+		}
+	}
+
 	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from
 	pub(crate) fn for_details(&self) -> Self {
 		match self {
 			Self::Git(repository) => Self::Git(repository.for_details()),
 			Self::Jj(repository) => Self::Jj(repository.for_details()),
+		}
+	}
+
+	/// carries an action out, and where i stop it says what is left of it
+	/// `seen` is what the remotes had before a fetch in the background, and `undoable` what there was to take back
+	/// before the action
+	pub async fn apply_until(
+		&self,
+		action: Action,
+		seen: Option<References>,
+		undoable: &Undoable,
+		stopped: &Receiver<()>,
+	) -> Result<Done, Failure> {
+		match (self, action) {
+			(Self::Git(repository), Action::Git(action)) => repository.apply_until(action, seen, undoable, stopped).await,
+			(Self::Jj(_), Action::Jj(action)) => match action {},
+			(Self::Git(_) | Self::Jj(_), action) => Err(Failure::OnlyIn(action.tool())),
+		}
+	}
+
+	/// what there is to take back
+	pub async fn undoable(&self) -> Undoable {
+		match self {
+			Self::Git(repository) => repository.undoable(),
+			Self::Jj(_) => Undoable::default(),
+		}
+	}
+
+	/// what waits for me halfway, which nothing of jj does
+	pub async fn in_progress_now(&self) -> Result<Option<InProgress>, Failure> {
+		match self {
+			Self::Git(repository) => repository.in_progress_now().await,
+			Self::Jj(_) => Ok(None),
 		}
 	}
 
@@ -263,7 +304,30 @@ impl Repository {
 
 #[cfg(test)]
 mod tests {
-	use {super::Repository, crate::sandbox::Sandbox};
+	use {
+		super::Repository,
+		crate::{
+			git::{Action, FetchFrom},
+			sandbox::Sandbox,
+			vcs::{Failure, Tool, Undoable},
+		},
+		smol::channel,
+	};
+
+	#[test]
+	fn apply_until_test_action_of_the_other_tool_runs_nothing() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let repository = Repository::from(sandbox.open_jj(&folder));
+		let ((_stop, stopped), nothing) = (channel::bounded(1), Undoable::default());
+		let commands = sandbox.entries().len();
+		for action in [Action::StageAll, Action::Fetch(FetchFrom::default()), Action::Undo(None)] {
+			let words = format!("{action:?}");
+			let applied = repository.apply_until(action.into(), None, &nothing, &stopped);
+			assert_eq!(smol::block_on(applied), Err(Failure::OnlyIn(Tool::Git)), "{words}");
+		}
+		assert_eq!(sandbox.entries().len(), commands);
+	}
 
 	#[test]
 	fn is_kept_in_test_workspace_that_was_added_is_kept_where_the_first_one_is() {

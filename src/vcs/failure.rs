@@ -1,4 +1,5 @@
 use {
+	super::Tool,
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, Redacted, RunError},
 		git::{Allowed, HostName, LoginFailure},
@@ -943,8 +944,8 @@ impl Display for Failure {
 			Self::NamesPrograms(_) => formatter.write_str(
 				"This repository's Git settings name programs for Git to run, and you haven't allowed them yet",
 			),
-			Self::OnlyIn(tool @ Tool::Git) => write!(formatter, "This only works with {tool}, and this repository uses {}", Tool::Jj),
-			Self::OnlyIn(tool @ Tool::Jj) => write!(formatter, "This only works with {tool}, and this repository uses {}", Tool::Git),
+			Self::OnlyIn(Tool::Git) => formatter.write_str("This only works with Git, and this repository uses jj"),
+			Self::OnlyIn(Tool::Jj) => formatter.write_str("This only works with jj, and this repository uses Git"),
 		}
 	}
 }

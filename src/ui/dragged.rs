@@ -352,8 +352,8 @@ mod tests {
 		);
 		let picked = commit.dropped_on(&Target::WorkingCopy, false, false);
 		assert!(matches!(
-			picked.map(|question: Question| question.action),
-			Some(Action::CherryPick(hashes, _)) if hashes == [OsString::from(&hash)]
+			picked.as_ref().and_then(|question: &Question| question.action.git()),
+			Some(Action::CherryPick(hashes, _)) if *hashes == [OsString::from(&hash)]
 		));
 	}
 

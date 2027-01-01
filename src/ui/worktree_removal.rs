@@ -183,7 +183,7 @@ mod tests {
 			"Remove the worktree \u{201c}two\u{21b5}\u{21b5}lines\u{201d} and its folder \u{201c}/code/two\u{21b5}\u{21b5}lines\u{201d}? Everything in it is committed and the branch \u{201c}a/b\u{201d} stays. Undo brings the worktree back in the same folder, on \u{201c}a/b\u{201d}."
 		);
 		// what is removed is the folder as it is named
-		assert!(matches!(asked.action, Action::RemoveWorktree(folder, _) if folder == broken.path));
+		assert!(matches!(asked.action.git(), Some(Action::RemoveWorktree(folder, _)) if *folder == broken.path));
 	}
 
 	#[test]
@@ -252,7 +252,7 @@ mod tests {
 		);
 		// the very list that was shown is what the removal is held to
 		assert!(
-			matches!(asked.action, Action::RemoveWorktree(folder, agreed) if folder == Path::new("/code/tree") && agreed == stake)
+			matches!(asked.action.git(), Some(Action::RemoveWorktree(folder, agreed)) if folder == Path::new("/code/tree") && *agreed == stake)
 		);
 	}
 

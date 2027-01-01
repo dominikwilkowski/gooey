@@ -173,8 +173,8 @@ impl Render for OwnSettings {
 			div().text_sm().text_color(cx.theme().danger).child(words)
 		});
 		let newest = self.undoable.entries.first().copied();
-		let undo = (self.undoable != Undoable::default()).then(|| {
-			let title = format!("Undo {}", self.undoable.title);
+		let undo = self.undoable.title.as_ref().map(|title| {
+			let title = format!("Undo {title}");
 			Button::new("undo-own-settings")
 				.debug_selector(|| String::from("undo-own-settings"))
 				.label(String::from(title.trim_end()))

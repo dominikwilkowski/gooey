@@ -274,7 +274,7 @@ mod tests {
 			let done = sandbox.apply(&folder, with_stash(then));
 			assert!(done.is_ok(), "{title}: {done:?}");
 			assert_ne!(state(&sandbox, &folder), start, "{title}");
-			let shown = sandbox.open(&folder).undoable().title;
+			let shown = sandbox.open(&folder).undoable().title.expect("a title");
 			assert!(shown.starts_with(title), "{shown}");
 			assert_eq!(sandbox.apply(&folder, Action::Undo(None)), undone(&shown));
 			assert_eq!(state(&sandbox, &folder), start, "{title}");
@@ -297,7 +297,7 @@ mod tests {
 			assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 			assert_eq!(state(&sandbox, &folder), before);
 			let undoable = sandbox.open(&folder).undoable();
-			assert_eq!(undoable.title, "Check out other");
+			assert_eq!(undoable.title.as_deref(), Some("Check out other"));
 		}
 		let remove = Invocation::git(Effect::Writes, &folder, &["worktree", "remove"]);
 		assert!(sandbox.run(remove.operand(&tree).expect("a name")).succeeded());
@@ -544,7 +544,7 @@ mod tests {
 		assert!(matches!(*refusal, Failure::Refused(_)), "{refusal:?}");
 		assert_eq!(state(&sandbox, &folder), before);
 		assert_eq!(sandbox.text(&folder, &["branch", "--list", "extra"]), "");
-		assert_eq!(sandbox.open(&folder).undoable().title, "Check out other");
+		assert_eq!(sandbox.open(&folder).undoable().title.as_deref(), Some("Check out other"));
 	}
 
 	/// main and other apart in `file`, which is changed in a way that fits other nowhere

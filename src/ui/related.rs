@@ -6,8 +6,8 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::{Action, Repository, Submodule, SubmoduleState, Worktree},
-		vcs::{Commit, Failure, Workspace},
+		git::{Repository, Submodule, SubmoduleState, Worktree},
+		vcs::{self, Commit, Failure, Workspace},
 	},
 	gpui::{AppContext, Context, Entity, WeakEntity},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -399,7 +399,7 @@ impl Related {
 	}
 
 	/// asks for a change of the row with this folder
-	pub fn begin(&mut self, action: Action, folder: PathBuf, cx: &mut Context<Self>) {
+	pub fn begin(&mut self, action: impl Into<vcs::Action>, folder: PathBuf, cx: &mut Context<Self>) {
 		let ticket = self.session.update(cx, |session, cx| session.act(action, cx));
 		self.begun.insert(ticket, folder);
 	}

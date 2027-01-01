@@ -38,9 +38,10 @@ impl Work {
 }
 
 /// how something ends that i call off
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stops {
 	/// in the middle of whatever it does, because that leaves nothing half done
+	#[default]
 	AtOnce,
 	/// by itself once it hears of it, because it has something to clean up, for which a quit waits as well
 	ByItself,

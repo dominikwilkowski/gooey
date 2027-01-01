@@ -120,8 +120,7 @@ impl ActivityLine {
 			words: activity.summary().into(),
 			standing,
 			since: session.read(cx).runs_since(ticket),
-			// there is nothing left to call off once it is over
-			stop: (standing == Standing::Runs).then(|| Rc::new(move |_: &mut Window, cx: &mut App| stop(cx)) as Act),
+			stop: session.read(cx).can_cancel(activity).then(|| Rc::new(move |_: &mut Window, cx: &mut App| stop(cx)) as Act),
 			dismiss: unread.map(|_| Rc::new(move |_: &mut Window, cx: &mut App| forget(cx)) as Act),
 			explain,
 		}

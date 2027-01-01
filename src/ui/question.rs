@@ -13,7 +13,7 @@ use {
 			PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
 		settings::{Hooked, SettingsFile, Ticks},
-		vcs::{Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
+		vcs::{self, Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
 	gpui::{
 		App, AppContext, BorrowAppContext, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Text,
@@ -169,7 +169,7 @@ impl Filled {
 
 /// a yes to a question
 pub struct Answer {
-	pub action: Action,
+	pub action: vcs::Action,
 	/// i want no more questions of this kind
 	pub never_again: bool,
 	/// a push that is to replace what is in its way, which is a wish that no action holds: first i see what is lost
@@ -286,7 +286,7 @@ pub struct Question {
 	/// the name of the button that says yes
 	pub confirm: &'static str,
 	/// what a yes starts, and nothing else does
-	pub action: Action,
+	pub action: vcs::Action,
 	/// whether a yes takes something away that no undo brings back, where the action alone does not tell
 	pub is_final: bool,
 }
@@ -302,7 +302,12 @@ impl Question {
 	const EVERY_REMOTE: &'static str = "All Remotes";
 
 	/// a question that a yes or a no is the whole answer to
-	pub(super) fn plain(title: &'static str, text: impl Into<String>, confirm: &'static str, action: Action) -> Self {
+	pub(super) fn plain(
+		title: &'static str,
+		text: impl Into<String>,
+		confirm: &'static str,
+		action: impl Into<vcs::Action>,
+	) -> Self {
 		Self {
 			title,
 			text: text.into(),
@@ -313,7 +318,7 @@ impl Question {
 			about: None,
 			stashes: Vec::new(),
 			confirm,
-			action,
+			action: action.into(),
 			is_final: false,
 		}
 	}
@@ -513,7 +518,7 @@ impl Question {
 	fn starts_at_theirs(&self) -> Option<String> {
 		let theirs = self.about.as_ref()?.to_string_lossy();
 		let theirs = theirs.strip_prefix("refs/remotes/")?;
-		matches!(self.action, Action::CreateBranch(_)).then(|| String::from(theirs))
+		matches!(self.action.git(), Some(Action::CreateBranch(_))).then(|| String::from(theirs))
 	}
 
 	/// what the sheet says while it holds a name from a remote that a branch of mine has already
@@ -885,7 +890,7 @@ impl Question {
 		Some(match field {
 			Field::RemoteBranch | Field::Destination => {
 				// a pull or a push needs to know the place on the remote, which a name does not always tell
-				let needs_a_place = matches!(self.action, Action::Pull(_) | Action::Push(_));
+				let needs_a_place = matches!(self.action.git(), Some(Action::Pull(_) | Action::Push(_)));
 				let branches = references.remote_branches.iter();
 				let branches = branches.filter(|branch| !needs_a_place || references.place_of(branch).is_some());
 				branches.map(|branch| shown(&branch.name)).collect()
@@ -904,7 +909,7 @@ impl Question {
 			}
 			Field::LocalTag => references.tags.iter().map(|tag| shown(&tag.name)).collect(),
 			Field::Remote => {
-				let every = matches!(self.action, Action::Fetch(_));
+				let every = matches!(self.action.git(), Some(Action::Fetch(_)));
 				let every = every.then_some(SharedString::from(Self::EVERY_REMOTE));
 				every.into_iter().chain(references.remotes.iter().map(shown)).collect()
 			}
@@ -950,7 +955,10 @@ impl Question {
 	/// the boxes of the question, by what its fields hold
 	fn tick_boxes(&self, texts: &[&str]) -> Vec<TickBox> {
 		let only_applied = Some("If this is off, the changes are only staged and you commit them yourself.");
-		match &self.action {
+		let Some(action) = self.action.git() else {
+			return Vec::new();
+		};
+		match action {
 			Action::DiscardLines(..) => {
 				vec![TickBox::new(Tick::NeverAgain, "Don't ask again", None)]
 			}
@@ -1081,6 +1089,15 @@ impl Question {
 
 	/// what a yes starts, by the boxes and the fields in the dialog, and nothing while a field that is needed is
 	/// empty
+	fn chosen(&self, ticks: &[bool], texts: &[&str]) -> Option<vcs::Action> {
+		match &self.action {
+			vcs::Action::Git(_) => self.answered(ticks, texts).map(vcs::Action::from),
+			// no question about jj has a box or a field
+			action @ vcs::Action::Jj(_) => Some(action.clone()),
+		}
+	}
+
+	/// the same for an action of git, and nothing for one of jj
 	pub fn answered(&self, ticks: &[bool], texts: &[&str]) -> Option<Action> {
 		let boxes = self.boxes_beside(ticks, texts);
 		let is_ticked = |tick: Tick| TickBox::is_ticked(&boxes, ticks, tick);
@@ -1100,7 +1117,7 @@ impl Question {
 			written.filter(|written| !written.is_empty())
 		};
 		let mine = |shown| Some(References::full("refs/heads", self.references.mine(shown)?));
-		Some(match self.action.clone() {
+		Some(match self.action.git()?.clone() {
 			Action::Revert(commit, _) => Action::Revert(commit, lands),
 			Action::CherryPick(commits, _) => Action::CherryPick(commits, lands),
 			Action::CreateBranch(asked) => {
@@ -1237,9 +1254,9 @@ impl Question {
 	}
 
 	/// the button that does the thing itself and leaves out what the question offers to do before it
-	fn otherwise(&self) -> Option<(&'static str, Action)> {
-		match &self.action {
-			Action::WithStash { then, .. } => Some(("Don't Stash", then.as_ref().clone())),
+	fn otherwise(&self) -> Option<(&'static str, vcs::Action)> {
+		match self.action.git()? {
+			Action::WithStash { then, .. } => Some(("Don't Stash", then.as_ref().clone().into())),
 			_ => None,
 		}
 	}
@@ -1247,8 +1264,12 @@ impl Question {
 	/// the look of the button that says yes: the pink of a main button, and red for what rewrites history that others
 	/// have or can't be undone
 	pub(super) fn variant(&self) -> ButtonVariant {
-		match self.action {
-			_ if self.is_final => ButtonVariant::Danger,
+		let action = match self.action.git() {
+			_ if self.is_final => return ButtonVariant::Danger,
+			None => return ButtonVariant::Primary,
+			Some(action) => action,
+		};
+		match action {
 			Action::Commit(..)
 			| Action::Revert(..)
 			| Action::CherryPick(..)
@@ -1274,7 +1295,7 @@ impl Question {
 			| Action::RenameRemote { .. }
 			| Action::RemoveRemote(_) => ButtonVariant::Primary,
 			// only one that takes nothing along
-			Action::RemoveWorktree(_, ref stake) if *stake == AtStake::default() => ButtonVariant::Primary,
+			Action::RemoveWorktree(_, stake) if *stake == AtStake::default() => ButtonVariant::Primary,
 			// the one that asks for the branch, and not the one that warns about others
 			Action::Rebase(..) if self.asks_for(Field::Branch) => ButtonVariant::Primary,
 			Action::Reset { .. } if self.asks_for(Field::Revision) => ButtonVariant::Primary,
@@ -1339,7 +1360,7 @@ impl Question {
 				let ticks = ticks.borrow();
 				let boxes = question.boxes_beside(&ticks, &texts);
 				let taken = question.taken(&texts);
-				(question.answered(&ticks, &texts), boxes, taken)
+				(question.chosen(&ticks, &texts), boxes, taken)
 			})
 		};
 		// says yes and closes the dialog, which stays open while something that is needed is missing
@@ -1552,7 +1573,9 @@ mod tests {
 				file_row::{FileRow, Meant},
 				session::Session,
 			},
-			vcs::{Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
+			vcs::{
+				self, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status,
+			},
 		},
 		gpui::{AppContext, Empty, Modifiers, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, WindowExt, button::ButtonVariant},
@@ -1586,8 +1609,8 @@ mod tests {
 
 		/// the files that a yes throws the changes of away, staged or not
 		pub fn discarded(&self) -> Vec<PathBuf> {
-			match &self.action {
-				Action::Discard(paths, Upto::Commit) => paths.clone(),
+			match self.action.git() {
+				Some(Action::Discard(paths, Upto::Commit)) => paths.clone(),
 				other => panic!("no discard up to the commit: {other:?}"),
 			}
 		}
@@ -1927,7 +1950,7 @@ mod tests {
 		assert_eq!(question.title, "Discard These Changes?");
 		assert_eq!(question.text, "This throws away the whole hunk, or only the lines you picked. Undo brings them back.");
 		assert_eq!(question.confirm, "Discard Changes");
-		let Action::DiscardLines(diff, lines) = &question.action else { panic!("{:?}", question.action) };
+		let Some(Action::DiscardLines(diff, lines)) = question.action.git() else { panic!("{:?}", question.action) };
 		assert_eq!((diff, lines), (&files[0], &Question::lines(&[(0, 1)])));
 	}
 
@@ -1947,8 +1970,8 @@ mod tests {
 		);
 		assert_eq!(question.confirm, "Commit");
 		assert!(matches!(
-			&question.action,
-			Action::Commit(message, SignOff::Yes, Hooks::Run) if message == "message"
+			question.action.git(),
+			Some(Action::Commit(message, SignOff::Yes, Hooks::Run)) if message == "message"
 		));
 	}
 
@@ -2090,8 +2113,8 @@ mod tests {
 		assert_eq!((&rewritten.items, rewritten.confirm), (&main, "Rewrite History"));
 		// a yes starts the very amend that was asked about
 		assert!(matches!(
-			&rewritten.action,
-			Action::Amend(message, SignOff::No, Hooks::Run, asked) if message == "message" && *asked == last()
+			rewritten.action.git(),
+			Some(Action::Amend(message, SignOff::No, Hooks::Run, asked)) if message == "message" && *asked == last()
 		));
 	}
 
@@ -2405,7 +2428,7 @@ mod tests {
 		let labels = question.tick_boxes(&[""]);
 		let labels = labels.iter().map(|tick_box| &tick_box.label[..]);
 		assert_eq!(labels.collect::<Vec<_>>(), ["Apply the Stash Afterwards"]);
-		let Some((label, Action::Switch(branch))) = question.otherwise() else {
+		let Some((label, vcs::Action::Git(Action::Switch(branch)))) = question.otherwise() else {
 			panic!("no other button");
 		};
 		assert_eq!((label, branch), ("Don't Stash", OsString::from("topic")));
@@ -2470,7 +2493,7 @@ mod tests {
 			let yes = cx.debug_bounds("yes").expect("a button").center();
 			cx.simulate_click(yes, Modifiers::none());
 			cx.run_until_parked();
-			let Some(Action::Push(push)) = sent.borrow_mut().take() else {
+			let Some(vcs::Action::Git(Action::Push(push))) = sent.borrow_mut().take() else {
 				panic!("no push");
 			};
 			(shown.is_some(), push.hooks)
@@ -3185,7 +3208,7 @@ mod tests {
 		assert_eq!(other.variant(), ButtonVariant::Danger);
 		// with nothing to lose there is nothing to ask
 		assert!(ask(true, 0).is_none());
-		assert!(matches!(main.action, Action::ForcePush(shown) if shown == overwrite));
+		assert!(matches!(main.action.git(), Some(Action::ForcePush(shown)) if *shown == overwrite));
 	}
 
 	#[test]

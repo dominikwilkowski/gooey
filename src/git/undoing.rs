@@ -1,8 +1,8 @@
 use {
 	super::{
-		AtStake, Done, Failure, FetchFrom, Field, FileDiff, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit, LineId,
-		MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, News, Overwrite, OwnCommits, PartialError, Past,
-		PatternFile, Place, PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch,
+		AtStake, Done, Failure, FetchFrom, Field, FileDiff, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit,
+		LineId, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, Overwrite, OwnCommits, PartialError, Past,
+		PatternFile, PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch,
 		SignOff, Solution, StagedPath, Stash, StashedFile, Undoable, Unreadable, Upto, Warnings, branches::OnDisk,
 		signing::ConfigFile,
 	},
@@ -14,7 +14,6 @@ use {
 	std::{
 		collections::{BTreeMap, BTreeSet},
 		ffi::{OsStr, OsString},
-		fmt::{self, Display, Formatter},
 		fs::File,
 		io::ErrorKind,
 		iter,
@@ -28,7 +27,7 @@ use {
 };
 
 /// one change of a repository that the app makes
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
 	Stage(Vec<PathBuf>),
 	/// a file that git doesn't track, which must still be what the diff showed when git gets to it
@@ -188,10 +187,11 @@ impl Undoable {
 		let expired = journal.expired().unwrap_or_default();
 		let mut entries = journal.ids().unwrap_or_default();
 		entries.retain(|id| !expired.contains(id));
-		let newest = entries.first().and_then(|newest| journal.read(*newest).ok());
+		let newest = entries.first().map(|newest| journal.read(*newest));
 		// the journal keeps a title as it was typed, and a button or a menu shows it as the activity log would
-		let title = newest.map(|newest| Entry::shown(newest.name()).to_string());
-		Self { entries, title: title.unwrap_or_default() }
+		let title =
+			newest.map(|newest| newest.map_or_else(|_| String::new(), |newest| Entry::shown(newest.name()).to_string()));
+		Self { entries, title }
 	}
 }
 
@@ -2301,7 +2301,7 @@ mod tests {
 		assert_eq!(repository.undoable(), Undoable::default());
 		sandbox.apply(&folder, Action::Switch(OsString::from("other"))).expect("switched");
 		let switched = repository.undoable();
-		assert_eq!(switched.title, "Check out other");
+		assert_eq!(switched.title.as_deref(), Some("Check out other"));
 		assert_eq!(switched.entries.len(), 1);
 		// the app ended before this one did, and it may have done nothing
 		let before = smol::block_on(repository.head()).expect("read");
@@ -2309,7 +2309,7 @@ mod tests {
 			repository.journal().begin(Kind::Switched, String::from("Switch to main"), before).expect("written");
 		assert_eq!(
 			repository.undoable(),
-			Undoable { entries: vec![cut_short.id, switched.entries[0]], title: String::from("Switch to main") }
+			Undoable { entries: vec![cut_short.id, switched.entries[0]], title: Some(String::from("Switch to main")) }
 		);
 	}
 
@@ -2409,7 +2409,7 @@ mod tests {
 		let commit = Action::Commit(subject, SignOff::No, Hooks::Run);
 		sandbox.apply(&folder, commit).expect("committed");
 		sandbox.died_before(&folder, "Switch to token=HUNTER3");
-		assert_eq!(sandbox.open(&folder).undoable().title, "Switch to token=[removed]");
+		assert_eq!(sandbox.open(&folder).undoable().title.as_deref(), Some("Switch to token=[removed]"));
 		let said = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(
 			said.map(|done| done.to_string()).as_deref(),
@@ -2440,7 +2440,7 @@ mod tests {
 			Ok(Done::NothingLeft {
 				title: String::from("Stage b"),
 				has_happened: false,
-				next: Undoable { entries: vec![next], title: String::from("Stage a") },
+				next: Undoable { entries: vec![next], title: Some(String::from("Stage a")) },
 			})
 		);
 		assert_eq!(
@@ -2554,13 +2554,14 @@ mod tests {
 		fs::write(folder.join("env"), "secret\n").expect("written");
 		let repository = sandbox.open(&folder);
 		let shown = repository.undoable();
-		assert!(shown.title.starts_with("Pull"), "{shown:?}");
+		assert!(shown.title.as_ref().is_some_and(|title| title.starts_with("Pull")), "{shown:?}");
 		let done = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(sandbox.snapshot(&folder), committed, "{done:?}");
 		// the commit is named before it goes, and by its own number the same press as on the card takes it back
 		let next = repository.undoable();
-		assert_eq!(next.title, "Commit \u{201c}mine\u{201d}");
-		assert_eq!(sandbox.apply(&folder, Action::Undo(next.entries.first().copied())), Ok(Done::Undone(next.title)));
+		let title = next.title.expect("a title");
+		assert_eq!(title, "Commit \u{201c}mine\u{201d}");
+		assert_eq!(sandbox.apply(&folder, Action::Undo(next.entries.first().copied())), Ok(Done::Undone(title)));
 	}
 
 	#[test]
@@ -2684,7 +2685,7 @@ mod tests {
 		let shown = "Commit \u{201c}see https://me:[removed]@example.com/x\u{201d}";
 		// the undo notes keep what i typed, and the button, the menu and the list show the mark
 		assert_eq!(sandbox.undoable(&folder), Ok(Some(title.clone())));
-		assert_eq!(repository.undoable().title, shown);
+		assert_eq!(repository.undoable().title.as_deref(), Some(shown));
 		let past = repository.past().expect("readable");
 		assert_eq!(past[0].title, shown);
 		assert!(!format!("{past:?}").contains("HUNTER2"), "{past:?}");
@@ -4277,7 +4278,7 @@ mod tests {
 			fs::write(folder.join("file"), b"mine\n").expect("written");
 			let done = sandbox.apply(&folder, with_stash(check_out, true));
 			assert_eq!(done, Ok(Done::Quietly), "{said}");
-			assert_eq!(sandbox.open(&folder).undoable().title, format!("Check out {}", &head[..8]), "{said}");
+			assert_eq!(sandbox.open(&folder).undoable().title, Some(format!("Check out {}", &head[..8])), "{said}");
 		}
 	}
 

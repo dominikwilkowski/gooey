@@ -49,7 +49,7 @@ impl ChangesPage {
 		let words = Samples::name(&action);
 		DebugWindow::in_repository(cx, |session, _, cx| {
 			let ends = end.map(|end| (after, end));
-			session.update(cx, |session, cx| session.pretend(&action, ends, cx));
+			session.update(cx, |session, cx| session.pretend(action, ends, cx));
 		});
 		DebugWindow::say(format!("Fired {words}"), cx);
 	}

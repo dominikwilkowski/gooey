@@ -11,15 +11,12 @@ use {
 		signatures::Signatures,
 	},
 	crate::{
-		activities::Activities,
+		activities::{Activities, Stops},
 		command::Runner,
-		git::{
-			self, Action, Allowed, Committer, Consequences, Described, Done, InProgress, Operation, PushTo, Reach,
-			Repository, Resolved, Stopped, Undoable,
-		},
+		git::{self, Action, Allowed, Committer, InProgress, Operation, PushTo, Repository, Resolved, Stopped},
 		jj::{self, HeldBack, Saved},
 		settings::{Settings, SettingsFile},
-		vcs::{self, Failure, FileStatus, References, Status, Tool},
+		vcs::{self, Consequences, Described, Done, Failure, FileStatus, Reach, References, Status, Tool, Undoable},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -79,15 +76,16 @@ pub struct Activity {
 	moves_head: bool,
 	/// whether a push that asks nothing can go somewhere else because of it
 	moves_push: bool,
+	stops: Stops,
 	/// how it went, and nothing while it waits or runs
 	pub result: Option<Result<Done, Failure>>,
 }
 
 impl Activity {
-	fn new(ticket: u64, action: &Action, references: &References, undoing: &str) -> Self {
+	fn new(ticket: u64, action: &vcs::Action, references: &References, undoing: &str) -> Self {
 		let Described { reach, words, what } = action.described(references, undoing);
-		let Consequences { switches_to, moves_head, moves_push, .. } = action.consequences();
-		Self { ticket, reach, words, what, switches_to, moves_head, moves_push, result: None }
+		let Consequences { switches_to, moves_head, moves_push, stops, .. } = action.consequences();
+		Self { ticket, reach, words, what, switches_to, moves_head, moves_push, stops, result: None }
 	}
 
 	/// what the line about its failure begins with, which is its name
@@ -193,11 +191,11 @@ impl Activity {
 }
 
 /// what the card at the bottom of the window says about a change that was made
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Report {
 	pub words: String,
-	/// the number under which the button of the card takes the change back
-	pub undo: Option<u64>,
+	/// what the button of the card starts to take the change back
+	pub undo: Option<vcs::Action>,
 }
 
 impl Report {
@@ -227,7 +225,7 @@ impl Report {
 			Done::NothingLeft { next, .. } => next.entries.first(),
 			_ => made.first(),
 		};
-		Some(Self { words, undo: undo.copied() })
+		Some(Self { words, undo: undo.map(|entry| Action::Undo(Some(*entry)).into()) })
 	}
 }
 
@@ -345,7 +343,7 @@ impl EventEmitter<NowWaits> for Session {}
 /// a change in the queue, by its number, with what git answers to the question that comes before it
 /// the answer never comes where a question to me takes the place of the change
 /// a change of mine holds the session until its end was told, because its window can close before
-type Waiting = (u64, Action, Receiver<Result<(), Failure>>, Option<Entity<Session>>);
+type Waiting = (u64, vcs::Action, Receiver<Result<(), Failure>>, Option<Entity<Session>>);
 
 impl Session {
 	/// how long a change that has ended stays in the list
@@ -358,9 +356,7 @@ impl Session {
 		let (waiting, asked) = channel::unbounded();
 		let (stop, stopped) = channel::bounded(1);
 		// each change has its own line
-		if let Some(git) = repository.git() {
-			Self::work(git.told_elsewhere(), asked, stopped, cx);
-		}
+		Self::work(repository.told_elsewhere(), asked, stopped, cx);
 		let details = repository.for_details();
 		let mut session = Self {
 			signatures: Signatures::new(details.clone(), cx),
@@ -411,7 +407,7 @@ impl Session {
 
 	/// runs the changes one after the other, in the order they were asked for, away from the window
 	/// a change of mine is finished even when its window closes, and so are the ones that wait behind it
-	fn work(repository: Repository, asked: Receiver<Waiting>, stopped: Receiver<()>, cx: &mut Context<Self>) {
+	fn work(repository: vcs::Repository, asked: Receiver<Waiting>, stopped: Receiver<()>, cx: &mut Context<Self>) {
 		let working = cx.spawn(async move |this, cx| {
 			while let Ok((ticket, action, answer, _kept)) = asked.recv().await {
 				// a stop that came when nothing was running is not meant for this change
@@ -471,7 +467,7 @@ impl Session {
 				});
 				let undoable = || {
 					let repository = repository.clone();
-					cx.background_spawn(async move { repository.undoable() })
+					cx.background_spawn(async move { repository.undoable().await })
 				};
 				let before = undoable().await;
 				let newest = before.entries.first().copied();
@@ -564,10 +560,10 @@ impl Session {
 	}
 
 	/// asks for a change of the repository and gives back the number under which its end is announced
-	pub fn act(&mut self, action: Action, cx: &mut Context<Self>) -> u64 {
+	pub fn act(&mut self, action: impl Into<vcs::Action>, cx: &mut Context<Self>) -> u64 {
 		let (answer, answered) = channel::bounded(1);
 		answer.try_send(Ok(())).ok();
-		self.queue(action, answered, cx)
+		self.queue(action.into(), answered, cx)
 	}
 
 	/// fetches without a word from every remote that needs no click of mine for it, unless the last such fetch
@@ -635,13 +631,13 @@ impl Session {
 	pub fn undoing(&self) -> Option<&str> {
 		match self.is_busy() {
 			true => Some(""),
-			false => (!self.undoable.entries.is_empty()).then_some(&self.undoable.title),
+			false => self.undoable.title.as_deref(),
 		}
 	}
 
 	/// lists a change from the moment it was asked for, also while git is asked something first or while it waits
 	/// behind another one, and gives it its number
-	fn announce(&mut self, action: &Action, cx: &mut Context<Self>) -> u64 {
+	fn announce(&mut self, action: &vcs::Action, cx: &mut Context<Self>) -> u64 {
 		self.tickets += 1;
 		let ticket = self.tickets;
 		let nothing = References::default();
@@ -661,12 +657,13 @@ impl Session {
 
 	/// gives a change its place behind the ones before it, also while git is asked something about it, or what is
 	/// asked for meanwhile would run first
-	fn queue(&mut self, action: Action, answer: Receiver<Result<(), Failure>>, cx: &mut Context<Self>) -> u64 {
+	fn queue(&mut self, action: vcs::Action, answer: Receiver<Result<(), Failure>>, cx: &mut Context<Self>) -> u64 {
 		let ticket = self.announce(&action, cx);
-		// nothing would ever give it its turn
-		if self.repository.git().is_none() {
-			self.call_off(ticket, Failure::OnlyInGit, cx);
-			self.report_failure(Failure::OnlyInGit, cx);
+		// an answer at once, for which the repository is not even read anew
+		if action.tool() != self.repository.tool() {
+			let refusal = Failure::OnlyIn(action.tool());
+			self.call_off(ticket, refusal.clone(), cx);
+			self.report_failure(refusal, cx);
 			return ticket;
 		}
 		// a fetch that nobody asked for keeps nothing waiting, and is made another time
@@ -758,7 +755,7 @@ impl Session {
 		let asked = this.update(cx, |session, cx| {
 			let git = session.repository.git().cloned();
 			if git.is_none() {
-				session.report_failure(Failure::OnlyInGit, cx);
+				session.report_failure(Failure::OnlyIn(Tool::Git), cx);
 			}
 			git
 		});
@@ -826,10 +823,15 @@ impl Session {
 
 	/// asks for a change, and before one that moves the files, while something is not committed, asks first whether
 	/// that is put aside
-	/// git is asked for it at this moment, because a file can have been changed since the last refresh
-	pub fn begin(this: &WeakEntity<Self>, action: Action, window: &mut Window, cx: &mut App) {
+	/// git is asked for it at this moment, because a file can have been changed since the last refresh, while jj keeps
+	/// every edit in a change and has nothing to put aside
+	pub fn begin(this: &WeakEntity<Self>, action: impl Into<vcs::Action>, window: &mut Window, cx: &mut App) {
+		let action = match action.into() {
+			vcs::Action::Git(action) => action,
+			action @ vcs::Action::Jj(_) => return Self::acting(this)(action, cx),
+		};
 		let (answer, answered) = channel::bounded(1);
-		let queued = action.clone();
+		let queued = vcs::Action::from(action.clone());
 		let queued = this.update(cx, |session, cx| {
 			let ticket = session.queue(queued, answered, cx);
 			let queued = session.open_activity(ticket);
@@ -863,7 +865,7 @@ impl Session {
 	}
 
 	/// what a yes in a dialog does once nothing is left to ask
-	pub(super) fn acting(this: &WeakEntity<Self>) -> impl Fn(Action, &mut App) + use<> {
+	pub(super) fn acting(this: &WeakEntity<Self>) -> impl Fn(vcs::Action, &mut App) + use<> {
 		let this = this.clone();
 		move |action, cx| {
 			this.update(cx, |session, cx| session.act(action, cx)).ok();
@@ -880,7 +882,7 @@ impl Session {
 	) {
 		let act = Self::acting(this);
 		match question {
-			None => act(action, cx),
+			None => act(action.into(), cx),
 			Some(question) => question.ask(this, window, cx, move |answer, _, cx| act(answer.action, cx)),
 		}
 	}
@@ -942,9 +944,11 @@ impl Session {
 		let question = question.among(references.ok().flatten().unwrap_or_default());
 		let (session, this) = (this, this.clone());
 		question.ask(session, window, cx, move |answer, window, cx| match answer {
-			Answer { action: Action::Push(push), forces: true, .. } => Self::ask_to_overwrite(&this, push, window, cx),
-			Answer { action: Action::Rebase(onto, _), .. } => Self::rebase(&this, onto, window, cx),
-			Answer { action: Action::Reset { to, keeps_changes, .. }, .. } => {
+			Answer { action: vcs::Action::Git(Action::Push(push)), forces: true, .. } => {
+				Self::ask_to_overwrite(&this, push, window, cx)
+			}
+			Answer { action: vcs::Action::Git(Action::Rebase(onto, _)), .. } => Self::rebase(&this, onto, window, cx),
+			Answer { action: vcs::Action::Git(Action::Reset { to, keeps_changes, .. }), .. } => {
 				Self::reset(&this, to, keeps_changes, window, cx)
 			}
 			answer => Self::begin(&this, answer.action, window, cx),
@@ -998,11 +1002,19 @@ impl Session {
 		status
 	}
 
-	/// calls a change off: the one that runs is stopped, and one that still waits never starts
+	/// whether there is still something to call off, which a change that is never stopped has only while it waits
+	pub fn can_cancel(&self, activity: &Activity) -> bool {
+		activity.result.is_none() && (activity.stops != Stops::Never || self.runs_since(activity.ticket).is_none())
+	}
+
+	/// calls a change off: the one that runs is stopped, unless half of it would be worse than all of it, and one that
+	/// still waits never starts
 	pub fn cancel_activity(&mut self, ticket: u64, cx: &mut Context<Self>) {
 		let running = self.running.as_ref();
 		if running.is_some_and(|running| running.ticket == ticket) {
-			self.stop();
+			if self.open_activity(ticket).is_none_or(|activity| activity.stops != Stops::Never) {
+				self.stop();
+			}
 		} else {
 			let activity = self.open_activity(ticket);
 			let moves_push = activity.is_some_and(|activity| activity.moves_push);
@@ -1303,7 +1315,7 @@ pub use tests::Opened;
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Activities, Activity, Deleted, Finished, Refreshed, Refused, Report, Session},
+		super::{Activities, Activity, Deleted, Finished, Refreshed, Refused, Report, Session, Stops},
 		crate::{
 			command::{Effect, Invocation},
 			git::{
@@ -1313,7 +1325,7 @@ mod tests {
 			},
 			jj::{HeldBack, Saved},
 			sandbox::Sandbox,
-			vcs::{self, Failure, FileState, Head, LineKind, Place, References, Tool},
+			vcs::{self, Failure, FileState, Head, LineKind, Place, References, Tool, Undoable},
 		},
 		gpui::{AppContext, Empty, Entity, TestAppContext},
 		gpui_component::{Root, WindowExt},
@@ -1385,8 +1397,8 @@ mod tests {
 				let ticket = self.act(action);
 				self.cx.run_until_parked();
 				let ended = self.ended.borrow().iter().find(|ended| ended.ticket == ticket).map(|ended| ended.result.clone());
-				assert_eq!(ended, Some(Err(Failure::OnlyInGit)), "{words}");
-				assert_eq!(self.report(), Some(Err(Failure::OnlyInGit)), "{words}");
+				assert_eq!(ended, Some(Err(Failure::OnlyIn(Tool::Git))), "{words}");
+				assert_eq!(self.report(), Some(Err(Failure::OnlyIn(Tool::Git))), "{words}");
 			}
 			assert_eq!(sandbox.entries().len(), commands);
 		}
@@ -1866,6 +1878,36 @@ mod tests {
 		assert_eq!(sandbox.text(&folder, &names), "main\nnext");
 		let ended = opened.ended.borrow();
 		assert_eq!(ended.iter().filter(|ended| ended.ticket == behind).count(), 1);
+	}
+
+	#[test]
+	fn cancel_activity_test_change_that_never_stops_goes_on() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("never stops", &[("file", b"1\n")]);
+		fs::write(folder.join("file"), "2\n").expect("written");
+		sandbox.git(&folder, &["add", "file"]);
+		let (began, goes_on) = (sandbox.root().join("began"), sandbox.root().join("goes on"));
+		let waits = format!("touch '{}'\n{}", began.display(), Sandbox::waits_for(&goes_on));
+		Sandbox::with_hook(&folder, "pre-commit", &waits);
+		let mut opened = Opened::new(&sandbox, &folder);
+		let commit = || Action::Commit(String::from("mine"), SignOff::No, Hooks::Run);
+		let [runs, waits] = [commit(), Opened::branch("behind")].map(|action| opened.act(action));
+		opened.session.update(&mut opened.cx, |session, _| {
+			session.activity.iter_mut().for_each(|activity| activity.stops = Stops::Never);
+		});
+		opened.until(|_| began.exists());
+		opened.session.update(&mut opened.cx, |session, cx| {
+			let can_cancel = session.activity.iter().map(|activity| session.can_cancel(activity));
+			assert_eq!(can_cancel.collect::<Vec<_>>(), [false, true]);
+			for ticket in [runs, waits] {
+				session.cancel_activity(ticket, cx);
+			}
+		});
+		// only the one that still waited is called off
+		assert_eq!(opened.result(waits), Err(Failure::Stopped));
+		fs::write(&goes_on, "").expect("written");
+		assert!(matches!(opened.result(runs), Ok(Done::Committed(_))));
+		assert_eq!(sandbox.text(&folder, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]), "main");
 	}
 
 	#[test]
@@ -2768,9 +2810,16 @@ mod tests {
 		}
 	}
 
+	impl Report {
+		/// what the button of a card starts for the newest change
+		fn undo_of(undoable: &Undoable) -> Option<vcs::Action> {
+			undoable.entries.first().map(|entry| Action::Undo(Some(*entry)).into())
+		}
+	}
+
 	impl Activity {
 		fn of(action: &Action, references: &References) -> Self {
-			Self::new(1, action, references, "")
+			Self::new(1, &action.clone().into(), references, "")
 		}
 
 		fn ended(action: &Action, result: Result<Done, Failure>) -> Self {
@@ -2798,7 +2847,7 @@ mod tests {
 		}
 
 		/// a change from the moment it is asked for to its end
-		fn done(session: &Entity<Self>, action: Action, cx: &mut TestAppContext) {
+		fn done(session: &Entity<Self>, action: impl Into<vcs::Action>, cx: &mut TestAppContext) {
 			let ticket = session.update(cx, |session, cx| session.act(action, cx));
 			Self::until(session, cx, |session| {
 				let mut activity = session.activity.iter();
@@ -3011,7 +3060,7 @@ mod tests {
 		let session = Session::of(&sandbox, &folder, &mut app);
 		Session::done(&session, resolve(), &mut app);
 		session.read_with(&app, |session, _| {
-			let undo = session.undoable.entries.first().copied();
+			let undo = Report::undo_of(&session.undoable);
 			assert!(undo.is_some());
 			let words = String::from("Resolved file");
 			assert_eq!(session.report, Some(Ok(Report { words, undo })));
@@ -3039,12 +3088,13 @@ mod tests {
 		let mut acts = |action: Action, words: Option<&str>| {
 			Session::done(&session, action, &mut app);
 			let (report, undoable) = session.read_with(&app, |session, _| (session.report.clone(), session.undoable.clone()));
-			let undo = undoable.entries.first().copied();
-			assert!(undo > newest, "{words:?}");
-			newest = undo;
+			let entry = undoable.entries.first().copied();
+			assert!(entry > newest, "{words:?}");
+			newest = entry;
+			let undo = Report::undo_of(&undoable);
 			let words = words.map(String::from);
 			assert_eq!(report, words.map(|words| Ok(Report { words, undo })));
-			assert_eq!(sandbox.undoable(&folder), Ok(Some(undoable.title)));
+			assert_eq!(sandbox.undoable(&folder), Ok(undoable.title));
 		};
 		acts(create("made", false), Some("Created branch made"));
 		let (from, to) = (word("made"), word("named"));
@@ -3127,19 +3177,18 @@ mod tests {
 		let start = sandbox.snapshot(&folder);
 		let mut app = TestAppContext::single();
 		let session = Session::of(&sandbox, &folder, &mut app);
-		let mut reported = |action: Action| {
+		let mut reported = |action: vcs::Action| {
 			Session::done(&session, action, &mut app);
 			let report = session.read_with(&app, |session, _| session.report.clone());
 			report.expect("a card").expect("it goes through")
 		};
-		let done = reported(Action::Switch(OsString::from("other")));
+		let done = reported(Action::Switch(OsString::from("other")).into());
 		// what was done, and what git wrote over on the way
 		assert_eq!(
 			done.words,
 			"Checked out other. Git overwrote \u{201c}env\u{201d}, whose content wasn't in any commit. Undo brings the old content back"
 		);
-		assert!(done.undo.is_some(), "an undo button");
-		let undone = reported(Action::Undo(done.undo));
+		let undone = reported(done.undo.expect("an undo button"));
 		assert_eq!(undone.words, "Undone: Check out other");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
@@ -3154,19 +3203,18 @@ mod tests {
 		sandbox.died_before(&folder, "Check out main");
 		let mut app = TestAppContext::single();
 		let session = Session::of(&sandbox, &folder, &mut app);
-		let mut undone = |only: Option<u64>| {
-			Session::done(&session, Action::Undo(only), &mut app);
+		let mut undone = |undo: vcs::Action| {
+			Session::done(&session, undo, &mut app);
 			let report = session.read_with(&app, |session, _| session.report.clone());
 			report.expect("a card").expect("no refusal")
 		};
-		let card = undone(None);
+		let card = undone(Action::Undo(None).into());
 		assert_eq!(
 			card.words,
 			"\u{201c}Check out main\u{201d} never happened. Undo now takes back \u{201c}Check out other\u{201d}"
 		);
 		assert_eq!(sandbox.snapshot(&folder), switched);
-		assert!(card.undo.is_some());
-		assert_eq!(undone(card.undo).words, "Undone: Check out other");
+		assert_eq!(undone(card.undo.expect("an undo button")).words, "Undone: Check out other");
 		assert_eq!(sandbox.snapshot(&folder), start);
 	}
 
@@ -3181,7 +3229,7 @@ mod tests {
 		let picked = diff.lines(&[(LineKind::Added, b"c")]);
 		Session::done(&session, Action::StageLines(diff, picked), &mut app);
 		session.read_with(&app, |session, _| {
-			let undo = session.undoable.entries.first().copied();
+			let undo = Report::undo_of(&session.undoable);
 			assert!(undo.is_some());
 			let words = Done::Widened.to_string();
 			assert_eq!(session.report, Some(Ok(Report { words, undo })));
@@ -3206,9 +3254,8 @@ mod tests {
 			Session::done(&session, switch, &mut app);
 			session.read_with(&app, |session, _| {
 				let report = session.report.clone().expect("a card").expect("a switch");
-				let newest = session.undoable.entries.first().copied();
-				assert_eq!(session.undoable.title, format!("Check out {branch}"));
-				assert_eq!(report.undo, newest);
+				assert_eq!(session.undoable.title, Some(format!("Check out {branch}")));
+				assert_eq!(report.undo, Report::undo_of(&session.undoable));
 				(report.words, report.undo.expect("a button"))
 			})
 		};
@@ -3218,10 +3265,10 @@ mod tests {
 		let (words, alone) = report("main", false);
 		assert_eq!(words, "Checked out main");
 		let stashes = || sandbox.text(&folder, &["stash", "list", "--format=%gs"]);
-		Session::done(&session, Action::Undo(Some(alone)), &mut app);
+		Session::done(&session, alone, &mut app);
 		assert_eq!(stashes(), "On other: aside");
 		Session::done(&session, Action::Undo(None), &mut app);
-		Session::done(&session, Action::Undo(Some(along)), &mut app);
+		Session::done(&session, along, &mut app);
 		assert_eq!(sandbox.snapshot(&folder), start);
 		assert_eq!(stashes(), "");
 	}
@@ -3240,10 +3287,10 @@ mod tests {
 			let aside = Action::WithStash { message: String::from("aside"), reapplies: false, then: Box::new(then) };
 			Session::done(&session, aside, &mut app);
 			session.read_with(&app, |session, _| {
-				let undo = session.undoable.entries.first().copied();
+				let undo = Report::undo_of(&session.undoable);
 				let words = String::from("Stashed");
 				assert_eq!(session.report, Some(Ok(Report { words, undo })));
-				assert_eq!(session.undoable.title, "Stash");
+				assert_eq!(session.undoable.title.as_deref(), Some("Stash"));
 			});
 		}
 		// the line of the pull is about the remote, which had nothing new
@@ -3494,7 +3541,7 @@ mod tests {
 			Session::quick_push(&session, window, cx);
 		});
 		opened.cx.run_until_parked();
-		assert_eq!(opened.report(), Some(Err(Failure::OnlyInGit)));
+		assert_eq!(opened.report(), Some(Err(Failure::OnlyIn(Tool::Git))));
 		assert!(!opened.session.read_with(&opened.cx, |session, _| session.is_busy()));
 		assert_eq!(sandbox.entries().len(), commands);
 	}

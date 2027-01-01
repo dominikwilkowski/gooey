@@ -5,7 +5,7 @@ use {
 	},
 	crate::{
 		git::Action,
-		vcs::{Commit, Tool},
+		vcs::{self, Commit, Tool},
 	},
 	gpui::{App, ClipboardItem, Entity, WeakEntity, Window},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -32,7 +32,7 @@ pub enum CommitMenu {
 #[derive(Debug)]
 pub enum Chosen {
 	Copy(String),
-	Act(Action),
+	Act(vcs::Action),
 	/// nothing changes before the dialog was answered
 	Ask(Box<Question>),
 	/// asks before some branches of mine go
@@ -100,7 +100,7 @@ impl CommitMenu {
 			Self::CopyChange => Chosen::Copy(Self::change(commit).unwrap_or_default()),
 			Self::CopyHash => Chosen::Copy(commit.hash.clone()),
 			Self::CopyInfo => Chosen::Copy(Self::info(commit, zone)),
-			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash))),
+			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash)).into()),
 			Self::Reset => Chosen::Ask(Box::new(Question::reset(&commit.hash))),
 			Self::Revert => Chosen::Ask(Box::new(Question::revert(&commit.hash))),
 			Self::CherryPick => Chosen::Ask(Box::new(Question::cherry_pick(&commit.hash))),
@@ -161,7 +161,7 @@ mod tests {
 			git::{Action, Done},
 			sandbox::Sandbox,
 			ui::question::Field,
-			vcs::{ChangeId, Commit, Revision, Tool},
+			vcs::{self, ChangeId, Commit, Revision, Tool},
 		},
 		jiff::tz::TimeZone,
 		std::{ffi::OsString, os::unix::ffi::OsStringExt},
@@ -241,7 +241,7 @@ mod tests {
 		assert!(matches!(chosen(CommitMenu::CopyHash), Chosen::Copy(text) if text == commit.hash && text.len() == 64));
 		assert!(matches!(
 			chosen(CommitMenu::CheckOut),
-			Chosen::Act(Action::CheckOut(hash)) if hash == commit.hash.as_str()
+			Chosen::Act(vcs::Action::Git(Action::CheckOut(hash))) if hash == commit.hash.as_str()
 		));
 		// none of these may change anything before its dialog was answered
 		for entry in
@@ -250,7 +250,7 @@ mod tests {
 			let Chosen::Ask(question) = chosen(entry) else {
 				panic!("{entry:?} asks nothing");
 			};
-			let hash = match &question.action {
+			let hash = match question.action.git().expect("an action of git") {
 				Action::Revert(hash, _) => hash,
 				Action::Reset { to, .. } => {
 					assert_eq!(question.fields, [(Field::Revision, commit.hash.clone())]);
@@ -322,7 +322,7 @@ mod tests {
 		assert!(sandbox.run(impostor.expect("names")).succeeded());
 		let shown = smol::block_on(sandbox.open(&folder).details(oldest.hash.as_ref()));
 		assert_eq!(shown.expect("details").hash, oldest.hash);
-		let Chosen::Act(action) = CommitMenu::CheckOut.chosen(oldest, &TimeZone::UTC) else {
+		let Chosen::Act(vcs::Action::Git(action)) = CommitMenu::CheckOut.chosen(oldest, &TimeZone::UTC) else {
 			panic!("a check out asks nothing");
 		};
 		let checked_out = sandbox.apply(&folder, action);
