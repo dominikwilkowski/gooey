@@ -9,11 +9,11 @@ use {
 	},
 	crate::{
 		git::{
-			Action, AtStake, Change, Commit, FetchFrom, FileDiff, FileState, FileStatus, GitError, Head, Hooks, Lands,
-			LineId, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits, Place, PullFrom, PushTo, References, Repository,
-			Rewrite, SigningFailure, Stash, StashedFile, Status, Upto,
+			Action, AtStake, FetchFrom, GitError, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits,
+			PullFrom, PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
 		settings::{Hooked, SettingsFile, Ticks},
+		vcs::{Change, Commit, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
 	gpui::{
 		App, AppContext, BorrowAppContext, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Text,
@@ -1543,9 +1543,8 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, Change, Conflict, Done, FileDiff, FileState, FileStatus, GitError, Head, Hooks, Lands, LastCommit,
-				LineId, NewBranch, Overwrite, Place, PullFrom, PushTo, References, Rewrite, Risk, Side, SignOff, Stash,
-				StashedFile, Status, Upto,
+				Action, Done, GitError, Hooks, Lands, LastCommit, NewBranch, Overwrite, PullFrom, PushTo, Rewrite, Risk, Side,
+				SignOff, Stash, StashedFile, Upto,
 			},
 			sandbox::Sandbox,
 			settings::{Hooked, Settings, SettingsFile, Ticks},
@@ -1553,6 +1552,7 @@ mod tests {
 				file_row::{FileRow, Meant},
 				session::Session,
 			},
+			vcs::{Change, Conflict, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 		},
 		gpui::{AppContext, Empty, Modifiers, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, WindowExt, button::ButtonVariant},

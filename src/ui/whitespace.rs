@@ -1,6 +1,6 @@
 use {
 	super::diff_row::DiffRow,
-	crate::git::{Hunk, Line, LineKind},
+	crate::vcs::{Hunk, Line, LineKind},
 	gpui::{App, AvailableSpace, Hsla, IntoElement, SharedString, TextLayout, Window, canvas, div, prelude::*},
 	std::collections::{BTreeMap, HashSet},
 };
@@ -265,9 +265,9 @@ mod tests {
 	use {
 		super::{Signs, Whitespace},
 		crate::{
-			git::{Body, FileDiff},
 			sandbox::Random,
 			ui::diff_row::DiffRow,
+			vcs::{Body, FileDiff},
 		},
 		std::time::{Duration, Instant},
 	};

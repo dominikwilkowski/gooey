@@ -5,7 +5,7 @@ use {
 		file_tree::{FileTree, Picked, Unlisted},
 		session::Session,
 	},
-	crate::git::Commit,
+	crate::vcs::Commit,
 	gpui::{
 		App, AppContext, Bounds, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
 		Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,

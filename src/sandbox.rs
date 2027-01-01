@@ -1,8 +1,9 @@
 use {
 	crate::{
 		command::{ActivityLog, Effect, Entry, Invocation, Outcome, Runner},
-		git::{Action, Body, Done, FileDiff, FileState, GitError, LineId, LineKind, Repository, Side},
+		git::{Action, Done, GitError, Repository, Side},
 		undo::{Journal, JournalError},
+		vcs::{Body, FileDiff, FileState, LineId, LineKind},
 	},
 	smol::{Timer, future},
 	std::{

@@ -23,7 +23,10 @@ use {
 		text_pane::TextPane,
 		working_copy::WorkingCopy,
 	},
-	crate::git::{Body, Change, Commit, Details, FileDiff, GitError, LineKind, Person, StashedFile},
+	crate::{
+		git::{GitError, StashedFile},
+		vcs::{Body, Change, Commit, Details, FileDiff, LineKind, Person},
+	},
 	gpui::{
 		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FontWeight, HitboxBehavior, Hsla,
 		IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
@@ -1191,9 +1194,9 @@ mod tests {
 		},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Body, Change, Details, FileDiff, Person},
 			sandbox::Sandbox,
 			ui::{diff_row::DiffRow, history::History, image_heading::ImageHeading, session::Session, stashes::Stashes},
+			vcs::{Body, Change, Details, FileDiff, Person},
 		},
 		gpui::{
 			App, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,

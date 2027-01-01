@@ -4,7 +4,7 @@ use {
 		trees::{More, Tree, TreeLine},
 	},
 	crate::{
-		git::{Action, Head, MergeCommit, References},
+		git::{Action, MergeCommit},
 		settings::Ticks,
 		ui::{
 			AddRemote, CreateNewTag, DeleteBranches, Merge, OpenInTerminal, PublishTag, QuickMerge, QuickRebase, Rebase,
@@ -17,6 +17,7 @@ use {
 			sidebar::{BranchKind, BranchRow, Mark},
 			working_copy::Picked,
 		},
+		vcs::{Head, References},
 	},
 	gpui::{
 		App, Bounds, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Modifiers, Pixels, Point, ScrollStrategy,
@@ -549,8 +550,7 @@ pub(super) mod tests {
 		super::{BranchList, Line, MainWindow, Picked, Section},
 		crate::{
 			git::{
-				self, Action, GitError, Hooks, InProgress, MergeCommit, NewBranch, NewWorktree, Place, PushTo, Risk, SignOff,
-				TreeBranch,
+				Action, GitError, Hooks, InProgress, MergeCommit, NewBranch, NewWorktree, PushTo, Risk, SignOff, TreeBranch,
 			},
 			sandbox::Sandbox,
 			settings::SettingsFile,
@@ -565,6 +565,7 @@ pub(super) mod tests {
 				working_copy::WorkingCopy,
 				worktree_sheet::WorktreeSheet,
 			},
+			vcs::{self, Place},
 		},
 		gpui::{
 			App, AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -2619,7 +2620,7 @@ pub(super) mod tests {
 		shown.click("Branches other", Modifiers::none());
 		let hash = sandbox.text(&folder, &["rev-parse", "other"]);
 		let subject = sandbox.text(&folder, &["log", "-1", "--format=%s", "other"]);
-		let name = format!("{} {subject}", git::Commit::short(&hash));
+		let name = format!("{} {subject}", vcs::Commit::short(&hash));
 		// the commit is taken hold of and stays in the list, where nothing takes it
 		let place = shown.place("commit 0");
 		shown.cx.simulate_event(MouseDownEvent {

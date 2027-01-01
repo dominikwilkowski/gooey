@@ -21,11 +21,9 @@ use {
 		stashes::Stashes,
 	},
 	crate::{
-		git::{
-			Action, Body, Change, Conflict, FileDiff, FileState, FileStatus, GitError, Head, LineId, LineKind, NewPattern,
-			PatternFile, Resolved, Side, Status,
-		},
+		git::{Action, GitError, NewPattern, PatternFile, Resolved, Side},
 		settings::FileView,
+		vcs::{Body, Change, Conflict, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status},
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
@@ -1486,7 +1484,7 @@ mod tests {
 	use {
 		super::{ChangedImage, Picked, Resolving, Shown, ShownImage, WorkingCopy},
 		crate::{
-			git::{Action, Body, Done, FileDiff, GitError, LineId, PushTo, Side},
+			git::{Action, Done, GitError, PushTo, Side},
 			sandbox::Sandbox,
 			settings::FileView,
 			ui::{
@@ -1496,6 +1494,7 @@ mod tests {
 				session::{Finished, Loaded, Opened, Refreshed, Session},
 				syntax::Shade,
 			},
+			vcs::{Body, FileDiff, LineId},
 		},
 		gpui::{
 			AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,

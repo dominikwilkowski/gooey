@@ -11,8 +11,9 @@ use {
 		session::{Finished, Refreshed, Session},
 	},
 	crate::{
-		git::{Action, GitError, Head, Hooks, LastCommit, Operation, Repository, SignOff},
+		git::{Action, GitError, Hooks, LastCommit, Operation, Repository, SignOff},
 		settings::{Hooked, SettingsFile},
+		vcs::Head,
 	},
 	gpui::{
 		App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, ParentElement, Pixels, Render,

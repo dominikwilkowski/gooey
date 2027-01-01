@@ -6,7 +6,7 @@ use {
 		sidebar::{BranchKind, BranchRow, Mark},
 		stashes::DraggedStash,
 	},
-	crate::git::Commit,
+	crate::vcs::Commit,
 	gpui::{
 		App, Context, Div, DragMoveEvent, Global, IntoElement, ParentElement, Pixels, Point, Render, SharedString, Styled,
 		WeakEntity, Window, canvas, div, prelude::*, px, rgb, white,
@@ -258,12 +258,13 @@ mod tests {
 	use {
 		super::{Dragged, Target},
 		crate::{
-			git::{Action, Commit, References, Waiting},
+			git::Action,
 			sandbox::Sandbox,
 			ui::{
 				question::{Field, Question},
 				sidebar::{BranchKind, BranchRow, Mark},
 			},
+			vcs::{Commit, References, Waiting},
 		},
 		std::ffi::{OsStr, OsString},
 	};

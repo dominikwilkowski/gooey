@@ -1,6 +1,9 @@
 use {
 	super::Gooey,
-	crate::git::{Action, Branch, Commit, Head, References, Waiting},
+	crate::{
+		git::Action,
+		vcs::{Branch, Commit, Head, References, Waiting},
+	},
 	gpui::{FontWeight, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px, rgb, white},
 	gpui_component::{Icon, Sizable, h_flex},
 	gpui_kit_assets::IconName,
@@ -265,10 +268,7 @@ impl BranchRow {
 mod tests {
 	use {
 		super::{BranchKind, BranchRow, Mark},
-		crate::{
-			git::{Action, Waiting},
-			sandbox::Sandbox,
-		},
+		crate::{git::Action, sandbox::Sandbox, vcs::Waiting},
 		std::{
 			ffi::{OsStr, OsString},
 			path::Path,

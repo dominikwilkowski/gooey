@@ -1,7 +1,7 @@
 use {
 	super::{DebugWindow, Picker, samples::Samples},
 	crate::{
-		git::{Branch, Change, Commit, Conflict, FileState, NamedGraph, NoLines, References, Waiting},
+		git::NoLines,
 		ui::{
 			Gooey,
 			assets::Assets,
@@ -22,6 +22,7 @@ use {
 			sideways::Sideways,
 			sticky::StickyHeading,
 		},
+		vcs::{Branch, Change, Commit, Conflict, FileState, NamedGraph, References, Waiting},
 	},
 	gpui::{
 		App, AppContext, AssetSource, Context, Div, Entity, Hsla, IntoElement, ParentElement, PathPromptOptions, Render,

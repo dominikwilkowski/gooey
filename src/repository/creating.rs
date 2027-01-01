@@ -98,9 +98,10 @@ mod tests {
 		super::{CreateError, NewRepository},
 		crate::{
 			command::{Effect, RunError},
-			git::{GitError, Head, Repository},
+			git::{GitError, Repository},
 			repository::{Folder, Unusable},
 			sandbox::Sandbox,
+			vcs::Head,
 		},
 		std::{
 			ffi::OsString,

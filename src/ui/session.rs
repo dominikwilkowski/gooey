@@ -12,10 +12,11 @@ use {
 	},
 	crate::{
 		git::{
-			Action, Allowed, Commit, Committer, Done, FileDiff, FileStatus, GitError, InProgress, MergeCommit, NewWorktree,
-			Operation, PushTo, References, Repository, Resolved, Status, Stopped, TreeBranch, Undoable,
+			Action, Allowed, Committer, Done, GitError, InProgress, MergeCommit, NewWorktree, Operation, PushTo, Repository,
+			Resolved, Stopped, TreeBranch, Undoable,
 		},
 		settings::{Settings, SettingsFile},
+		vcs::{Commit, FileDiff, FileStatus, References, Status},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -1536,11 +1537,12 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, AtStake, Done, FetchFrom, GitError, Hooks, Lands, LineKind, MergeCommit, NewBranch, NewPattern, NewTag,
-				NewWorktree, OwnCommits, PatternFile, Pick, Place, PullFrom, PushTo, References, Remote, Repository, Risk,
-				SharedBranch, Side, SignOff, Solution, Stopped, TreeBranch, Upto,
+				Action, AtStake, Done, FetchFrom, GitError, Hooks, Lands, MergeCommit, NewBranch, NewPattern, NewTag,
+				NewWorktree, OwnCommits, PatternFile, Pick, PullFrom, PushTo, Remote, Repository, Risk, SharedBranch, Side,
+				SignOff, Solution, Stopped, TreeBranch, Upto,
 			},
 			sandbox::Sandbox,
+			vcs::{LineKind, Place, References},
 		},
 		gpui::{AppContext, Empty, Entity, TestAppContext},
 		gpui_component::{Root, WindowExt},

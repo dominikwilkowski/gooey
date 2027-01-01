@@ -5,7 +5,10 @@ use {
 		diff_row::DiffRow,
 		syntax::{Shades, Shading},
 	},
-	crate::git::{Body, FileDiff, LineKind, Repository, Version, VersionContent},
+	crate::{
+		git::Repository,
+		vcs::{Body, FileDiff, LineKind, Version, VersionContent},
+	},
 	gpui::{Context, HighlightStyle, SharedString, StyledText, Task, combine_highlights},
 	gpui_component::Theme,
 	std::{
@@ -284,13 +287,14 @@ mod tests {
 	use {
 		super::{ColoredRows, DiffShading, DiffedFile},
 		crate::{
-			git::{LineKind, Side},
+			git::Side,
 			sandbox::{Random, Sandbox},
 			ui::{
 				Gooey,
 				diff_row::DiffRow,
 				syntax::{Shade, Shades, Shading},
 			},
+			vcs::LineKind,
 		},
 		gpui::{HighlightStyle, SharedString, TestAppContext},
 		gpui_component::ActiveTheme,

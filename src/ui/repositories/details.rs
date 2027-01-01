@@ -1,8 +1,9 @@
 use {
 	crate::{
 		command::Runner,
-		git::{Allowed, GitError, Repository, Status, Waiting},
+		git::{Allowed, GitError, Repository},
 		ui::sidebar::Mark,
+		vcs::{Status, Waiting},
 	},
 	std::{path::PathBuf, sync::Arc},
 };

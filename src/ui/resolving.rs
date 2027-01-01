@@ -7,7 +7,10 @@ use {
 		message_images::MessageImages,
 		session::{Refreshed, Session},
 	},
-	crate::git::{Action, Conflicted, FileState, GitError, Half, NoLines, Repository, Sides, Solution, VersionContent},
+	crate::{
+		git::{Action, Conflicted, GitError, Half, NoLines, Repository, Sides, Solution},
+		vcs::{FileState, VersionContent},
+	},
 	gpui::{
 		App, AppContext, Context, Entity, ImageFormat, IntoElement, ParentElement, Pixels, Render, RenderImage, Styled,
 		Subscription, SvgRenderer, Task, Text, Window, div,

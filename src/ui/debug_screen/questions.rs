@@ -1,7 +1,7 @@
 use {
 	super::{DebugWindow, samples::Samples},
 	crate::{
-		git::{Action, Head, References, Rewrite, Risk},
+		git::{Action, Rewrite, Risk},
 		ui::{
 			Gooey,
 			clearing::Old,
@@ -9,6 +9,7 @@ use {
 			question::{Answer, Question},
 			remote_questions::RemoteTask,
 		},
+		vcs::{Head, References},
 	},
 	gpui::{AnyElement, App, Div, IntoElement, ParentElement, Window, div},
 };

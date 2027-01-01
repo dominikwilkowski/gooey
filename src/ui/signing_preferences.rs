@@ -812,7 +812,7 @@ mod tests {
 	use {
 		super::SigningPreferences,
 		crate::{
-			git::{AllowedSigners, GitError, GpgKey, Setting, Setup, Signature, Signing, SigningKey, SignsWith, Switch},
+			git::{AllowedSigners, GitError, GpgKey, Setting, Setup, Signing, SigningKey, SignsWith, Switch},
 			sandbox::Sandbox,
 			ui::{
 				Gooey,
@@ -821,6 +821,7 @@ mod tests {
 				preferences::Preferences,
 				repository_settings::RepositorySettings,
 			},
+			vcs::Signature,
 		},
 		gpui::{Background, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size},
 		gpui_component::{ActiveTheme, WindowExt},

@@ -8,7 +8,10 @@ use {
 		session::Session,
 		sidebar::{BranchKind, BranchRow, Mark},
 	},
-	crate::git::{Action, FetchFrom, References},
+	crate::{
+		git::{Action, FetchFrom},
+		vcs::References,
+	},
 	gpui::{Context, WeakEntity, Window, px},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
 	std::ffi::{OsStr, OsString},

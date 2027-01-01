@@ -203,8 +203,8 @@ mod tests {
 	use {
 		super::{Applied, LineId, PartialError, Take},
 		crate::{
-			git::{Body, FileDiff, Hunk, LineKind},
 			sandbox::{Random, Sandbox},
+			vcs::{Body, FileDiff, Hunk, LineKind},
 		},
 		std::{collections::BTreeSet, fs},
 	};

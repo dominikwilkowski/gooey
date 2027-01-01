@@ -5,7 +5,7 @@ use {
 		sideways::Sideways,
 		whitespace::{Signs, Whitespace},
 	},
-	crate::git::{Body, Commit, FileDiff, Hunk, LineId, LineKind},
+	crate::vcs::{Body, Commit, FileDiff, Hunk, LineId, LineKind},
 	gpui::{Div, Hsla, ParentElement, Role, SharedString, Stateful, Styled, StyledText, div, prelude::*, px, rgb, white},
 	gpui_component::{Theme, h_flex},
 	std::ops::Range,
@@ -327,9 +327,10 @@ mod tests {
 	use {
 		super::{super::whitespace::Signs, DiffRow},
 		crate::{
-			git::{Body, FileDiff, LineKind, Side},
+			git::Side,
 			sandbox::Sandbox,
 			ui::{Gooey, syntax::Shade},
+			vcs::{Body, FileDiff, LineKind},
 		},
 		gpui::{SharedString, TestAppContext, rgb, white},
 		gpui_component::{ActiveTheme, Theme, ThemeMode},

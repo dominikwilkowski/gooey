@@ -79,7 +79,7 @@ impl Graph {
 mod tests {
 	use {
 		super::{Graph, GraphRow, Segment},
-		crate::{git::Commit, sandbox::Random},
+		crate::{sandbox::Random, vcs::Commit},
 		std::collections::BTreeSet,
 	};
 

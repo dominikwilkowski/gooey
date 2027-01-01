@@ -5,7 +5,10 @@ use {
 		off::Off,
 		session::{Refreshed, Session},
 	},
-	crate::git::{Action, Commit, GitError, Repository, Submodule, SubmoduleState, Worktree},
+	crate::{
+		git::{Action, GitError, Repository, Submodule, SubmoduleState, Worktree},
+		vcs::Commit,
+	},
 	gpui::{AppContext, Context, Entity, WeakEntity},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
 	gpui_kit_assets::IconName,

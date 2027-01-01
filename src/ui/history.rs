@@ -11,8 +11,9 @@ use {
 		session::{Activity, Refreshed, Session},
 	},
 	crate::{
-		git::{Commit, GitError, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
+		git::{GitError, Repository},
 		query::Query,
+		vcs::{Commit, Head, NamedGraph, NamedRow, References, Search, Waiting},
 	},
 	gpui::{
 		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
@@ -1072,9 +1073,10 @@ mod tests {
 		super::{Badge, BadgeKind, Badges, Changeset, Gooey, History, Kind, Pages, Refreshed, Scope, Seen, Session, When},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Allowed, Commit, GitError, Head, Search},
+			git::{Allowed, GitError},
 			sandbox::{Random, Sandbox},
 			ui::signatures::Signatures,
+			vcs::{Commit, Head, Search},
 		},
 		gpui::{App, AppContext, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, point, px, size},
 		gpui_component::{Root, input::InputEvent},

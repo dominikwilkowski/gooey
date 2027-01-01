@@ -59,8 +59,9 @@ mod tests {
 		super::{Version, VersionContent},
 		crate::{
 			command::Passage,
-			git::{FileDiff, GitError, Side, Versions},
+			git::{FileDiff, GitError, Side},
 			sandbox::Sandbox,
+			vcs::Versions,
 		},
 		std::{
 			ffi::OsStr,

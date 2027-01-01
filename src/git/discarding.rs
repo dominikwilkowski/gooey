@@ -1548,8 +1548,9 @@ mod tests {
 		super::{Glance, Upto},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Done, GitError, LineKind, MergeCommit, Repository, Side, Unreadable},
+			git::{Action, Done, GitError, MergeCommit, Repository, Side, Unreadable},
 			sandbox::{Random, Sandbox},
+			vcs::LineKind,
 		},
 		std::{
 			ffi::OsString,

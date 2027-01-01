@@ -3,8 +3,9 @@ use {
 		question::{Field, Question},
 		session::Session,
 	},
-	crate::git::{
-		Action, Commit, Head, Hooks, MergeCommit, NewTag, OwnCommits, Place, PushTo, References, Repository, Risk,
+	crate::{
+		git::{Action, Hooks, MergeCommit, NewTag, OwnCommits, PushTo, Repository, Risk},
+		vcs::{Commit, Head, Place, References},
 	},
 	gpui::{App, WeakEntity, Window},
 	std::ffi::{OsStr, OsString},
@@ -217,13 +218,14 @@ impl Session {
 mod tests {
 	use {
 		crate::{
-			git::{Action, Done, GitError, MergeCommit, OwnCommits, References, Rewrite, Risk},
+			git::{Action, Done, GitError, MergeCommit, OwnCommits, Rewrite, Risk},
 			sandbox::Sandbox,
 			settings::Ticks,
 			ui::{
 				question::{Field, Question},
 				session::Opened,
 			},
+			vcs::References,
 		},
 		gpui::TestAppContext,
 		std::{

@@ -11,9 +11,9 @@ use {
 		session::{NowWaits, Session},
 		stashes::Listed,
 	},
-	crate::git::{
-		Action, Commit, Conflict, FileStatus, GitError, Head, InProgress, Operation, Rebase, References, Replayed,
-		Repository, Stopped, TerminalCommand,
+	crate::{
+		git::{Action, GitError, InProgress, Operation, Rebase, Replayed, Repository, Stopped, TerminalCommand},
+		vcs::{Commit, Conflict, FileStatus, Head, References},
 	},
 	gpui::{
 		App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Text, WeakEntity, Window, div,
@@ -838,9 +838,10 @@ mod tests {
 		super::{Question, Side, Source, Waits},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Commit, Conflict, Done, InProgress, Pick, Risk},
+			git::{Action, Done, InProgress, Pick, Risk},
 			sandbox::Sandbox,
 			ui::session::Opened,
+			vcs::{Commit, Conflict},
 		},
 		std::{
 			ffi::OsString,

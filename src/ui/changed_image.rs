@@ -6,7 +6,10 @@ use {
 		message_images::{MessageImages, Undrawn},
 		open_menu::ContextMenu,
 	},
-	crate::git::{Body, FileDiff, GitError, Repository, Version, VersionContent, Versions},
+	crate::{
+		git::{GitError, Repository},
+		vcs::{Body, FileDiff, Version, VersionContent, Versions},
+	},
 	gpui::{
 		AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Image, ImageFormat, ParentElement, Pixels, RenderImage,
 		SharedString, Stateful, Styled, SvgRenderer, Window, checkerboard, div, img, prelude::*, px,
@@ -357,11 +360,7 @@ impl ChangedImage {
 mod tests {
 	use {
 		super::{ChangedImage, ImageChange, ImageDifference, ImageHeading, Side, Unseen, View},
-		crate::{
-			command::Passage,
-			git::{FileDiff, Side as DiffSide},
-			sandbox::Sandbox,
-		},
+		crate::{command::Passage, git::Side as DiffSide, sandbox::Sandbox, vcs::FileDiff},
 		gpui::{
 			Bounds, Context, Entity, Image, IntoElement, Modifiers, ParentElement, Pixels, Render, SharedString, Styled,
 			SvgRenderer, TestAppContext, VisualTestContext, Window, div, px,

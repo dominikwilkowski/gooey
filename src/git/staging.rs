@@ -428,11 +428,12 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			git::{
-				Action, Change, Done, FileDiff, FileState, GitError, Hooks, LastCommit, LineKind, MergeCommit, PullFrom,
-				Repository, Rewrite, Side, SignOff,
+				Action, Change, Done, FileDiff, FileState, GitError, Hooks, LastCommit, MergeCommit, PullFrom, Repository,
+				Rewrite, Side, SignOff,
 			},
 			sandbox::{Random, Sandbox},
 			undo::{Journal, Kind, State},
+			vcs::LineKind,
 		},
 		std::{
 			collections::BTreeSet,

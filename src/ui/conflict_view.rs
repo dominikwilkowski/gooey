@@ -10,7 +10,10 @@ use {
 		off::Off,
 		open_menu::{Hinted, OpenMenu},
 	},
-	crate::git::{Commit, Conflict, Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
+	crate::{
+		git::{Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
+		vcs::{Commit, Conflict},
+	},
 	gpui::{
 		AnyElement, App, Context, Div, ElementId, EventEmitter, FontWeight, Hsla, IntoElement, ListAlignment, ListOffset,
 		ListState, ParentElement, Pixels, Render, RenderImage, SharedString, Styled, Text, Window, canvas, div, list,
@@ -1094,9 +1097,10 @@ mod tests {
 	use {
 		super::{ConflictView, Headline, Line, Row, Side, Source, WholeView},
 		crate::{
-			git::{BlamedCommit, Conflict, Conflicted, Credit, Credits, Half, NoLines, Person, Pick, Solution},
+			git::{Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
 			sandbox::{Random, Sandbox},
 			ui::{Gooey, image_heading::ImageHeading, message_images::MessageImages},
+			vcs::{BlamedCommit, Conflict, Person},
 		},
 		gpui::{
 			App, AppContext, Context, Entity, IntoElement, ListOffset, Modifiers, MouseDownEvent, MouseUpEvent,

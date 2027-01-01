@@ -2,14 +2,14 @@ use {
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, RunError},
 		git::{
-			Action, Allowed, AtStake, Change, Commit, Conflict, Done, FetchFrom, FileDiff, FileState, FileStatus, GitError,
-			GoesWithRemote, Head, Hooks, HostName, InProgress, Lands, LastCommit, LineId, LoginFailure, MergeCommit,
-			NamedProgram, NewBranch, NewPattern, NewTag, NewWorktree, News, OfferedKey, Operation, Overwrite, OwnCommits,
-			PatternFile, Place, PullFrom, PushTo, Remote, RemoteBranch, Rewrite, Risk, SharedBranch, SignOff, Stash,
-			StashedFile, Status, Stopped, TreeBranch, Undoable, Unreadable, Upto, Worktree,
+			Action, Allowed, AtStake, Done, FetchFrom, GitError, GoesWithRemote, Hooks, HostName, InProgress, Lands,
+			LastCommit, LoginFailure, MergeCommit, NamedProgram, NewBranch, NewPattern, NewTag, NewWorktree, News,
+			OfferedKey, Operation, Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch,
+			SignOff, Stash, StashedFile, Stopped, TreeBranch, Undoable, Unreadable, Upto, Worktree,
 		},
 		undo::JournalError,
 		update::UpdateError,
+		vcs::{Change, Commit, Conflict, FileDiff, FileState, FileStatus, Head, LineId, Place, RemoteBranch, Status},
 	},
 	std::{
 		collections::BTreeSet,

@@ -1,6 +1,9 @@
 use {
 	super::{file_row::FileRow, question::Question},
-	crate::git::{Action, AtStake, Commit, FileState, FileStatus, Repository, Worktree},
+	crate::{
+		git::{Action, AtStake, Repository, Worktree},
+		vcs::{Commit, FileState, FileStatus},
+	},
 	std::{os::unix::ffi::OsStrExt, path::PathBuf},
 };
 
@@ -133,8 +136,9 @@ mod tests {
 	use {
 		super::Question,
 		crate::{
-			git::{Action, AtStake, Commit, FileState, FileStatus, Worktree},
+			git::{Action, AtStake, Worktree},
 			sandbox::Sandbox,
+			vcs::{Commit, FileState, FileStatus},
 		},
 		std::{
 			ffi::OsString,
@@ -193,7 +197,7 @@ mod tests {
 		};
 		let stake = AtStake {
 			files: vec![
-				file("edited", FileState::Changed { staged: None, unstaged: Some(crate::git::Change::Modified) }),
+				file("edited", FileState::Changed { staged: None, unstaged: Some(crate::vcs::Change::Modified) }),
 				file("two\nlines", FileState::Untracked),
 				file("Capital", FileState::Untracked),
 				file("a letter", FileState::Untracked),

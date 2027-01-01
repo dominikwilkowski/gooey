@@ -2410,12 +2410,12 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation, RunError},
 			git::{
-				FetchFrom, FileState, GitError, Head, Identity, Lands, LineKind, MergeCommit, NewBranch, NewPattern, NewTag,
-				NewWorktree, OwnCommits, PatternFile, PullFrom, PushTo, Repository, Risk, Side, SignOff, Stash, TreeBranch,
-				Upto,
+				FetchFrom, FileState, GitError, Head, Identity, Lands, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree,
+				OwnCommits, PatternFile, PullFrom, PushTo, Repository, Risk, Side, SignOff, Stash, TreeBranch, Upto,
 			},
 			sandbox::{Sandbox, Snapshot},
 			undo::{Journal, JournalError, Kind},
+			vcs::LineKind,
 		},
 		serde_json::Value,
 		smol::future,

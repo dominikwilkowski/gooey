@@ -1,8 +1,9 @@
 use {
 	super::{DebugWindow, samples::Samples},
 	crate::{
-		git::{Action, Done, FetchFrom, GitError, MergeCommit, News, PullFrom, RemoteBranch},
+		git::{Action, Done, FetchFrom, GitError, MergeCommit, News, PullFrom},
 		ui::{Gooey, announcement::Announcement, session::Session},
+		vcs::RemoteBranch,
 	},
 	gpui::{App, Div, ParentElement, Window, div},
 	std::{

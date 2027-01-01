@@ -1,6 +1,9 @@
 use {
 	super::{open_menu::OpenMenu, own_settings::OwnSettingsChanged},
-	crate::git::{GitError, Repository, Signature},
+	crate::{
+		git::{GitError, Repository},
+		vcs::Signature,
+	},
 	gpui::{
 		App, AppContext, Context, Entity, Hsla, IntoElement, ParentElement, Role, SharedString, Styled, Task, div,
 		prelude::*,
@@ -185,9 +188,10 @@ mod tests {
 	use {
 		super::Signatures,
 		crate::{
-			git::{AllowedSigners, Signature},
+			git::AllowedSigners,
 			sandbox::Sandbox,
 			ui::{history::History, own_settings::OwnSettingsChanged, preferences::Preferences},
+			vcs::Signature,
 		},
 		gpui::{Context, Entity, TestAppContext, VisualTestContext},
 		std::{

@@ -7,8 +7,9 @@ use {
 		session::Session,
 	},
 	crate::{
-		git::{Action, NewWorktree, References, Repository, TreeBranch, Worktree},
+		git::{Action, NewWorktree, Repository, TreeBranch, Worktree},
 		repository::Folder,
+		vcs::References,
 	},
 	gpui::{
 		App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,

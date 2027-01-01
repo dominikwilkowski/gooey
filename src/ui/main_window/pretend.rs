@@ -2,9 +2,10 @@ use {
 	super::{Loaded, MainWindow, Section, SidebarRow, ToolbarButton},
 	crate::{
 		command::LogError,
-		git::{GitError, Waiting},
+		git::GitError,
 		settings::SettingsError,
 		ui::{Gooey, repositories::RepositoriesView, sidebar::Mark},
+		vcs::Waiting,
 	},
 	gpui::{AnyElement, App, Context, Entity, IntoElement, Window},
 	gpui_kit_assets::IconName,

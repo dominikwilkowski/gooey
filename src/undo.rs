@@ -1,8 +1,9 @@
 use {
 	crate::{
 		command::Redacted,
-		git::{Field, HostName, HostUse, IndexEntry, PatternFile, Setting, StagedPath, Stop},
+		git::{HostName, HostUse, IndexEntry, PatternFile, Setting, StagedPath, Stop},
 		settings::UndoKept,
+		vcs::Field,
 	},
 	rustix::fs::{OFlags, fsync},
 	serde::{Deserialize, Serialize},

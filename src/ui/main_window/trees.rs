@@ -1,11 +1,11 @@
 use {
 	super::branches::Line,
 	crate::{
-		git::{Head, References},
 		ui::{
 			sidebar::{BranchRow, Mark},
 			tree::{TreeKind, TreeRow},
 		},
+		vcs::{Head, References},
 	},
 	std::{
 		ffi::{OsStr, OsString},

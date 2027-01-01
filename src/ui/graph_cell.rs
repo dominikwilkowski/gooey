@@ -1,6 +1,6 @@
 use {
 	super::open_menu::OpenMenu,
-	crate::git::{GraphRow, NamedRow, Segment},
+	crate::vcs::{GraphRow, NamedRow, Segment},
 	gpui::{
 		App, BorderStyle, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas, div, point,
 		prelude::*, px, quad, relative, size,
@@ -144,7 +144,7 @@ impl GraphCell {
 mod tests {
 	use {
 		super::GraphCell,
-		crate::git::{Commit, GraphRow, NamedGraph, NamedRow, Segment},
+		crate::vcs::{Commit, GraphRow, NamedGraph, NamedRow, Segment},
 		gpui::px,
 	};
 

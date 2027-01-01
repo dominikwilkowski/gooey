@@ -15,7 +15,10 @@ use {
 		sticky::StickyHeading,
 		syntax::{Shades, Shading},
 	},
-	crate::git::{Blame, BlamedCommit, Body, Commit, Content, FileDiff, GitError, Repository},
+	crate::{
+		git::{GitError, Repository},
+		vcs::{Blame, BlamedCommit, Body, Commit, Content, FileDiff},
+	},
 	gpui::{
 		AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
 		HighlightStyle, Hsla, IntoElement, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy,
@@ -979,7 +982,7 @@ mod tests {
 	use {
 		super::{BlameView, Hits, Loaded, Origins, Shown},
 		crate::{
-			git::{Blame, BlamedCommit, BlamedLine, Commit, GitError, Person, Repository},
+			git::{GitError, Repository},
 			sandbox::{Random, Sandbox},
 			ui::{
 				Gooey,
@@ -988,6 +991,7 @@ mod tests {
 				session::Session,
 				syntax::{Shade, Shades},
 			},
+			vcs::{Blame, BlamedCommit, BlamedLine, Commit, Person},
 		},
 		gpui::{
 			AppContext, Bounds, Entity, HighlightStyle, Hsla, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,

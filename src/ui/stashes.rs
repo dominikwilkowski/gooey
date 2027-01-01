@@ -9,8 +9,9 @@ use {
 		session::{Loaded, Refreshed, Session},
 	},
 	crate::{
-		git::{FileState, FileStatus, Repository, Stash, StashedFile},
+		git::{Repository, Stash, StashedFile},
 		query::Query,
+		vcs::{FileState, FileStatus},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, FocusHandle, FontWeight, IntoElement, ParentElement, Pixels, Point, Render, Role,

@@ -500,11 +500,7 @@ impl Bench {
 mod tests {
 	use {
 		super::{Bench, Practice},
-		crate::{
-			git::{GitError, Head},
-			sandbox::Sandbox,
-			ui::image_heading::ImageHeading,
-		},
+		crate::{git::GitError, sandbox::Sandbox, ui::image_heading::ImageHeading, vcs::Head},
 		gpui::ImageFormat,
 		std::{collections::BTreeSet, fs, sync::Arc},
 	};

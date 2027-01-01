@@ -1,8 +1,9 @@
 use {
 	super::tree::{TreeKind, TreeRow},
 	crate::{
-		git::{Action, FileState, FileStatus, NewPattern},
+		git::{Action, NewPattern},
 		settings::FileView,
+		vcs::{FileState, FileStatus},
 	},
 	gpui::SharedString,
 	std::{
@@ -273,9 +274,10 @@ mod tests {
 		super::{FileRow, Meant, Shown},
 		crate::{
 			command::{Effect, Invocation},
-			git::{Action, Change, Conflict, FileState, FileStatus, NewPattern},
+			git::{Action, NewPattern},
 			sandbox::{Random, Sandbox},
 			settings::FileView,
+			vcs::{Change, Conflict, FileState, FileStatus},
 		},
 		std::{
 			collections::{BTreeMap, BTreeSet},

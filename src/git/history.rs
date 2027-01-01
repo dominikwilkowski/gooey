@@ -458,9 +458,10 @@ mod tests {
 		super::{Commit, Search, Waiting},
 		crate::{
 			command::{Effect, Invocation},
-			git::{GitError, Graph, Unreadable},
+			git::{GitError, Unreadable},
 			query::Query,
 			sandbox::{Random, Sandbox},
+			vcs::Graph,
 		},
 		std::{
 			collections::{HashMap, HashSet},

@@ -216,7 +216,7 @@ impl NamedGraph {
 mod tests {
 	use {
 		super::NamedGraph,
-		crate::git::{Branch, Commit, Head, References, RemoteBranch, Segment, Tag, Upstream},
+		crate::vcs::{Branch, Commit, Head, References, RemoteBranch, Segment, Tag, Upstream},
 		std::ffi::OsString,
 	};
 

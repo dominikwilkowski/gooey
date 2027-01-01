@@ -48,14 +48,7 @@ mod watching;
 mod whole_file;
 mod worktrees;
 
-pub(crate) use crate::vcs::Field;
 pub use {
-	crate::vcs::{
-		Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, BranchLine, Change, Commit, Conflict, Content, Details,
-		FileDiff, FileState, FileStatus, Graph, GraphRow, Head, Hunk, Line, LineId, LineKind, Mapping, NamedGraph,
-		NamedRow, PartialError, Person, Place, References, RemoteBranch, Search, Segment, Signature, SignedBy, Status, Tag,
-		Take, Upstream, Version, VersionContent, Versions, Waiting,
-	},
 	branches::{MergeCommit, NewBranch, OwnCommits},
 	committer::{Committer, Origin, SignsWith},
 	conflicts::{InProgress, Operation, Rebase, Replayed, Squashed, Stopped, TerminalCommand},
@@ -94,6 +87,11 @@ use {
 			BinaryError, DownloadError, Effect, Invocation, InvocationError, LogError, Outcome, Redacted, RunError, Runner,
 		},
 		undo::{Entry, JournalError},
+		vcs::{
+			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, Field,
+			FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, PartialError, Person, Place, References,
+			RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take, Upstream, Version, VersionContent, Waiting,
+		},
 	},
 	history::Starts,
 	smol::{fs, future},

@@ -45,9 +45,10 @@ use {
 	},
 	crate::{
 		command::{LogError, Runner},
-		git::{Action, Allowed, FetchFrom, GitError, PullFrom, Repository, Status},
+		git::{Action, Allowed, FetchFrom, GitError, PullFrom, Repository},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
+		vcs::Status,
 	},
 	branches::{BranchList, Line},
 	gpui::{
@@ -1888,8 +1889,8 @@ mod tests {
 		crate::{
 			command::Standing,
 			git::{
-				Action, Allowed, Done, GitError, Head, Hooks, MergeCommit, NamedProgram, NewBranch, PullFrom, PushTo,
-				Repository, SignOff, Signature, Status,
+				Action, Allowed, Done, GitError, Hooks, MergeCommit, NamedProgram, NewBranch, PullFrom, PushTo, Repository,
+				SignOff,
 			},
 			repository::{Folder, Move, Repositories},
 			sandbox::Sandbox,
@@ -1906,6 +1907,7 @@ mod tests {
 				repositories::Wanted,
 				session::{Finished, Refreshed},
 			},
+			vcs::{Head, Signature, Status},
 		},
 		gpui::{
 			AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
