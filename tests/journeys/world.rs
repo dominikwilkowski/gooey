@@ -167,7 +167,8 @@ exec /usr/bin/ssh -F "$config" "$@"
 "#;
 
 	/// what macos keeps every program of a journey from, whatever a click in the app may start: the network, the
-	/// real trash and the real gh, other apps, what is mine on this mac, and every place to write but its own
+	/// real trash, the real gh and the real gpg, which leaves files in the home as soon as it is asked for its keys,
+	/// other apps, what is mine on this mac, and every place to write but its own
 	const LIMITS: &str = r#"
 (version 1)
 (allow default)
@@ -178,6 +179,9 @@ exec /usr/bin/ssh -F "$config" "$@"
 	(literal "/usr/local/bin/gh")
 	(subpath "/opt/homebrew/Cellar/gh")
 	(subpath "/usr/local/Cellar/gh"))
+(deny process-exec file-read*
+	(literal "/opt/homebrew/bin/gpg")
+	(literal "/usr/local/bin/gpg"))
 (deny file-write*)
 (allow file-write* (subpath (param "ROOT")) (subpath "/dev"))
 (deny file-read*
