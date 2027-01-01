@@ -1,5 +1,8 @@
 use {
-	super::{Gooey, open_menu::OpenMenu},
+	super::{
+		Gooey,
+		open_menu::{Hinted, OpenMenu},
+	},
 	gpui::{
 		AnyView, App, ClickEvent, ClipboardItem, Context, ElementId, IntoElement, Length, Point, RenderOnce, SharedString,
 		Styled, Task, Text, Window, anchored, deferred, div, point, prelude::*, px, relative,
@@ -94,8 +97,7 @@ impl RenderOnce for CopyButton {
 			.icon(icon)
 			.custom(Gooey::quiet(cx))
 			.xsmall()
-			.tooltip(self.purpose)
-			.accessibility_label(self.purpose)
+			.named(self.purpose)
 			.debug_selector(|| selector)
 			.on_click(move |_, _, cx| {
 				cx.stop_propagation();
@@ -140,7 +142,7 @@ impl Copied {
 	/// copies the hash and says so at this place, counted from the element that the word is drawn in
 	pub fn copy(&mut self, hash: &str, place: Point<Length>, window: &mut Window, cx: &mut Context<Self>) {
 		cx.write_to_clipboard(ClipboardItem::new_string(String::from(hash)));
-		let word = Tooltip::new("Copied").m_0().build(window, cx);
+		let word = Gooey::tooltip(Tooltip::new("Copied").m_0(), cx).build(window, cx);
 		let fading = cx.spawn(async move |this, cx| {
 			cx.background_executor().timer(Self::LINGERS).await;
 			this

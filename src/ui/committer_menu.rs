@@ -1,7 +1,7 @@
 use {
 	super::{
 		Gooey, ManageIdentities,
-		open_menu::DropdownMenu,
+		open_menu::{DropdownMenu, Hinted},
 		repository_settings::RepositorySettings,
 		session::{Loaded, Session},
 	},
@@ -125,7 +125,7 @@ impl RenderOnce for CommitterMenu {
 			false => button.custom(Gooey::quiet(cx)).xsmall(),
 		};
 		let menu = button
-			.when_some(explained, |button, explained| button.tooltip(explained))
+			.when_some(explained, |button, explained| button.named(explained))
 			.child(
 				h_flex()
 					.min_w_0()

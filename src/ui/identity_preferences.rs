@@ -3,6 +3,7 @@ use {
 		Gooey,
 		committer_menu::CommitterMenu,
 		off::Off,
+		open_menu::Hinted,
 		own_settings::{OwnSettings, OwnSettingsChanged},
 		preferences::Preferences,
 		repository_settings::RepositorySettings,
@@ -296,7 +297,7 @@ impl IdentityPreferences {
 					.icon(IconName::Close)
 					.custom(Gooey::quiet(cx))
 					.xsmall()
-					.tooltip("Remove from the list")
+					.named("Remove from the list")
 					.on_click(cx.listener(move |this, _, _, cx| this.remove(place, cx))),
 			)
 	}

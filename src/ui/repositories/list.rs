@@ -7,7 +7,7 @@ use {
 	crate::ui::{
 		Gooey, SelectNext, SelectPrevious,
 		activity_panel::{ActivityLine, ActivityPanel},
-		open_menu::ContextMenu,
+		open_menu::{ContextMenu, Hinted},
 		row_menu::{Outline, RowMenu},
 	},
 	gpui::{
@@ -262,7 +262,7 @@ impl RepositoriesView {
 			.icon(IconName::FolderPlus)
 			.custom(Gooey::quiet(cx))
 			.small()
-			.tooltip("New Folder")
+			.named("New Folder")
 			.on_click(cx.listener(|this, _, window, cx| this.new_group(None, window, cx)));
 		v_flex()
 			.size_full()

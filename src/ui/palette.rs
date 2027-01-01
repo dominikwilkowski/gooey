@@ -1,7 +1,7 @@
 use {
 	super::Gooey,
-	gpui::{App, Hsla, SharedString, rgb},
-	gpui_component::{ActiveTheme, Theme},
+	gpui::{App, Hsla, SharedString, Styled, rgb, white},
+	gpui_component::{ActiveTheme, Theme, tooltip::Tooltip},
 	std::rc::Rc,
 };
 
@@ -18,7 +18,7 @@ impl Palette {
 	/// what is set apart inside of the content or a sheet: headings of a list, chunks of a diff, code
 	const BLOCK: u32 = 0x282739;
 	const SIDEBAR: u32 = 0x2b2a3e;
-	/// menus, tooltips and buttons
+	/// menus and buttons
 	const MENU: u32 = 0x302f45;
 	/// the line between two things
 	const LINE: u32 = 0x3b3a54;
@@ -125,6 +125,20 @@ impl Gooey {
 		match cx.theme().is_dark() {
 			true => rgb(Palette::SHEET).into(),
 			false => cx.theme().background,
+		}
+	}
+
+	/// a tooltip in the colors of the other look, dark on light and light on dark, which stands out from what it covers
+	/// the one of the component library is as light or dark as a menu, so every tooltip of the app goes through here
+	pub fn tooltip(hint: Tooltip, cx: &App) -> Tooltip {
+		let [ground, words] = Self::tooltip_colors(cx);
+		hint.bg(ground).border_color(ground).text_color(words)
+	}
+
+	fn tooltip_colors(cx: &App) -> [Hsla; 2] {
+		match cx.theme().is_dark() {
+			true => [rgb(Palette::TEXT).into(), rgb(Palette::CONTENT).into()],
+			false => [rgb(Palette::BLOCK).into(), white()],
 		}
 	}
 }
@@ -277,6 +291,24 @@ mod tests {
 				] {
 					let apart = Gooey::contrast(words, ground);
 					assert!(apart >= 4.5, "{mode:?}, {name}: {apart}");
+				}
+			});
+		}
+	}
+
+	#[test]
+	fn tooltip_colors_test_it_stands_out_in_both_looks_and_its_words_can_be_read() {
+		for (mode, is_light) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+			TestAppContext::single().update(|cx| {
+				gpui_component::init(cx);
+				Gooey::apply_theme(cx);
+				Theme::change(mode, None, cx);
+				let [ground, words] = Gooey::tooltip_colors(cx);
+				assert_eq!(ground.l > 0.5, is_light, "{mode:?}");
+				assert!(Gooey::contrast(words, ground) >= 7., "{mode:?}");
+				for below in [cx.theme().background, cx.theme().sidebar, cx.theme().popover] {
+					let apart = Gooey::contrast(ground, below);
+					assert!(apart >= 7., "{mode:?}: {apart}");
 				}
 			});
 		}

@@ -4,6 +4,7 @@ use {
 		copied::CopyButton,
 		key_creation::{Ended, KeyCreation},
 		off::Off,
+		open_menu::Hinted,
 		openssh_choice::OpenSshChoice,
 		own_settings::{OwnSettings, OwnSettingsChanged},
 		preferences::Preferences,
@@ -646,7 +647,7 @@ impl SigningPreferences {
 					.icon(IconName::Close)
 					.custom(Gooey::quiet(cx))
 					.xsmall()
-					.tooltip("Remove from the list")
+					.named("Remove from the list")
 					.on_click(cx.listener(move |this, _, _, cx| {
 						let Some(listed) = this.listed() else {
 							return;
@@ -732,7 +733,7 @@ impl SigningPreferences {
 			.label("Add My Own")
 			.small()
 			.off(self.my_own().is_none())
-			.tooltip("Adds your email with your signing key")
+			.hinted("Adds your email with your signing key")
 			.on_click(cx.listener(|this, _, _, cx| this.add_my_own(cx)));
 		let other = Button::new("add-signer").debug_selector(|| String::from("add-signer")).label("Add…").small().on_click(
 			cx.listener(|this, _, window, cx| {

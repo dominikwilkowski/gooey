@@ -1527,6 +1527,19 @@ mod tests {
 	}
 
 	#[gpui::test]
+	fn named_test_button_without_words_says_what_it_does_under_the_pointer(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.repository("project");
+		let shown = Shown::new(&sandbox, sandbox.runner(), &[&folder], cx);
+		let button = shown.cx.debug_bounds("new folder").expect("a button").center();
+		assert_eq!(shown.cx.debug_bounds("hint New Folder"), None);
+		shown.cx.simulate_mouse_move(button, None, Modifiers::none());
+		shown.cx.executor().advance_clock(Duration::from_secs(1));
+		shown.cx.run_until_parked();
+		assert!(shown.cx.debug_bounds("hint New Folder").is_some());
+	}
+
+	#[gpui::test]
 	fn row_test_folder_is_lit_only_while_it_would_take_the_repository_that_is_held_over_it(cx: &mut TestAppContext) {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.repository("project");

@@ -1,9 +1,10 @@
 use {
+	super::Gooey,
 	gpui::{
 		Anchor, AnyElement, AnyView, App, Bounds, BoxShadow, Context, DismissEvent, Div, Element, ElementId, Empty, Entity,
-		Focusable, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-		MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Subscription, Window,
-		anchored, black, deferred, div, point, prelude::*, px,
+		Focusable, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, Interactivity,
+		IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString,
+		Subscription, Window, anchored, black, deferred, div, point, prelude::*, px,
 	},
 	gpui_base::{POPUP_PRIORITY, layer_priority},
 	gpui_component::{ActiveTheme, Selectable, button::Button, menu::PopupMenu, tooltip::Tooltip},
@@ -104,10 +105,44 @@ impl OpenMenu {
 							.text_ellipsis()
 							.child(words.clone())
 					});
-					hint.build(window, cx)
+					Gooey::tooltip(hint, cx).build(window, cx)
 				}
 			}
 		}
+	}
+}
+
+/// what a button says under the pointer, which looks like every other hint of the app
+/// the `tooltip` of the component library has the colors of a menu and no way to give it others
+pub trait Hinted: Sized {
+	/// says more about a button that has a name
+	fn hinted(self, words: impl Into<SharedString>) -> Self;
+	/// says what a button without words does, which is its name for who can't see it
+	fn named(self, words: impl Into<SharedString>) -> Self;
+}
+
+/// a button of the component library takes a description for who can't see it only through the trait that it lacks
+struct Described(Button);
+
+impl InteractiveElement for Described {
+	fn interactivity(&mut self) -> &mut Interactivity {
+		self.0.interactivity()
+	}
+}
+
+impl StatefulInteractiveElement for Described {}
+
+impl Hinted for Button {
+	fn hinted(mut self, words: impl Into<SharedString>) -> Self {
+		let words = words.into();
+		self.interactivity().tooltip(OpenMenu::hint(words.clone()));
+		Described(self).aria_description(words).0
+	}
+
+	fn named(mut self, words: impl Into<SharedString>) -> Self {
+		let words = words.into();
+		self.interactivity().tooltip(OpenMenu::hint(words.clone()));
+		self.accessibility_label(words)
 	}
 }
 

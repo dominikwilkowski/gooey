@@ -6,7 +6,7 @@ use {
 		file_row::FileRow,
 		history::When,
 		off::Off,
-		open_menu::OpenMenu,
+		open_menu::{Hinted, OpenMenu},
 		question::Question,
 		session::{NowWaits, Session},
 		stashes::Listed,
@@ -648,7 +648,7 @@ impl<'app> Waits<'app> {
 						.px_1()
 						.ml(px(-4.))
 						.font_weight(FontWeight::MEDIUM)
-						.tooltip("Show how to continue or abort")
+						.hinted("Show how to continue or abort")
 						.debug_selector(|| String::from("waits"))
 						// the way back to the panel from the changes of a file
 						.on_click(move |_, _, cx| shows.update(cx, |_, cx| cx.emit(NowWaits))),

@@ -15,7 +15,7 @@ use {
 			history::{Badge, BadgeKind},
 			main_window::MainWindow,
 			off::Off,
-			open_menu::{ContextMenu, DropdownMenu, OpenMenu},
+			open_menu::{ContextMenu, DropdownMenu, Hinted, OpenMenu},
 			repositories::RepositoriesView,
 			row_menu::{Outline, RowMenu},
 			sidebar::Mark,
@@ -133,7 +133,7 @@ impl Controls {
 			)
 			.child(DebugWindow::section("Radios", "", cx).child(radios))
 			.child(DebugWindow::section("Tooltips", "Point at them.", cx).child(
-				DebugWindow::wrapped().child(DebugWindow::button("Short", |_, _| {}).tooltip("A few words")).child(
+				DebugWindow::wrapped().child(DebugWindow::button("Short", |_, _| {}).hinted("A few words")).child(
 					div().id("long-hint").px_2().border_1().rounded_md().border_color(cx.theme().border).child("Long").tooltip(
 						OpenMenu::hint("a very long hint that needs more than one line because it has so much to say. ".repeat(9)),
 					),

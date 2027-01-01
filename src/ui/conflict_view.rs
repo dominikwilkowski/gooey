@@ -8,7 +8,7 @@ use {
 		file_row::FileRow,
 		history::When,
 		off::Off,
-		open_menu::OpenMenu,
+		open_menu::{Hinted, OpenMenu},
 	},
 	crate::git::{Commit, Conflict, Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
 	gpui::{
@@ -637,7 +637,7 @@ impl ConflictView {
 		let [here, there] = &self.sides;
 		let hint =
 			format!("Keeps the lines of both, first the ones of {} and then the ones of {}", here.in_words, there.in_words);
-		let both = Self::button("both", conflict, "Use Both").tooltip(hint).on_click(cx.listener(move |this, _, _, cx| {
+		let both = Self::button("both", conflict, "Use Both").hinted(hint).on_click(cx.listener(move |this, _, _, cx| {
 			this.pick(conflict, Some(Pick::Both), cx);
 		}));
 		h_flex()
@@ -766,7 +766,7 @@ impl ConflictView {
 			.small()
 			.max_w_full()
 			.debug_selector(move || format!("all {}", column as usize))
-			.tooltip(hint)
+			.hinted(hint)
 			.on_click(cx.listener(move |this, _, _, cx| this.pick_all(column.pick(), cx)));
 		let what = iter::once(side.role).chain(side.detail);
 		let what = what.collect::<Vec<_>>().join(Side::BETWEEN);

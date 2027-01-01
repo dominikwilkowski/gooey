@@ -11,7 +11,7 @@ use {
 			avatars::Avatars,
 			copied::CopyButton,
 			history::{Badge, BadgeKind},
-			open_menu::DropdownMenu,
+			open_menu::{DropdownMenu, Hinted},
 		},
 	},
 	gpui::{
@@ -218,7 +218,7 @@ impl Hosted {
 			.label(format!("Order: {chosen}"))
 			.small()
 			.dropdown_caret(true)
-			.tooltip("Change the order of the repositories")
+			.hinted("Change the order of the repositories")
 			.dropdown_menu(move |menu, _, _| {
 				HostedOrder::ALL.into_iter().fold(menu, |menu, order| {
 					let this = this.clone();
