@@ -21,6 +21,14 @@ pub struct BlamedCommit {
 }
 
 impl BlamedCommit {
+	/// the first line of its message, where jj also says that one is missing
+	pub fn words(&self) -> String {
+		match &self.revision {
+			Some(revision) => revision.change.described(&self.summary),
+			None => self.summary.to_string_lossy().into_owned(),
+		}
+	}
+
 	/// whether this stands for a change that is in no commit yet, which git writes as a hash of zeros
 	pub fn is_uncommitted(&self) -> bool {
 		self.hash.bytes().all(|digit| digit == b'0')

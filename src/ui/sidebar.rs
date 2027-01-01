@@ -2,7 +2,7 @@ use {
 	super::Gooey,
 	crate::{
 		git::Action,
-		vcs::{Branch, Commit, Head, References, Waiting},
+		vcs::{Branch, Commit, Head, Immutable, References, Waiting},
 	},
 	gpui::{FontWeight, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px, rgb, white},
 	gpui_component::{Icon, Sizable, h_flex},
@@ -41,7 +41,7 @@ pub enum Mark {
 	/// so many changes lead from a bookmark of jj to the current one, in quiet words of their own
 	Behind(usize),
 	/// jj refuses to change what this stands for, which the lock at the end of the row says
-	Immutable,
+	Immutable(Immutable),
 	/// a bookmark of jj that was moved here and elsewhere, with the warning sign at the end of the row
 	InConflict,
 }
@@ -59,21 +59,20 @@ impl Mark {
 		let followed = branch.upstream.as_ref().filter(|_| branch.follows.is_some());
 		let default = followed.and_then(|followed| Self::default_at(&followed.name, references));
 		let behind = (branch.behind > 0).then_some(Self::Behind(branch.behind));
-		let of_jj = behind.into_iter().chain(Self::immutable(branch.is_immutable));
+		let of_jj = behind.into_iter().chain(branch.immutable.map(Self::Immutable));
 		let of_jj = of_jj.chain(branch.also_at.as_ref().map(|_| Self::InConflict));
 		head.into_iter().chain(commits).chain(default).chain(of_jj).collect()
 	}
 
-	fn immutable(is_immutable: bool) -> Option<Self> {
-		is_immutable.then_some(Self::Immutable)
-	}
-
-	/// the sign at the end of the row, where a conflict says more than a lock
-	pub fn sign(marks: &[Self]) -> Option<IconName> {
+	/// the sign at the end of the row with what it means, where a conflict says more than a lock
+	pub fn sign(marks: &[Self], trunk: Option<&str>) -> Option<(IconName, String)> {
 		if marks.contains(&Self::InConflict) {
-			return Some(IconName::TriangleAlert);
+			return Some((IconName::TriangleAlert, String::from("Moved here and elsewhere, so it's in conflict")));
 		}
-		marks.contains(&Self::Immutable).then_some(IconName::Lock)
+		marks.iter().find_map(|mark| match mark {
+			Self::Immutable(immutable) => Some((IconName::Lock, immutable.reason(trunk))),
+			_ => None,
+		})
 	}
 
 	/// how far a bookmark is behind, in quiet words
@@ -97,7 +96,7 @@ impl Mark {
 			Self::Commits(waiting, count) => Some((Some(waiting.icon()), count.to_string())),
 			Self::Files(count) | Self::Stashes(count) => Some((None, count.to_string())),
 			Self::Waits => Some((Some(IconName::TriangleAlert), String::new())),
-			Self::Default | Self::Behind(_) | Self::Immutable | Self::InConflict => None,
+			Self::Default | Self::Behind(_) | Self::Immutable(_) | Self::InConflict => None,
 		});
 		let parts = words.enumerate().map(|(index, (icon, words))| {
 			h_flex()
@@ -255,11 +254,11 @@ impl BranchRow {
 		!matches!(self.kind, BranchKind::Server(_) | BranchKind::Commit)
 	}
 
-	pub fn tag(name: &OsStr, is_immutable: bool) -> Self {
+	pub fn tag(name: &OsStr, immutable: Option<Immutable>) -> Self {
 		Self {
 			name: name.to_string_lossy().into_owned(),
 			reference: References::full("refs/tags", name),
-			marks: Vec::from_iter(Mark::immutable(is_immutable)),
+			marks: Vec::from_iter(immutable.map(Mark::Immutable)),
 			kind: BranchKind::Tag(OsString::from(name)),
 		}
 	}
@@ -281,7 +280,7 @@ impl BranchRow {
 			reference: References::full("refs/remotes", &branch.name),
 			marks: Mark::default_at(&branch.name, references)
 				.into_iter()
-				.chain(Mark::immutable(branch.is_immutable))
+				.chain(branch.immutable.map(Mark::Immutable))
 				.collect(),
 			kind: BranchKind::Remote,
 		});
@@ -304,7 +303,7 @@ mod tests {
 		crate::{
 			git::Action,
 			sandbox::Sandbox,
-			vcs::{Branch, References, Waiting},
+			vcs::{Branch, Immutable, References, Waiting},
 		},
 		gpui_kit_assets::IconName,
 		std::{
@@ -324,7 +323,7 @@ mod tests {
 				Mark::Waits => String::from("!"),
 				Mark::Default => String::from("default"),
 				Mark::Behind(count) => format!("{count} behind"),
-				Mark::Immutable => String::from("lock"),
+				Mark::Immutable(_) => String::from("lock"),
 				Mark::InConflict => String::from("conflict"),
 			});
 			format!("{} [{}]", self.name, marks.collect::<Vec<_>>().join("|"))
@@ -467,7 +466,7 @@ mod tests {
 
 	#[test]
 	fn path_test_only_a_version_among_the_tags_gets_a_folder_however_many_numbers_it_has() {
-		let path = |name: &str| BranchRow::tag(OsStr::new(name), false).path();
+		let path = |name: &str| BranchRow::tag(OsStr::new(name), None).path();
 		for (name, expected) in [
 			("v1.2.3", "v1/v1.2.3"),
 			("v10.0", "v10/v10.0"),
@@ -505,33 +504,52 @@ mod tests {
 		}
 		// a branch of that name stands where its slashes put it
 		let branch =
-			BranchRow { kind: BranchKind::Local(OsString::from("v1.2")), ..BranchRow::tag(OsStr::new("v1.2"), false) };
+			BranchRow { kind: BranchKind::Local(OsString::from("v1.2")), ..BranchRow::tag(OsStr::new("v1.2"), None) };
 		assert_eq!(branch.path(), "v1.2");
 	}
 
 	#[test]
 	fn local_test_bookmark_says_how_far_behind_it_is_and_a_conflict_wins_over_the_lock() {
-		let bookmark = |behind, is_immutable, also_at| Branch {
+		let bookmark = |behind, immutable, also_at| Branch {
 			name: "mine".into(),
 			commit: String::new(),
 			upstream: None,
 			follows: None,
 			is_head: false,
-			is_immutable,
+			immutable,
 			also_at,
 			behind,
 		};
 		for (bookmark, drawn, sign) in [
-			(bookmark(0, false, None), "mine []", None),
-			(bookmark(2, false, None), "mine [2 behind]", None),
-			(bookmark(0, true, None), "mine [lock]", Some(IconName::Lock)),
-			(bookmark(1, true, Some(Vec::new())), "mine [1 behind|lock|conflict]", Some(IconName::TriangleAlert)),
+			(bookmark(0, None, None), "mine []", None),
+			(bookmark(2, None, None), "mine [2 behind]", None),
+			(
+				bookmark(0, Some(Immutable::InTrunk), None),
+				"mine [lock]",
+				Some((IconName::Lock, "Already in main, so it's immutable")),
+			),
+			(
+				bookmark(0, Some(Immutable::Theirs), None),
+				"mine [lock]",
+				Some((IconName::Lock, "Someone else's, so it's immutable")),
+			),
+			(
+				bookmark(0, Some(Immutable::BySettings), None),
+				"mine [lock]",
+				Some((IconName::Lock, "Immutable by your jj settings")),
+			),
+			(
+				bookmark(1, Some(Immutable::InTrunk), Some(Vec::new())),
+				"mine [1 behind|lock|conflict]",
+				Some((IconName::TriangleAlert, "Moved here and elsewhere, so it's in conflict")),
+			),
 		] {
 			let references = References { branches: vec![bookmark], ..References::default() };
 			let rows = BranchRow::local(None, &references);
 			assert_eq!(rows.iter().map(BranchRow::drawn).collect::<Vec<_>>(), [drawn]);
-			assert_eq!(Mark::sign(&rows[0].marks), sign, "{drawn}");
+			let found = Mark::sign(&rows[0].marks, Some("main"));
+			assert_eq!(found.as_ref().map(|(sign, words)| (*sign, words.as_str())), sign, "{drawn}");
 		}
-		assert_eq!(BranchRow::tag(OsStr::new("v1"), true).drawn(), "v1 [lock]");
+		assert_eq!(BranchRow::tag(OsStr::new("v1"), Some(Immutable::BySettings)).drawn(), "v1 [lock]");
 	}
 }

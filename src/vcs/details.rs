@@ -1,5 +1,5 @@
 use {
-	super::{Field, Revision},
+	super::{ChangeId, Field, Revision},
 	std::{ffi::OsString, os::unix::ffi::OsStringExt},
 };
 
@@ -19,13 +19,21 @@ impl Person {
 	}
 }
 
+/// a commit that another one was made on
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Parent {
+	pub hash: String,
+	/// its change and the first line of what it says, which only jj tells
+	pub change: Option<(ChangeId, OsString)>,
+}
+
 /// everything about one commit that the history shows beside the list
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
 	pub hash: String,
 	/// empty in a repository of jj, which never names one
 	pub tree: String,
-	pub parents: Vec<String>,
+	pub parents: Vec<Parent>,
 	pub author: Person,
 	pub committer: Person,
 	/// the whole message as git shows it, which can be in any encoding and ends at a zero byte if it holds one

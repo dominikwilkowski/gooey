@@ -11,7 +11,7 @@ use {
 			diff_row::DiffRow,
 			file_row::FileRow,
 			folder_field::FolderField,
-			graph_cell::GraphCell,
+			graph_cell::{GraphCell, Node},
 			history::{Badge, BadgeKind},
 			main_window::MainWindow,
 			off::Off,
@@ -22,7 +22,7 @@ use {
 			sideways::Sideways,
 			sticky::StickyHeading,
 		},
-		vcs::{Branch, Change, Commit, Conflict, Edge, FileState, NamedGraph, References, Waiting},
+		vcs::{Branch, Change, Commit, Conflict, Edge, FileState, Immutable, NamedGraph, References, Tool, Waiting},
 	},
 	gpui::{
 		App, AppContext, AssetSource, Context, Div, Entity, Hsla, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -296,8 +296,10 @@ impl Render for Lists {
 		];
 		let marks = marks.map(|marks| Mark::pill(&marks, theme.background));
 		// what only the bookmarks of jj have, which stands beside the pill
-		let of_jj = [Mark::Behind(2), Mark::Immutable, Mark::InConflict].map(|mark| {
-			let sign = Mark::sign(slice::from_ref(&mark)).map(|sign| Icon::new(sign).size_3p5());
+		let of_jj = [Mark::Behind(2), Mark::Immutable(Immutable::InTrunk), Mark::InConflict].map(|mark| {
+			let sign = Mark::sign(slice::from_ref(&mark), Some("main")).map(|(sign, words)| {
+				div().id(SharedString::from(words.clone())).child(Icon::new(sign).size_3p5()).tooltip(OpenMenu::hint(words))
+			});
 			h_flex().children(Mark::behind(slice::from_ref(&mark), theme.muted_foreground)).children(sign)
 		});
 		let badges = [
@@ -439,7 +441,7 @@ impl Render for Drawings {
 			upstream: None,
 			follows: None,
 			is_head: true,
-			is_immutable: false,
+			immutable: None,
 			also_at: None,
 			behind: 0,
 		};
@@ -456,7 +458,13 @@ impl Render for Drawings {
 				subject: subject.into(),
 				..Default::default()
 			};
-			h_flex().h(px(28.)).gap_2().child(GraphCell::render(graph.row(&commit))).child(format!("Commit {hash}"))
+			let (node, tool) = match hash {
+				"e" => (Node::Current, Tool::Jj),
+				"d" | "h" | "i" => (Node::Immutable, Tool::Jj),
+				_ => (Node::Plain, Tool::Jj),
+			};
+			let cell = GraphCell::render(graph.row(&commit), node, tool, cx);
+			h_flex().h(px(28.)).gap_2().child(cell).child(format!("Commit {hash}"))
 		});
 		let whole = self.whole.iter().map(|view| {
 			div().w_full().h(px(230.)).border_1().border_color(theme.border).overflow_hidden().child(view.clone())
@@ -466,7 +474,7 @@ impl Render for Drawings {
 				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
 			)
 			.child(
-				DebugWindow::section("The Graph", "Hold the pointer over a line for the name of its branch. The list leaves commits out where a line is dashed or ends.", cx)
+				DebugWindow::section("The Graph", "In the signs of jj. Hold the pointer over a line for the name of its bookmark. The list leaves commits out where a line is dashed or ends.", cx)
 					.child(v_flex().children(graph)),
 			)
 			.child(

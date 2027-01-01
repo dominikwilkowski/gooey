@@ -5,7 +5,7 @@ use {
 		file_tree::{FileTree, Picked, Unlisted},
 		session::Session,
 	},
-	crate::vcs::Commit,
+	crate::vcs::{Commit, Tool},
 	gpui::{
 		App, AppContext, Bounds, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
 		Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
@@ -107,11 +107,13 @@ impl BlameWindow {
 	pub fn open(session: &Entity<Session>, commit: Option<String>, path: PathBuf, cx: &mut App) {
 		let folder = session.read(cx).repository.folder();
 		let repository = folder.file_name().unwrap_or_default().to_string_lossy();
+		let tool = session.read(cx).repository.tool();
 		let place = match &commit {
 			Some(commit) => Commit::short(commit),
+			None if tool == Tool::Jj => "Working Copy",
 			None => "Working Tree",
 		};
-		let title = SharedString::from(format!("{repository} \u{2013} Blame ({place})"));
+		let title = SharedString::from(format!("{repository} \u{2013} {} ({place})", tool.blame()));
 		let options = WindowOptions {
 			window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(700.)), cx))),
 			window_min_size: Some(size(px(600.), px(300.))),

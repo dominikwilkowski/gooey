@@ -97,7 +97,7 @@ mod tests {
 
 	impl Sandbox {
 		/// a commit that leaves two sides of one file in conflict, and takes a file from each of them
-		pub(in crate::jj) fn jj_conflict(&self, folder: &Path) -> String {
+		pub fn jj_conflict(&self, folder: &Path) -> String {
 			let file = folder.join("both");
 			fs::write(&file, "start\n").expect("a file");
 			self.jj(folder, &["commit", "--message=base"]);

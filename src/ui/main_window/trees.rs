@@ -69,7 +69,7 @@ impl Tree {
 	const FIRST: usize = 4;
 
 	pub fn all(tool: Tool, head: Option<&Head>, references: &References) -> [Self; 3] {
-		let tags = references.tags.iter().map(|tag| BranchRow::tag(&tag.name, tag.is_immutable));
+		let tags = references.tags.iter().map(|tag| BranchRow::tag(&tag.name, tag.immutable));
 		let mine = match tool {
 			Tool::Git => "Branches",
 			Tool::Jj => "Bookmarks",

@@ -424,7 +424,7 @@ mod tests {
 			]
 		);
 		assert_eq!(
-			BranchRow::tag(OsStr::new("v1"), false).menu(),
+			BranchRow::tag(OsStr::new("v1"), None).menu(),
 			[
 				"Check Out \u{201c}v1\u{201d}",
 				"|",
@@ -527,7 +527,7 @@ mod tests {
 		assert_eq!(joining(&local(vec![Mark::Head])), ["Merge\u{2026}", "Rebase\u{2026}"]);
 		assert_eq!(joining(&local(Vec::new())).len(), 2);
 		assert_eq!(joining(&remote).len(), 2);
-		assert!(joining(&BranchRow::tag(OsStr::new("v1"), false)).is_empty());
+		assert!(joining(&BranchRow::tag(OsStr::new("v1"), None)).is_empty());
 		assert!(joining(&BranchRow::server(OsStr::new("origin"))).is_empty());
 	}
 
@@ -540,7 +540,7 @@ mod tests {
 		sandbox.commit(&folder, "file", "2\n");
 		sandbox.git(&folder, &["branch", "v1"]);
 		let references = smol::block_on(sandbox.open(&folder).references()).expect("references");
-		let row = BranchRow::tag(OsStr::new("v1"), false);
+		let row = BranchRow::tag(OsStr::new("v1"), None);
 		let Some(Chosen::Ask(question)) = BranchMenu::CreateBranch.chosen(&row) else {
 			panic!("a new branch needs a name");
 		};

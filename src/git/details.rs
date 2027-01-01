@@ -1,5 +1,5 @@
 use {
-	super::{Details, Failure, Field, FileDiff, Person, Repository, Unreadable, Warnings},
+	super::{Details, Failure, Field, FileDiff, Parent, Person, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
 	std::{ffi::OsStr, path::Path},
 };
@@ -24,7 +24,8 @@ impl Details {
 		let mut next = || parts.next();
 		let (hash, tree) = (Field::hash(next()?)?, Field::hash(next()?)?);
 		let parents = next()?.split(|byte| *byte == b' ').filter(|parent| !parent.is_empty());
-		let parents = parents.map(Field::hash).collect::<Option<_>>()?;
+		let parents =
+			parents.map(|parent| Some(Parent { hash: Field::hash(parent)?, change: None })).collect::<Option<_>>()?;
 		let mut person = || Some(Person::parse([next()?, next()?, next()?]));
 		let (author, committer) = (person()?, person()?);
 		// git ends what it prints with a line feed of its own
@@ -64,7 +65,7 @@ mod tests {
 		super::Details,
 		crate::{
 			command::{Effect, Invocation},
-			git::{Body, Failure},
+			git::{Body, Failure, Parent},
 			sandbox::{Random, Sandbox},
 		},
 		std::{
@@ -104,7 +105,8 @@ mod tests {
 		let details = sandbox.details(&folder, &hash).expect("details");
 		assert_eq!(details.hash, hash);
 		assert_eq!(details.tree, sandbox.text(&folder, &["rev-parse", "HEAD^{tree}"]));
-		assert_eq!(details.parents, [sandbox.text(&folder, &["rev-parse", "HEAD~1"])]);
+		let parent = sandbox.text(&folder, &["rev-parse", "HEAD~1"]);
+		assert_eq!(details.parents, [Parent { hash: parent, change: None }]);
 		assert_eq!(details.author.name, "A. U. Thor");
 		assert_eq!(details.author.email, "author@example.com");
 		assert_eq!(details.author.when, Some(981_147_906));
@@ -129,7 +131,7 @@ mod tests {
 			sandbox.git(&folder, &["merge", "--quiet", "--no-edit", "other"]);
 			sandbox.git(&folder, &["tag", "--annotate", "--message=a tag with words of its own", "v1"]);
 			let first = sandbox.text(&folder, &["rev-list", "--max-parents=0", "HEAD"]);
-			assert_eq!(sandbox.details(&folder, &first).expect("details").parents, [""; 0]);
+			assert_eq!(sandbox.details(&folder, &first).expect("details").parents, []);
 			// a tag is shown as the commit it points at, not as the tag
 			let merge = sandbox.details(&folder, "v1").expect("details");
 			assert_eq!(merge.hash, sandbox.text(&folder, &["rev-parse", "HEAD"]));

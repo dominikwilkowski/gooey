@@ -3,7 +3,7 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
-		vcs::{Commit, Edge, Failure, Field, Revision, Search, Unreadable, Waiting},
+		vcs::{ChangeId, Commit, Edge, Failure, Field, Immutable, Revision, Search, Unreadable, Waiting},
 	},
 	std::{
 		collections::HashMap,
@@ -22,18 +22,51 @@ pub(super) struct Listed {
 	operation: String,
 }
 
-impl Revision {
-	pub(super) const TEMPLATE: [&'static str; 6] = [
+impl Immutable {
+	/// what the rules say that jj comes with, and my own settings can have others
+	pub(super) const TEMPLATE: &'static str = "if(self.immutable(), if(self.contained_in(\"::trunk()\"), \"trunk\", \
+		 if(self.contained_in(\"::untracked_remote_bookmarks()\"), \"theirs\", \"settings\")), \"-\")";
+
+	pub(super) fn parse(reason: &[u8]) -> Option<Option<Self>> {
+		match reason {
+			b"-" => Some(None),
+			b"trunk" => Some(Some(Self::InTrunk)),
+			b"theirs" => Some(Some(Self::Theirs)),
+			b"settings" => Some(Some(Self::BySettings)),
+			_ => None,
+		}
+	}
+}
+
+impl ChangeId {
+	pub(super) const TEMPLATE: [&'static str; 3] = [
 		"self.change_id()",
 		"self.change_id().shortest().prefix().len()",
 		"if(self.divergent() || self.hidden(), self.change_offset())",
-		"if(self.immutable(), \"+\", \"-\")",
+	];
+
+	pub(super) fn parse([letters, unique, offset]: [&[u8]; 3]) -> Option<Self> {
+		Some(Self {
+			letters: str::from_utf8(letters).ok().filter(|letters| Repository::is_change(letters))?.into(),
+			unique: Field::number(unique)?,
+			offset: Field::number(offset),
+		})
+	}
+}
+
+impl Revision {
+	pub(super) const TEMPLATE: [&'static str; 7] = [
+		ChangeId::TEMPLATE[0],
+		ChangeId::TEMPLATE[1],
+		ChangeId::TEMPLATE[2],
+		Immutable::TEMPLATE,
 		"if(self.empty(), \"+\", \"-\")",
 		"if(self.conflict(), \"+\", \"-\")",
+		"if(self.hidden(), \"+\", \"-\")",
 	];
 
 	pub(super) fn parse(fields: &[&[u8]]) -> Option<Self> {
-		let [change, unique, offset, immutable, empty, conflict] = fields else {
+		let [letters, unique, offset, immutable, empty, conflict, hidden] = fields else {
 			return None;
 		};
 		let is = |flag: &[u8]| match flag {
@@ -42,12 +75,11 @@ impl Revision {
 			_ => None,
 		};
 		Some(Self {
-			change: str::from_utf8(change).ok().filter(|change| Repository::is_change(change))?.into(),
-			unique: Field::number(unique)?,
-			offset: Field::number(offset),
-			is_immutable: is(immutable)?,
+			change: ChangeId::parse([letters, unique, offset])?,
+			immutable: Immutable::parse(immutable)?,
 			is_empty: is(empty)?,
 			is_conflicted: is(conflict)?,
+			is_hidden: is(hidden)?,
 		})
 	}
 }
@@ -157,6 +189,11 @@ impl Repository {
 	/// a part of the commits whose commit id begins with these digits, or whose change id begins with these letters
 	pub async fn beginning_with(&self, id: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let id = id.to_ascii_lowercase();
+		// the one of several versions that a number behind the change names
+		if let Some((change, offset)) = id.split_once('/') {
+			let is_one = Self::is_change(change) && !offset.is_empty() && offset.bytes().all(|digit| digit.is_ascii_digit());
+			return if is_one { self.found(&format!("present({id})"), skip, count).await } else { Ok(Vec::new()) };
+		}
 		if Self::is_change(&id) {
 			let plain = Commit::template("\"\"");
 			match self.rows(&format!("change_id({id})"), &plain, skip, count, false).await {
@@ -361,7 +398,7 @@ mod tests {
 			command::{Effect, Invocation},
 			jj::Repository,
 			sandbox::{Random, Sandbox},
-			vcs::{Commit, Edge, Failure, Search, Waiting},
+			vcs::{Commit, Edge, Failure, Immutable, Search, Waiting},
 		},
 		std::{
 			collections::HashMap,
@@ -375,6 +412,12 @@ mod tests {
 	impl Sandbox {
 		pub fn open_jj(&self, folder: &Path) -> Repository {
 			smol::block_on(Repository::open(folder, self.runner().clone(), &[])).expect("a repository")
+		}
+
+		/// writes the current change in two ways at once, as two computers do
+		pub fn jj_divergent(&self, folder: &Path) {
+			self.jj(folder, &["describe", "--message=here"]);
+			self.jj(folder, &["describe", "--message=there", "--at-operation=@-"]);
 		}
 
 		/// the commits that jj itself draws without being told which, in its order
@@ -452,14 +495,65 @@ mod tests {
 		assert!(one.authored.is_some_and(|authored| authored > 1_700_000_000));
 		assert_eq!(current.edges, [Edge::Direct(one.hash.clone())]);
 		let revision = |commit: &Commit| commit.revision.clone().expect("only jj has one");
-		assert!(!revision(current).is_empty && !revision(current).is_immutable && current.subject.is_empty());
-		assert_eq!((revision(one).change.len(), revision(one).offset), (32, None));
-		assert!((1..=32).contains(&revision(one).unique));
+		assert!(!revision(current).is_empty && revision(current).immutable.is_none() && current.subject.is_empty());
+		let change = revision(one).change;
+		assert_eq!((change.letters.len(), change.offset), (32, None));
+		assert!((1..=32).contains(&change.unique));
 		// the first commit of all is one that git has never heard of
 		assert_eq!((root.hash.as_str(), root.edges.len(), root.authored), (&*"0".repeat(40), 0, None));
-		assert!(revision(root).is_immutable && revision(root).is_empty);
+		assert!(revision(root).immutable == Some(Immutable::InTrunk) && revision(root).is_empty);
 		let entries = sandbox.entries();
 		assert!(!entries.iter().any(|entry| entry.command.starts_with("git") && entry.command.contains(&root.hash)));
+	}
+
+	#[test]
+	fn history_test_lock_says_whose_rule_it_is() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		sandbox.git(&elsewhere, &["checkout", "--quiet", "-b", "theirs"]);
+		sandbox.commit(&elsewhere, "on theirs", "1\n");
+		sandbox.git(&elsewhere, &["push", "--quiet", "origin", "theirs"]);
+		sandbox.jj(&folder, &["git", "fetch"]);
+		sandbox.jj_commit(&folder, "tagged");
+		sandbox.jj(&folder, &["tag", "set", "v1", "--revision=@-"]);
+		sandbox.shows(&folder, "all()");
+		let listed = sandbox.open_jj(&folder).listed();
+		let reason = |revset: &str| {
+			let hash = sandbox.jj_id(&folder, revset);
+			let commit = listed.iter().find(|commit| commit.hash == hash).expect("listed");
+			commit.revision.as_ref().expect("a revision").immutable
+		};
+		assert_eq!(reason("main@origin"), Some(Immutable::InTrunk));
+		assert_eq!(reason("theirs@origin"), Some(Immutable::Theirs));
+		assert_eq!(reason("v1"), Some(Immutable::BySettings));
+		assert_eq!(reason("@"), None);
+	}
+
+	#[test]
+	fn beginning_with_test_number_behind_a_change_names_one_of_its_versions() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("versions");
+		sandbox.jj_commit(&folder, "first");
+		sandbox.jj_divergent(&folder);
+		let repository = sandbox.open_jj(&folder);
+		let of = |id: &str| smol::block_on(repository.beginning_with(id, 0, 100)).expect("an answer");
+		let listed = repository.listed();
+		let versions = listed.iter().filter(|commit| commit.revision.as_ref().is_some_and(|known| known.is_divergent()));
+		let versions = versions.collect::<Vec<_>>();
+		assert_eq!(versions.len(), 2);
+		for version in versions {
+			let change = &version.revision.as_ref().expect("a revision").change;
+			assert_eq!(Commit::hashes(&of(&change.short().to_string())), from_ref(&version.hash));
+			assert_eq!(of(&change.letters).len(), 2);
+		}
+		// one that was replaced is found by its commit, and is no second version
+		let old = sandbox.jj_id(&folder, "@-");
+		sandbox.jj(&folder, &["describe", "@-", "--message=new"]);
+		let [replaced] = &of(&old)[..] else { panic!("one commit") };
+		assert!(replaced.revision.as_ref().is_some_and(|known| known.is_hidden && !known.is_divergent()));
+		for nothing in ["kkkkkkkk/0", "abc/0", "/0", "k/", "k/0 | all()"] {
+			assert_eq!(of(nothing), [], "{nothing:?}");
+		}
 	}
 
 	#[test]
@@ -547,10 +641,11 @@ mod tests {
 		let of = |id: &str| smol::block_on(repository.beginning_with(id, 0, 100)).expect("an answer");
 		let mut shared = false;
 		for commit in &listed[..21] {
-			let change = &commit.revision.as_ref().expect("a revision").change;
+			let change = &commit.revision.as_ref().expect("a revision").change.letters;
 			assert_eq!(Commit::hashes(&of(&commit.hash[..8].to_uppercase())), from_ref(&commit.hash));
 			assert_eq!(Commit::hashes(&of(change)), from_ref(&commit.hash));
-			let begins = |other: &&Commit| other.revision.as_ref().is_some_and(|other| other.change[..1] == change[..1]);
+			let begins =
+				|other: &&Commit| other.revision.as_ref().is_some_and(|other| other.change.letters[..1] == change[..1]);
 			let expected = listed.iter().filter(begins).cloned().collect::<Vec<_>>();
 			shared |= expected.len() > 1;
 			assert_eq!(Commit::hashes(&of(&change[..1])), Commit::hashes(&expected), "{change}");
@@ -634,12 +729,21 @@ mod tests {
 
 	#[test]
 	fn parse_log_test_damaged_and_random_output_never_panics() {
-		let row = "\0abc123\0+def456 -789abc\0Name\0mail\0subject\x001700000000\0kxyz\x002\0\0+\0-\0-";
+		let row = "\0abc123\0+def456 -789abc\0Name\0mail\0subject\x001700000000\0kxyz\x002\0\0trunk\0-\0-\0-";
 		let good = format!("@    {row}\n|\\\n| ~  (elided revisions)\n");
 		let parsed = Commit::parse_log(good.as_bytes()).expect("a commit");
 		assert_eq!(parsed.len(), 1);
 		assert_eq!(parsed[0].edges, [Edge::Direct(String::from("def456")), Edge::Missing]);
-		for (from, to) in [("abc123", "xyz"), ("+def", "def"), ("kxyz", "abcd"), ("\x002\0", "\0\0"), ("-\0-", "-")] {
+		let damages = [
+			("abc123", "xyz"),
+			("+def", "def"),
+			("kxyz", "abcd"),
+			("\x002\0", "\0\0"),
+			("trunk", "+"),
+			("-\0-\0-", "-\0-"),
+			("-\0-\0-", "-\0-\0?"),
+		];
+		for (from, to) in damages {
 			let damaged = row.replacen(from, to, 1);
 			assert_eq!(Commit::parse_log(damaged.as_bytes()), None, "{damaged:?}");
 		}

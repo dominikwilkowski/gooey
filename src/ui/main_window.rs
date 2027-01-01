@@ -47,7 +47,7 @@ use {
 		git::{Action, Allowed, FetchFrom, PullFrom, Repository},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
-		vcs::{self, Failure, Status, Tool},
+		vcs::{self, Failure, References, Status, Tool},
 	},
 	branches::{BranchList, Line},
 	gpui::{
@@ -185,8 +185,8 @@ struct SidebarRow {
 	label: SharedString,
 	icon: IconName,
 	marks: Vec<Mark>,
-	/// what a worktree or a submodule has to say for itself, which its tooltip has in words
-	sign: Option<IconName>,
+	/// what a row has to say for itself, with the words for a hint where the row has none of its own
+	sign: Option<(IconName, Option<String>)>,
 	/// whether a wheel turns in place of the pill, because the branch is on its way to being checked out
 	arrives: bool,
 	selected: bool,
@@ -233,7 +233,10 @@ impl RenderOnce for SidebarRow {
 			.children(Mark::behind(&self.marks, quiet))
 			.children(Mark::pill(&self.marks, around).filter(|_| !self.arrives))
 			.children(Mark::label(&self.marks, quiet).filter(|_| !self.arrives))
-			.children(self.sign.map(|sign| Icon::new(sign).small().flex_none().text_color(quiet)))
+			.children(self.sign.map(|(sign, words)| {
+				let sign = div().id("sign").flex_none().child(Icon::new(sign).small().text_color(quiet));
+				sign.when_some(words, |sign, words| sign.tooltip(OpenMenu::hint(words)))
+			}))
 			.when(self.arrives, |row| {
 				let wheel = Gooey::wheel().small().color(quiet);
 				let name = format!("arrives {}", self.label);
@@ -1634,7 +1637,8 @@ impl MainWindow {
 			label: row.label.clone().into(),
 			icon,
 			marks: line.marks.clone(),
-			sign: Mark::sign(&line.marks),
+			sign: Mark::sign(&line.marks, session.references.ready().and_then(References::trunk))
+				.map(|(sign, words)| (sign, Some(words))),
 			arrives,
 			selected: (branch.as_ref()).is_some_and(|branch| self.is_picked(&branch.reference, open, cx)),
 			on_click,
@@ -6112,7 +6116,7 @@ mod tests {
 		let heading = |cx: &mut VisualTestContext| {
 			view.read_with(cx, |this, cx| {
 				let open = this.ready().expect("open");
-				open.history.read(cx).title()
+				open.history.read(cx).title(cx)
 			})
 		};
 		assert_eq!(heading(cx), "Message: es");

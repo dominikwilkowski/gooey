@@ -15,7 +15,7 @@ use {
 		sticky::StickyHeading,
 		syntax::{Shades, Shading},
 	},
-	crate::vcs::{Blame, BlamedCommit, Body, Commit, Content, Failure, FileDiff, Repository},
+	crate::vcs::{Blame, BlamedCommit, Body, Commit, Content, Failure, FileDiff, Repository, Tool},
 	gpui::{
 		AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
 		HighlightStyle, Hsla, IntoElement, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy,
@@ -77,7 +77,7 @@ impl Origins {
 				false => (
 					author.clone().into_owned(),
 					When::day(commit.author.when, zone),
-					format!("{}\n{author}, {}", commit.summary.to_string_lossy(), When::exact(commit.author.when, zone)),
+					format!("{}\n{author}, {}", commit.words(), When::exact(commit.author.when, zone)),
 				),
 			};
 			Origin { author: author.into(), day: day.into(), hint: hint.into(), newness, commit }
@@ -587,29 +587,37 @@ impl BlameView {
 	}
 
 	/// the menu of a line, which is about the commit that it comes from
-	fn menu(menu: PopupMenu, commit: Option<&BlamedCommit>, session: &Entity<Session>) -> PopupMenu {
+	fn menu(menu: PopupMenu, commit: Option<&BlamedCommit>, session: &Entity<Session>, cx: &App) -> PopupMenu {
+		let tool = session.read(cx).repository.tool();
+		let (show, copy) = match tool {
+			Tool::Git => ("Show Commit in History", "Copy Commit Hash"),
+			Tool::Jj => ("Show Change in History", "Copy Change ID"),
+		};
 		let hash = commit.map(|commit| commit.hash.clone());
-		let (copied, shown) = (hash.clone(), hash.clone());
+		let change = commit.and_then(|commit| commit.revision.as_ref()).map(|revision| revision.change.to_string());
+		let (copied, shown) = (change.or(hash.clone()), hash.clone());
 		let before = commit.and_then(|commit| commit.previous.clone());
 		let (shows, blames) = (session.clone(), session.clone());
 		menu
-			.item(PopupMenuItem::new("Show Commit in History").off(hash.is_none()).on_click(move |_, _, cx| {
+			.item(PopupMenuItem::new(show).off(hash.is_none()).on_click(move |_, _, cx| {
 				if let Some(hash) = shown.clone() {
 					shows.update(cx, |_, cx| cx.emit(CommitWanted(hash)));
 				}
 			}))
-			.item(PopupMenuItem::new("Copy Commit Hash").off(hash.is_none()).on_click(move |_, _, cx| {
-				if let Some(hash) = copied.clone() {
-					cx.write_to_clipboard(ClipboardItem::new_string(hash));
+			.item(PopupMenuItem::new(copy).off(hash.is_none()).on_click(move |_, _, cx| {
+				if let Some(id) = copied.clone() {
+					cx.write_to_clipboard(ClipboardItem::new_string(id));
 				}
 			}))
 			.separator()
-			.item(PopupMenuItem::new("Blame Before This Change").off(before.is_none()).on_click(move |_, _, cx| {
-				if let Some((commit, path)) = before.clone() {
-					let path = PathBuf::from(OsString::from_vec(path));
-					BlameWindow::open(&blames, Some(commit), path, cx);
-				}
-			}))
+			.item(PopupMenuItem::new(format!("{} Before This Change", tool.blame())).off(before.is_none()).on_click(
+				move |_, _, cx| {
+					if let Some((commit, path)) = before.clone() {
+						let path = PathBuf::from(OsString::from_vec(path));
+						BlameWindow::open(&blames, Some(commit), path, cx);
+					}
+				},
+			))
 	}
 
 	/// the place beside the text for who changed it
@@ -656,7 +664,10 @@ impl BlameView {
 				.text_color(theme.muted_foreground)
 				// two clicks on the hash copy it twice and lead nowhere
 				.on_click(|_, _, cx| cx.stop_propagation())
-				.child(CopiedHash::new(Commit::short(&commit.hash), &commit.hash))
+				.child(match &commit.revision {
+					Some(revision) => CopiedHash::change(&revision.change, true),
+					None => CopiedHash::new(Commit::short(&commit.hash), &commit.hash),
+				})
 		});
 		column
 			.when(begins && line > 0, |origin| origin.border_t_1().border_color(theme.border))
@@ -754,7 +765,7 @@ impl BlameView {
 					this.show_commit(index, cx);
 				}
 			}))
-			.context_menu(move |menu, _, _| Self::menu(menu, commit.as_ref(), &session))
+			.context_menu(move |menu, _, cx| Self::menu(menu, commit.as_ref(), &session, cx))
 	}
 
 	/// who changed the lines at the upper edge, while the first of them, which says so, is out of sight
@@ -856,7 +867,10 @@ impl BlameView {
 				.truncate()
 				.text_xs()
 				.text_color(theme.muted_foreground)
-				.child("Loading blame\u{2026}")
+				.child(match self.session.read(cx).repository.tool() {
+					Tool::Git => "Loading blame\u{2026}",
+					Tool::Jj => "Loading annotations\u{2026}",
+				})
 		});
 		h_flex()
 			.flex_none()

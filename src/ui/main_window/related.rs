@@ -34,7 +34,8 @@ impl MainWindow {
 			label: row.to_string().into(),
 			icon: row.icon(),
 			marks: Vec::new(),
-			sign: row.sign().map(|(sign, _)| sign),
+			// the hint of the whole row has the words
+			sign: row.sign().map(|(sign, _)| (sign, None)),
 			arrives: false,
 			selected: open.related.read(cx).picked.as_ref() == Some(&row.folder),
 			on_click: Some(Box::new(cx.listener(move |this, click: &ClickEvent, window, cx| {

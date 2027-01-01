@@ -3,8 +3,8 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		vcs::{
-			Blobs, Body, Details, Failure, Field, FileDiff, FileStatus, Hunk, Line, LineKind, Person, Revision, Signature,
-			SignedBy, Unreadable,
+			Blobs, Body, ChangeId, Details, Failure, Field, FileDiff, FileStatus, Hunk, Line, LineKind, Parent, Person,
+			Revision, Signature, SignedBy, Unreadable,
 		},
 	},
 	std::{
@@ -15,11 +15,26 @@ use {
 	},
 };
 
+impl Parent {
+	fn parse(line: &[u8]) -> Option<Self> {
+		let fields = line.splitn(5, |byte| *byte == b' ').collect::<Vec<_>>();
+		let [hash, letters, unique, offset, subject] = fields[..] else {
+			return None;
+		};
+		let change = (ChangeId::parse([letters, unique, offset])?, OsString::from_vec(subject.to_vec()));
+		Some(Self { hash: Field::hash(hash)?, change: Some(change) })
+	}
+}
+
 impl Details {
 	/// what stands in front of what only jj knows, and of the message, which comes last
 	const TEMPLATE: [&'static str; 8] = [
 		"self.commit_id()",
-		"self.parents().map(|parent| parent.commit_id()).join(\" \")",
+		// each in a line of its own, with the words last
+		"self.parents().map(|parent| parent.commit_id() ++ \" \" ++ parent.change_id() ++ \" \" ++ \
+		 parent.change_id().shortest().prefix().len() ++ \" \" ++ \
+		 if(parent.divergent() || parent.hidden(), parent.change_offset()) ++ \" \" ++ \
+		 parent.description().first_line()).join(\"\\n\")",
 		"self.author().name()",
 		"self.author().email()",
 		// the first commit of all was made by nobody
@@ -30,15 +45,15 @@ impl Details {
 	];
 
 	fn parse_shown(output: &[u8]) -> Option<Self> {
-		let fields = output.splitn(15, |byte| *byte == 0).collect::<Vec<_>>();
+		let fields = output.splitn(16, |byte| *byte == 0).collect::<Vec<_>>();
 		let [hash, parents, name, email, when, by, at, committed, ref revision @ .., message] = fields[..] else {
 			return None;
 		};
-		let parents = parents.split(|byte| *byte == b' ').filter(|parent| !parent.is_empty());
+		let parents = parents.split(|byte| *byte == b'\n').filter(|parent| !parent.is_empty());
 		Some(Self {
 			hash: Field::hash(hash)?,
 			tree: String::new(),
-			parents: parents.map(Field::hash).collect::<Option<_>>()?,
+			parents: parents.map(Parent::parse).collect::<Option<_>>()?,
 			author: Person::parse([name, email, when]),
 			committer: Person::parse([by, at, committed]),
 			message: message.to_vec(),
@@ -316,7 +331,7 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			sandbox::{Random, Sandbox},
-			vcs::{Body, Failure, FileDiff, Hunk, Line, LineKind, Signature, Version, VersionContent},
+			vcs::{Body, Failure, FileDiff, Hunk, Immutable, Line, LineKind, Signature, Version, VersionContent},
 		},
 		std::{
 			ffi::OsStr,
@@ -405,23 +420,32 @@ mod tests {
 		let shown = details(&commit).expect("details");
 		let known = smol::block_on(repository.git().details(OsStr::new(&commit))).expect("details");
 		assert_eq!(shown.message, known.message);
-		assert_eq!((&shown.hash, &shown.parents), (&commit, &vec!["0".repeat(40)]));
+		assert_eq!((&shown.hash, shown.parents.len()), (&commit, 1));
+		let root = &shown.parents[0];
+		let (change, words) = root.change.as_ref().expect("a change");
+		assert_eq!((&root.hash, &change.letters, &**words), (&"0".repeat(40), &"z".repeat(32), OsStr::new("")));
 		assert_eq!((&shown.author, &shown.committer), (&known.author, &known.committer));
 		let revision = shown.revision.expect("a revision");
-		assert_eq!(revision.change, sandbox.jj_change(&folder, "@-"));
-		assert!(!revision.is_empty && !revision.is_immutable && !revision.is_conflicted);
+		assert_eq!(revision.change.letters, sandbox.jj_change(&folder, "@-"));
+		assert!(!revision.is_empty && revision.immutable.is_none() && !revision.is_conflicted);
 		assert!(known.revision.is_none());
 		// the first commit of all, which git has never heard of
 		let root = details(&"0".repeat(40)).expect("details");
 		assert!(root.parents.is_empty() && root.message.is_empty() && root.author.when.is_none());
-		assert!(root.revision.is_some_and(|revision| revision.is_immutable));
+		assert!(root.revision.is_some_and(|revision| revision.immutable == Some(Immutable::InTrunk)));
 		assert_eq!(details(&"f".repeat(40)), Err(Failure::NoSuchCommit));
 		assert_eq!(details("@"), Err(Failure::NoSuchCommit));
 		// a commit that was written anew is still there under its old id
 		sandbox.jj(&folder, &["describe", "@-", "--message=other"]);
 		let replaced = details(&commit).expect("details");
 		assert_eq!(replaced.message, known.message);
-		assert!(replaced.revision.expect("a revision").offset.is_some());
+		let replaced = replaced.revision.expect("a revision");
+		assert!(replaced.change.offset.is_some() && replaced.is_hidden && !replaced.is_divergent());
+		// what is made on it now has its words, with every sign that parts them
+		sandbox.jj(&folder, &["describe", "@-", "--message=a  b \\ c"]);
+		let current = details(&sandbox.jj_id(&folder, "@")).expect("details");
+		let words = current.parents.iter().map(|parent| parent.change.as_ref().expect("a change").1.clone());
+		assert_eq!(words.collect::<Vec<_>>(), ["a  b \\ c"]);
 	}
 
 	#[test]

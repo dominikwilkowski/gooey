@@ -3,7 +3,10 @@ use {
 		branch_menu::BranchMenu, history::When, off::Off, question::Question, remote_questions::RemoteTask,
 		session::Session, worktree_sheet::WorktreeSheet,
 	},
-	crate::{git::Action, vcs::Commit},
+	crate::{
+		git::Action,
+		vcs::{Commit, Tool},
+	},
 	gpui::{App, ClipboardItem, Entity, WeakEntity, Window},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
 	jiff::tz::TimeZone,
@@ -13,6 +16,8 @@ use {
 /// what the menu of a commit offers, in this order
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitMenu {
+	/// only jj has changes
+	CopyChange,
 	CopyHash,
 	CopyInfo,
 	CheckOut,
@@ -62,11 +67,22 @@ impl CommitMenu {
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
 	];
+	/// everything else here is a command of git
+	const OF_JJ: [&'static [Self]; 1] = [&[Self::CopyChange, Self::CopyHash, Self::CopyInfo]];
+
+	fn groups(tool: Tool) -> &'static [&'static [Self]] {
+		match tool {
+			Tool::Git => &Self::GROUPS,
+			Tool::Jj => &Self::OF_JJ,
+		}
+	}
 
 	/// an entry that asks something first ends in three dots, as on a mac, and `head` is what is checked out
 	fn label(self, commit: &Commit, head: &str) -> String {
 		let named = |words: &str| format!("{words} \u{201c}{}\u{201d}", Commit::short(&commit.hash));
 		match self {
+			Self::CopyChange => String::from("Copy Change ID"),
+			Self::CopyHash if commit.revision.is_some() => String::from("Copy Commit ID"),
 			Self::CopyHash => String::from("Copy Commit Hash"),
 			Self::CopyInfo => String::from("Copy Commit Details"),
 			Self::CheckOut => named("Check Out"),
@@ -81,6 +97,7 @@ impl CommitMenu {
 	/// every action names the commit by its whole hash, which no branch, tag or file can stand in for
 	fn chosen(self, commit: &Commit, zone: &TimeZone) -> Chosen {
 		match self {
+			Self::CopyChange => Chosen::Copy(Self::change(commit).unwrap_or_default()),
 			Self::CopyHash => Chosen::Copy(commit.hash.clone()),
 			Self::CopyInfo => Chosen::Copy(Self::info(commit, zone)),
 			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash))),
@@ -92,10 +109,17 @@ impl CommitMenu {
 		}
 	}
 
+	/// the change id as jj takes it, also where the change has several versions
+	fn change(commit: &Commit) -> Option<String> {
+		commit.revision.as_ref().map(|revision| revision.change.to_string())
+	}
+
 	/// what the list shows of a commit, as text to paste somewhere
 	fn info(commit: &Commit, zone: &TimeZone) -> String {
+		let change = Self::change(commit).map(|change| format!("{change}\n"));
 		format!(
-			"{}\n{} <{}>\n{}\n\n{}\n",
+			"{}{}\n{} <{}>\n{}\n\n{}\n",
+			change.unwrap_or_default(),
 			commit.hash,
 			commit.author.to_string_lossy(),
 			commit.email.to_string_lossy(),
@@ -109,13 +133,14 @@ impl CommitMenu {
 	pub fn filled(menu: PopupMenu, commit: &Commit, session: &Entity<Session>, cx: &App) -> PopupMenu {
 		let mut menu = menu;
 		let moves_head = session.read(cx).moves_head();
+		let groups = Self::groups(session.read(cx).repository.tool());
 		let session = session.downgrade();
 		let head = Session::head_in_words(&session, cx);
-		for (number, group) in Self::GROUPS.into_iter().enumerate() {
+		for (number, group) in groups.iter().enumerate() {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in group {
+			for entry in *group {
 				let (commit, session) = (commit.clone(), session.clone());
 				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(*entry == Self::Reset && moves_head);
 				menu = menu.item(
@@ -136,7 +161,7 @@ mod tests {
 			git::{Action, Done},
 			sandbox::Sandbox,
 			ui::question::Field,
-			vcs::Commit,
+			vcs::{ChangeId, Commit, Revision, Tool},
 		},
 		jiff::tz::TimeZone,
 		std::{ffi::OsString, os::unix::ffi::OsStringExt},
@@ -179,6 +204,25 @@ mod tests {
 				],
 			]
 		);
+	}
+
+	#[test]
+	fn menu_test_only_copies_in_a_jj_repository() {
+		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: Some(1) };
+		let revision = Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let commit = Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
+		let entries = CommitMenu::groups(Tool::Jj).concat();
+		let labels = entries.iter().map(|entry| entry.label(&commit, "")).collect::<Vec<_>>();
+		assert_eq!(labels, ["Copy Change ID", "Copy Commit ID", "Copy Commit Details"]);
+		let copied = entries.iter().map(|entry| match entry.chosen(&commit, &TimeZone::UTC) {
+			Chosen::Copy(text) => text,
+			other => panic!("{entry:?} does {other:?}"),
+		});
+		let [change, hash, info] = &copied.collect::<Vec<_>>()[..] else { panic!("three entries") };
+		// with its number, without which jj takes it for both versions
+		assert_eq!(*change, format!("{}/1", "k".repeat(32)));
+		assert_eq!(*hash, commit.hash);
+		assert!(info.starts_with(&format!("{change}\n{hash}\n--author main")), "{info}");
 	}
 
 	#[test]

@@ -297,7 +297,7 @@ mod tests {
 				("local", Self::Row(Self::local("local", Vec::new()))),
 				("remote branch", Self::Row(Self::remote("origin/there"))),
 				("remote", Self::Row(BranchRow::server(OsStr::new("fork")))),
-				("tag", Self::Row(BranchRow::tag(OsStr::new("old"), false))),
+				("tag", Self::Row(BranchRow::tag(OsStr::new("old"), None))),
 			]
 		}
 	}
@@ -338,7 +338,7 @@ mod tests {
 				"head: Pull (origin/topic)",
 			]
 		);
-		let tag = Dragged::Row(BranchRow::tag(OsStr::new("v1"), false));
+		let tag = Dragged::Row(BranchRow::tag(OsStr::new("v1"), None));
 		assert_eq!(tag.takers(false, false), ["branches: Create New Branch (, tags/v1)", "remote: Push Tag (v1, fork)",]);
 		let commit = Dragged::Commit(Commit { hash: "0123456789abcdef".repeat(4), ..Commit::default() });
 		let hash = "0123456789abcdef".repeat(4);

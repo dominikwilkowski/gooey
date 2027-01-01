@@ -1,11 +1,12 @@
 use {
 	super::open_menu::OpenMenu,
-	crate::vcs::{GraphRow, NamedRow, Segment, Stroke},
+	crate::vcs::{Commit, GraphRow, NamedRow, Segment, Stroke, Tool},
 	gpui::{
 		App, BorderStyle, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas, div,
 		linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size,
 	},
-	gpui_component::ActiveTheme,
+	gpui_component::{ActiveTheme, Icon, h_flex},
+	gpui_kit_assets::IconName,
 };
 
 /// a part of a lane that has a line in it, and what stands beside the pointer there
@@ -18,6 +19,29 @@ struct Spot {
 	words: String,
 }
 
+/// how a commit is drawn where its lines meet, in the signs that jj has for them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node {
+	/// a ring, which is all that git needs
+	Plain,
+	/// a disc with an at sign in it, for the change that every edit goes into
+	Current,
+	/// a diamond
+	Immutable,
+}
+
+impl Node {
+	/// what stands for a commit, by the one that is the current change
+	pub fn of(commit: &Commit, current: Option<&str>) -> Self {
+		let immutable = commit.revision.as_ref().and_then(|revision| revision.immutable);
+		match immutable {
+			_ if current == Some(&commit.hash) => Self::Current,
+			Some(_) => Self::Immutable,
+			None => Self::Plain,
+		}
+	}
+}
+
 /// the lines of the commit graph beside one commit of the list
 pub struct GraphCell;
 
@@ -27,10 +51,27 @@ impl GraphCell {
 	/// the lanes that are drawn side by side, where the lines of every further one share the last
 	const MOST: usize = 12;
 	const DOT: f32 = 4.;
-	/// for a line that was merged under a message without the name of its branch
-	const NAMELESS: &str = "Unknown branch";
+	/// how far a diamond reaches from its middle, which looks as large as the ring
+	const DIAMOND: f32 = 5.;
+	/// how wide the disc of the current change is, and the sign in it
+	const DISC: f32 = 14.;
+	const SIGN: f32 = 10.;
 	/// for a line that leads over commits that are not in the list, as jj calls them
 	const ELIDED: &str = "Elided revisions";
+
+	/// for a line without a name: git knows one for each that wasn't merged under a message without it, and jj needs
+	/// none
+	fn nameless(tool: Tool) -> &'static str {
+		match tool {
+			Tool::Git => "Unknown branch",
+			Tool::Jj => "No bookmark",
+		}
+	}
+
+	/// how wide a line is, where jj has the main one thicker
+	fn thickness(is_main: bool, tool: Tool) -> Pixels {
+		if is_main && tool == Tool::Jj { px(3.) } else { px(1.5) }
+	}
 
 	/// how many lanes the drawing of a row needs
 	fn lanes(row: &GraphRow) -> usize {
@@ -55,7 +96,7 @@ impl GraphCell {
 	/// what the lines are called in the upper half of each lane, or in the lower one
 	/// a line that bends also runs through the lanes on its way to the commit, where it has a name of its own only
 	/// if no other line is there
-	fn half(named: &NamedRow, is_upper: bool) -> Vec<String> {
+	fn half(named: &NamedRow, tool: Tool, is_upper: bool) -> Vec<String> {
 		let add = |names: &mut Vec<String>, words: &String| {
 			if !names.contains(words) {
 				names.push(words.clone());
@@ -72,10 +113,10 @@ impl GraphCell {
 			};
 			let lane = lane.min(Self::MOST - 1);
 			let words = match (name, stroke) {
-				(Some(name), Stroke::Dashed) => format!("{name}\n{}", Self::ELIDED),
+				(Some(name), Stroke::Dashed) => format!("{}\n{}", name.called(tool), Self::ELIDED),
 				(None, Stroke::Dashed) => String::from(Self::ELIDED),
-				(Some(name), _) => name.to_string(),
-				(None, _) => String::from(Self::NAMELESS),
+				(Some(name), _) => name.called(tool),
+				(None, _) => String::from(Self::nameless(tool)),
 			};
 			add(&mut lanes[lane].0, &words);
 			if bends {
@@ -87,8 +128,8 @@ impl GraphCell {
 	}
 
 	/// where the pointer finds the name of a line, which is one spot as far as the name stays the same
-	fn spots(named: &NamedRow) -> Vec<Spot> {
-		let halves = Self::half(named, true).into_iter().zip(Self::half(named, false));
+	fn spots(named: &NamedRow, tool: Tool) -> Vec<Spot> {
+		let halves = Self::half(named, tool, true).into_iter().zip(Self::half(named, tool, false));
 		let spots = halves.enumerate().flat_map(|(lane, (upper, lower))| match upper == lower {
 			true => vec![Spot { lane, from: 0, to: 2, words: upper }],
 			false => vec![Spot { lane, from: 0, to: 1, words: upper }, Spot { lane, from: 1, to: 2, words: lower }],
@@ -96,8 +137,8 @@ impl GraphCell {
 		spots.filter(|spot| !spot.words.is_empty()).collect()
 	}
 
-	pub fn render(named: NamedRow) -> impl IntoElement {
-		let spots = Self::spots(&named).into_iter().map(|Spot { lane, from, to, words }| {
+	pub fn render(named: NamedRow, node: Node, tool: Tool, cx: &App) -> impl IntoElement + use<> {
+		let spots = Self::spots(&named, tool).into_iter().map(|Spot { lane, from, to, words }| {
 			div()
 				.id(("line", lane * 2 + from))
 				.absolute()
@@ -108,20 +149,40 @@ impl GraphCell {
 				.tooltip(OpenMenu::hint(words))
 		});
 		let spots = spots.collect::<Vec<_>>();
-		let row = named.row;
+		let NamedRow { row, names } = named;
 		let width = Self::width(&row);
+		// an icon, because the middle of a letter isn't the middle of its line
+		let sign = (node == Node::Current).then(|| {
+			let middle = Self::LANE * (row.lane.min(Self::MOST - 1) as f32 + 0.5);
+			let sign = Icon::new(IconName::AtSign).size(px(Self::SIGN)).text_color(cx.theme().background);
+			h_flex().absolute().top_0().bottom_0().left(px(middle - Self::DISC / 2.)).w(px(Self::DISC)).child(
+				h_flex()
+					.debug_selector(|| String::from("current change"))
+					.size(px(Self::DISC))
+					.justify_center()
+					.rounded_full()
+					.bg(Self::color(row.lane, cx))
+					.child(div().debug_selector(|| String::from("current sign")).size(px(Self::SIGN)).child(sign)),
+			)
+		});
 		let draw = move |bounds: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
 			let across = |lane: usize| bounds.left() + px(Self::LANE * (lane.min(Self::MOST - 1) as f32 + 0.5));
 			let middle = bounds.top() + bounds.size.height / 2.;
 			let dot = point(across(row.lane), middle);
-			for (segment, stroke) in row.segments.iter().zip(&row.strokes) {
+			for ((segment, stroke), name) in row.segments.iter().zip(&row.strokes).zip(&names) {
 				// a line that changes its lane bends where it leaves the commit
 				let (lane, from, to) = match *segment {
 					Segment::Through(lane) => (lane, point(across(lane), bounds.top()), point(across(lane), bounds.bottom())),
 					Segment::Into(lane) => (lane, point(across(lane), bounds.top()), dot),
 					Segment::Out(lane) => (lane, dot, point(across(lane), bounds.bottom())),
 				};
-				Self::line(from, to, point(across(lane), middle), lane, *stroke, window, cx);
+				let width = Self::thickness(name.as_ref().is_some_and(|name| name.is_main()), tool);
+				Self::line([from, point(across(lane), middle), to], width, lane, *stroke, window, cx);
+			}
+			match node {
+				Node::Plain => {}
+				Node::Immutable => return Self::diamond(dot, row.lane, window, cx),
+				Node::Current => return,
 			}
 			let circle = Bounds::centered_at(dot, size(px(Self::DOT * 2.), px(Self::DOT * 2.)));
 			window.paint_quad(quad(
@@ -133,13 +194,34 @@ impl GraphCell {
 				BorderStyle::default(),
 			));
 		};
-		div().relative().flex_none().h_full().w(width).child(canvas(|_, _, _| (), draw).size_full()).children(spots)
+		div()
+			.debug_selector(|| format!("graph {node:?}"))
+			.relative()
+			.flex_none()
+			.h_full()
+			.w(width)
+			.child(canvas(|_, _, _| (), draw).size_full())
+			.children(sign)
+			.children(spots)
 	}
 
+	fn diamond(middle: Point<Pixels>, lane: usize, window: &mut Window, cx: &App) {
+		let corner = |across: f32, down: f32| middle + point(px(across * Self::DIAMOND), px(down * Self::DIAMOND));
+		let mut diamond = PathBuilder::fill();
+		diamond.move_to(corner(0., -1.));
+		for (across, down) in [(1., 0.), (0., 1.), (-1., 0.)] {
+			diamond.line_to(corner(across, down));
+		}
+		diamond.close();
+		if let Ok(diamond) = diamond.build() {
+			window.paint_path(diamond, Self::color(lane, cx));
+		}
+	}
+
+	/// a line from one place to another, which bends towards the one between them
 	fn line(
-		from: Point<Pixels>,
-		to: Point<Pixels>,
-		bend: Point<Pixels>,
+		[from, bend, to]: [Point<Pixels>; 3],
+		width: Pixels,
 		lane: usize,
 		stroke: Stroke,
 		window: &mut Window,
@@ -147,11 +229,11 @@ impl GraphCell {
 	) {
 		let color = Self::color(lane, cx);
 		let (mut line, paint) = match stroke {
-			Stroke::Whole => (PathBuilder::stroke(px(1.5)), color.into()),
-			Stroke::Dashed => (PathBuilder::stroke(px(1.5)).dash_array(&[px(3.), px(3.)]), color.into()),
+			Stroke::Whole => (PathBuilder::stroke(width), color.into()),
+			Stroke::Dashed => (PathBuilder::stroke(width).dash_array(&[px(3.), px(3.)]), color.into()),
 			Stroke::Fading => {
 				let gone = linear_color_stop(color.opacity(0.), 1.);
-				(PathBuilder::stroke(px(1.5)), linear_gradient(180., linear_color_stop(color, 0.3), gone))
+				(PathBuilder::stroke(width), linear_gradient(180., linear_color_stop(color, 0.3), gone))
 			}
 		};
 		line.move_to(from);
@@ -166,8 +248,11 @@ impl GraphCell {
 #[cfg(test)]
 mod tests {
 	use {
-		super::GraphCell,
-		crate::vcs::{Commit, Edge, GraphRow, NamedGraph, NamedRow, Segment, Stroke},
+		super::{GraphCell, Node},
+		crate::vcs::{
+			Branch, ChangeId, Commit, Edge, GraphRow, Immutable, NamedGraph, NamedRow, Place, References, Revision, Segment,
+			Stroke, Tool, Upstream,
+		},
 		gpui::px,
 	};
 
@@ -191,7 +276,7 @@ mod tests {
 
 		/// each spot as its lane, where it begins and ends, and its words
 		fn drawn(named: &NamedRow) -> Vec<(usize, usize, usize, String)> {
-			let spots = Self::spots(named).into_iter();
+			let spots = Self::spots(named, Tool::Git).into_iter();
 			spots.map(|spot| (spot.lane, spot.from, spot.to, spot.words)).collect()
 		}
 	}
@@ -209,7 +294,7 @@ mod tests {
 		let mut graph = NamedGraph::default();
 		// nothing is above the newest commit, and the line to the third lane passes below the second one
 		let named = graph.row(&commit("m", &["a", "b", "c"], "Merge branches 'one' and 'two'"));
-		let unnamed = GraphCell::NAMELESS;
+		let unnamed = "Unknown branch";
 		assert_eq!(GraphCell::drawn(&named), [spot(0, 1, 2, unnamed), spot(1, 1, 2, one), spot(2, 1, 2, two)]);
 		// what passes the commit by is one spot from top to bottom, and so is the line that goes on
 		let named = graph.row(&commit("b", &["r"], ""));
@@ -230,18 +315,71 @@ mod tests {
 		// the lanes that share the last place are one spot too
 		let row = GraphCell::whole(700, &[Segment::Through(500), Segment::Into(usize::MAX)]);
 		let drawn = GraphCell::drawn(&NamedRow { row, names: vec![None, None] });
-		assert_eq!(drawn, [(11, 0, 2, String::from(GraphCell::NAMELESS))]);
+		assert_eq!(drawn, [(11, 0, 2, String::from("Unknown branch"))]);
 	}
 
 	#[test]
-	fn spots_test_line_over_a_gap_says_so_beside_its_name() {
+	fn line_test_dashed_line_says_elided_revisions() {
 		let gap = GraphRow {
 			strokes: vec![Stroke::Dashed, Stroke::Fading],
 			..GraphCell::whole(1, &[Segment::Through(0), Segment::Out(1)])
 		};
 		let named = NamedRow { row: gap, names: vec![None, None] };
-		let words = GraphCell::drawn(&named).into_iter().map(|(lane, _, _, words)| (lane, words));
-		let expected = [(0, String::from("Elided revisions")), (1, String::from(GraphCell::NAMELESS))];
-		assert_eq!(words.collect::<Vec<_>>(), expected);
+		for (tool, nameless) in [(Tool::Git, "Unknown branch"), (Tool::Jj, "No bookmark")] {
+			let words = GraphCell::spots(&named, tool).into_iter().map(|spot| (spot.lane, spot.words));
+			let expected = [(0, String::from("Elided revisions")), (1, String::from(nameless))];
+			assert_eq!(words.collect::<Vec<_>>(), expected);
+		}
+	}
+
+	#[test]
+	fn line_test_main_bookmark_is_thicker_and_says_what_it_is_with_the_remote_behind_it() {
+		let branch = |name: &str, commit: &str| Branch {
+			name: name.into(),
+			commit: commit.into(),
+			upstream: Some(Upstream { name: format!("origin/{name}").into(), ahead_behind: Some((0, 0)) }),
+			follows: Some(Place { remote: "origin".into(), branch: format!("refs/heads/{name}").into() }),
+			is_head: false,
+			immutable: None,
+			also_at: None,
+			behind: 0,
+		};
+		let references = References {
+			branches: vec![branch("main", "b"), branch("topic", "a")],
+			defaults: vec!["origin/main".into()],
+			..References::default()
+		};
+		let mut graph = NamedGraph::of(Some(&references), None);
+		let rows = [("a", "b"), ("b", "c")].map(|(hash, parent)| {
+			let edges = vec![Edge::Direct(parent.into())];
+			graph.row(&Commit { hash: hash.into(), edges, ..Commit::default() })
+		});
+		let below = rows.map(|row| row.names.last().cloned().flatten().expect("a name"));
+		let [topic, main] = &below;
+		assert_eq!((topic.called(Tool::Jj), topic.is_main()), (String::from("topic"), false));
+		assert_eq!(main.called(Tool::Jj), "main, the default bookmark");
+		assert_eq!(main.called(Tool::Git), "main, the default branch");
+		// the history of git looks as it did
+		let thickness = |tool| [topic, main].map(|line| GraphCell::thickness(line.is_main(), tool));
+		assert_eq!((thickness(Tool::Jj), thickness(Tool::Git)), ([px(1.5), px(3.)], [px(1.5); 2]));
+	}
+
+	#[test]
+	fn node_test_current_change_an_immutable_one_and_any_other() {
+		let commit = |immutable| Commit {
+			hash: "a".into(),
+			revision: Some(Box::new(Revision {
+				change: ChangeId { letters: "k".repeat(32), unique: 1, offset: None },
+				immutable,
+				is_empty: false,
+				is_conflicted: false,
+				is_hidden: false,
+			})),
+			..Commit::default()
+		};
+		assert_eq!(Node::of(&commit(None), Some("a")), Node::Current);
+		assert_eq!(Node::of(&commit(Some(Immutable::InTrunk)), Some("b")), Node::Immutable);
+		assert_eq!(Node::of(&commit(None), None), Node::Plain);
+		assert_eq!(Node::of(&Commit { revision: None, ..commit(None) }, None), Node::Plain);
 	}
 }

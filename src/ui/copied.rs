@@ -3,9 +3,11 @@ use {
 		Gooey,
 		open_menu::{Hinted, OpenMenu},
 	},
+	crate::vcs::ChangeId,
 	gpui::{
-		AnyView, App, ClickEvent, ClipboardItem, Context, ElementId, IntoElement, Length, Point, RenderOnce, SharedString,
-		Styled, Task, Text, Window, anchored, deferred, div, point, prelude::*, px, relative,
+		AnyView, App, ClickEvent, ClipboardItem, Context, ElementId, FontWeight, HighlightStyle, Hsla, IntoElement, Length,
+		Point, RenderOnce, SharedString, Styled, Task, Text, Window, anchored, deferred, div, point, prelude::*, px,
+		relative,
 	},
 	gpui_base::SelectableText,
 	gpui_component::{
@@ -15,7 +17,7 @@ use {
 		tooltip::Tooltip,
 	},
 	gpui_kit_assets::IconName,
-	std::{rc::Rc, time::Duration},
+	std::{ops::Range, rc::Rc, time::Duration},
 };
 
 /// a command for a terminal, with a button that copies it
@@ -169,16 +171,41 @@ impl Copied {
 	}
 }
 
+impl ChangeId {
+	/// the letters that are enough to name it are bold, as in the log of jj
+	pub fn looks(&self, color: Hsla) -> [(Range<usize>, HighlightStyle); 1] {
+		let bold = HighlightStyle { color: Some(color), font_weight: Some(FontWeight::BOLD), ..HighlightStyle::default() };
+		[(0..self.unique.min(self.letters.len()), bold)]
+	}
+}
+
 /// a hash of the commit details, of which a click copies the whole even where only its start is shown
-#[derive(IntoElement)]
+#[derive(Clone, Debug, IntoElement)]
 pub(super) struct CopiedHash {
 	shown: SharedString,
 	whole: SharedString,
+	/// the change that it is the id of
+	change: Option<ChangeId>,
 }
 
 impl CopiedHash {
 	pub fn new(shown: &str, whole: &str) -> Self {
-		Self { shown: SharedString::from(String::from(shown)), whole: SharedString::from(String::from(whole)) }
+		Self {
+			shown: SharedString::from(String::from(shown)),
+			whole: SharedString::from(String::from(whole)),
+			change: None,
+		}
+	}
+
+	/// a change id, of which a click copies all letters
+	pub fn change(change: &ChangeId, is_short: bool) -> Self {
+		let shown = if is_short { change.short() } else { change.clone() };
+		Self { change: Some(change.clone()), ..Self::new(&shown.to_string(), &change.to_string()) }
+	}
+
+	#[cfg(test)]
+	pub fn shown(&self) -> &str {
+		&self.shown
 	}
 }
 
@@ -198,7 +225,10 @@ impl RenderOnce for CopiedHash {
 				let below = point(px(0.).into(), relative(1.).into());
 				copied.update(cx, |copied, cx| copied.copy(&self.whole, below, window, cx));
 			})
-			.child(SelectableText::new("words", self.shown).in_paint_order())
+			.child({
+				let looks = self.change.iter().flat_map(|change| change.looks(cx.theme().blue));
+				SelectableText::new("words", self.shown).highlights(looks).in_paint_order()
+			})
 			.children(word)
 	}
 }

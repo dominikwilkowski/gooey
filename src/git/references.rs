@@ -78,13 +78,13 @@ impl References {
 						(remote, there) => Some(Place { remote: Field::name(remote)?, branch: Field::name(there)? }),
 					},
 					is_head: head == b"*",
-					is_immutable: false,
+					immutable: None,
 					also_at: None,
 					behind: 0,
 				});
 			} else if let Some(name) = name.strip_prefix(b"refs/remotes/") {
 				let name = Field::name(name)?;
-				references.remote_branches.push(RemoteBranch { name, commit: object, is_immutable: false });
+				references.remote_branches.push(RemoteBranch { name, commit: object, immutable: None });
 			} else {
 				let name = Field::name(name.strip_prefix(b"refs/tags/")?)?;
 				// only a tag with words of its own leads on to something else
@@ -92,7 +92,7 @@ impl References {
 					b"" => object.clone(),
 					leads_to => Field::hash(leads_to)?,
 				};
-				references.tags.push(Tag { name, object, commit, is_immutable: false });
+				references.tags.push(Tag { name, object, commit, immutable: None });
 			}
 		}
 		Some(references)
@@ -273,7 +273,7 @@ mod tests {
 			upstream: None,
 			follows: None,
 			is_head: true,
-			is_immutable: false,
+			immutable: None,
 			also_at: None,
 			behind: 0,
 		};
@@ -304,7 +304,7 @@ mod tests {
 		let remote = References::parse(b"refs/remotes/origin/x\0abc123\0\0\0 \0\0\0\0\n").expect("a valid line");
 		assert_eq!(
 			remote.remote_branches,
-			[RemoteBranch { name: OsString::from("origin/x"), commit: String::from("abc123"), is_immutable: false }]
+			[RemoteBranch { name: OsString::from("origin/x"), commit: String::from("abc123"), immutable: None }]
 		);
 	}
 

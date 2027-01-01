@@ -130,7 +130,7 @@ impl Notices {
 			let made = (0..count).map(|_| MADE.fetch_add(1, Ordering::Relaxed));
 			let made = made.map(|made| {
 				let (name, commit) = (name.into(), format!("{made:040x}"));
-				RemoteBranch { name, commit, is_immutable: false }
+				RemoteBranch { name, commit, immutable: None }
 			});
 			made.collect::<Vec<_>>()
 		};

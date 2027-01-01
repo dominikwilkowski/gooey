@@ -5,14 +5,14 @@ use {
 		changeset::Changeset,
 		commit_menu::CommitMenu,
 		dragged::Dragged,
-		graph_cell::GraphCell,
+		graph_cell::{GraphCell, Node},
 		open_menu::{DropdownMenu, OpenMenu},
 		row_menu::{Outline, RowMenu},
 		session::{Refreshed, Session},
 	},
 	crate::{
 		query::Query,
-		vcs::{Commit, Failure, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
+		vcs::{Commit, Failure, Head, Immutable, NamedGraph, NamedRow, References, Repository, Search, Tool, Waiting},
 	},
 	gpui::{
 		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
@@ -37,7 +37,6 @@ use {
 		cell::Cell,
 		collections::HashMap,
 		ffi::{OsStr, OsString},
-		fmt::{self, Display, Formatter},
 		ops::Range,
 		os::unix::ffi::OsStrExt,
 		path::PathBuf,
@@ -79,17 +78,26 @@ enum Kind {
 
 impl Kind {
 	const ALL: [Self; 5] = [Self::Message, Self::Author, Self::Committer, Self::Hash, Self::File];
-}
 
-impl Display for Kind {
-	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-		formatter.write_str(match self {
-			Self::Message => "Message",
-			Self::Author => "Author",
-			Self::Committer => "Committer",
-			Self::Hash => "Commit Hash",
-			Self::File => "File",
-		})
+	fn label(self, tool: Tool) -> &'static str {
+		match (self, tool) {
+			(Self::Message, Tool::Git) => "Message",
+			(Self::Message, Tool::Jj) => "Description",
+			(Self::Author, _) => "Author",
+			(Self::Committer, _) => "Committer",
+			(Self::Hash, Tool::Git) => "Commit Hash",
+			(Self::Hash, Tool::Jj) => "Change or Commit ID",
+			(Self::File, _) => "File",
+		}
+	}
+
+	/// the label for the search field, which is narrow, and the menu and the heading have the whole one
+	fn short_label(self, tool: Tool) -> &'static str {
+		match (self, tool) {
+			(Self::Hash, Tool::Git) => "Hash",
+			(Self::Hash, Tool::Jj) => "ID",
+			_ => self.label(tool),
+		}
 	}
 }
 
@@ -104,7 +112,7 @@ enum Scope {
 		follows: Option<OsString>,
 	},
 	Found(Search),
-	/// the commits whose hash begins with these digits
+	/// the commits whose hash begins with these digits, or the change id of jj with these letters
 	Commit(String),
 }
 
@@ -118,7 +126,7 @@ impl Scope {
 			Kind::Message => Self::Found(Search::Message(String::from(words))),
 			Kind::Author => Self::Found(Search::Author(String::from(words))),
 			Kind::Committer => Self::Found(Search::Committer(String::from(words))),
-			// git writes a hash in small letters, whatever it was pasted in
+			// both write a hash in small letters, whatever it was pasted in
 			Kind::Hash => Self::Commit(words.trim().to_ascii_lowercase()),
 			Kind::File => Self::Found(Search::Path(String::from(words.trim()))),
 		}
@@ -169,24 +177,28 @@ impl Scope {
 	}
 }
 
-impl Display for Scope {
-	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Everything => formatter.write_str("All Branches and Tags"),
+impl Scope {
+	/// the list in words, and how many bytes of them are the name of what it was picked by
+	fn title(&self, tool: Tool) -> (String, usize) {
+		let title = match self {
+			Self::Everything => String::from(match tool {
+				Tool::Git => "All Branches and Tags",
+				Tool::Jj => "Default Log",
+			}),
 			Self::Branch { name, follows } => {
-				formatter.write_str(&Commit::short_name(name))?;
-				match follows {
-					Some(follows) => write!(formatter, " \u{203a} {}", Commit::short_name(follows)),
-					None => Ok(()),
-				}
+				let name = tool.short_name(name);
+				let follows = follows.as_ref().map(|follows| format!(" \u{203a} {}", tool.short_name(follows)));
+				return (format!("{name}{}", follows.unwrap_or_default()), name.len());
 			}
-			Self::Found(Search::Message(words)) => write!(formatter, "Message: {words}"),
-			Self::Found(Search::Author(words)) => write!(formatter, "Author: {words}"),
-			Self::Found(Search::Committer(words)) => write!(formatter, "Committer: {words}"),
-			Self::Found(Search::File(path)) => write!(formatter, "History of {}", path.display()),
-			Self::Found(Search::Path(words)) => write!(formatter, "File: {words}"),
-			Self::Commit(digits) => write!(formatter, "Commit Hash: {digits}"),
-		}
+			Self::Found(Search::File(path)) => format!("History of {}", path.display()),
+			Self::Found(Search::Message(words)) => format!("{}: {words}", Kind::Message.label(tool)),
+			Self::Found(Search::Author(words)) => format!("{}: {words}", Kind::Author.label(tool)),
+			Self::Found(Search::Committer(words)) => format!("{}: {words}", Kind::Committer.label(tool)),
+			Self::Found(Search::Path(words)) => format!("{}: {words}", Kind::File.label(tool)),
+			Self::Commit(digits) => format!("{}: {digits}", Kind::Hash.label(tool)),
+		};
+		let length = title.len();
+		(title, length)
 	}
 }
 
@@ -337,6 +349,8 @@ impl Badge {
 struct Seen {
 	references: Option<References>,
 	head: Option<Head>,
+	/// the state of a repository of jj, where a change can be written anew while no name moves
+	operation: Option<String>,
 }
 
 impl Seen {
@@ -344,6 +358,7 @@ impl Seen {
 		Self {
 			references: session.references.ready().cloned(),
 			head: session.status.ready().map(|status| status.head.clone()),
+			operation: session.operation.clone(),
 		}
 	}
 
@@ -374,8 +389,20 @@ impl Seen {
 		is_there.then(|| Scope::Branch { name: name.to_os_string(), follows })
 	}
 
+	/// the commit of the current change, which only jj has
+	fn current(&self) -> Option<&str> {
+		match &self.head {
+			Some(Head::Change { commit, .. }) => Some(commit),
+			_ => None,
+		}
+	}
+
 	/// whether the branch that is checked out has commits to push or to pull, by the counts that are known already
+	/// jj has none checked out, and asks about every bookmark at once where there is a remote to push to
 	fn has_waiting(&self) -> bool {
+		if self.operation.is_some() {
+			return self.references.as_ref().is_some_and(|references| !references.remotes.is_empty());
+		}
 		let head = self.references.as_ref().and_then(References::head);
 		let upstream = head.and_then(|branch| branch.upstream.as_ref());
 		upstream.and_then(|upstream| upstream.ahead_behind).is_some_and(|counts| counts != (0, 0))
@@ -388,7 +415,9 @@ struct Badges(HashMap<String, Vec<Badge>>);
 
 impl Badges {
 	/// what is checked out comes first, then my branches, the ones of the remotes and the tags
-	fn of(seen: &Seen) -> Self {
+	/// as in the log of jj, a bookmark of a remote is left out there where the one that follows it stands, and one in
+	/// conflict stands at all of its places with two question marks
+	fn of(seen: &Seen, tool: Tool) -> Self {
 		let mut badges = Self::default();
 		let mut add = |commit: &str, kind: BadgeKind, name: &OsStr| {
 			let name = SharedString::from(name.to_string_lossy().into_owned());
@@ -400,10 +429,26 @@ impl Badges {
 		}
 		if let Some(references) = &seen.references {
 			for branch in &references.branches {
-				add(&branch.commit, BadgeKind::Branch, &branch.name);
+				let mut name = branch.name.clone();
+				if branch.also_at.is_some() {
+					name.push("??");
+				}
+				let places = [&branch.commit].into_iter().chain(branch.also_at.iter().flatten());
+				places.for_each(|commit| add(commit, BadgeKind::Branch, &name));
 			}
 			for branch in &references.remote_branches {
-				add(&branch.commit, BadgeKind::Remote, &branch.name);
+				let is_same = references.branches.iter().any(|mine| {
+					let followed = mine.upstream.as_ref().is_some_and(|followed| followed.name == branch.name);
+					followed && mine.commit == branch.commit && mine.also_at.is_none()
+				});
+				match tool {
+					Tool::Git => add(&branch.commit, BadgeKind::Remote, &branch.name),
+					Tool::Jj if is_same => {}
+					Tool::Jj => {
+						let name = tool.short_name(&References::full("refs/remotes", &branch.name));
+						add(&branch.commit, BadgeKind::Remote, OsStr::new(&name));
+					}
+				}
 			}
 			for tag in &references.tags {
 				add(&tag.commit, BadgeKind::Tag, &tag.name);
@@ -472,7 +517,8 @@ impl History {
 	const AVATAR: Pixels = px(36.);
 
 	pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-		let words = cx.new(|cx| InputState::new(window, cx).placeholder(Self::placeholder(Kind::Message)));
+		let tool = session.read(cx).repository.tool();
+		let words = cx.new(|cx| InputState::new(window, cx).placeholder(Self::placeholder(Kind::Message, tool)));
 		Self {
 			_subscriptions: [
 				cx.subscribe(&session, |this, _, _: &Refreshed, cx| {
@@ -508,11 +554,16 @@ impl History {
 	}
 
 	/// a badge in the field says what any other kind looks for
-	fn placeholder(kind: Kind) -> &'static str {
-		match kind {
-			Kind::Message => "Search Messages",
+	fn placeholder(kind: Kind, tool: Tool) -> &'static str {
+		match (kind, tool) {
+			(Kind::Message, Tool::Git) => "Search Messages",
+			(Kind::Message, Tool::Jj) => "Search Descriptions",
 			_ => "Search",
 		}
+	}
+
+	fn tool(&self, cx: &App) -> Tool {
+		self.session.read(cx).repository.tool()
 	}
 
 	/// the history comes on screen or leaves it, and on screen the list takes the keyboard
@@ -620,7 +671,7 @@ impl History {
 			{
 				self.scope = now.branch(name).unwrap_or(Scope::Everything);
 			}
-			self.badges = Badges::of(&now);
+			self.badges = Badges::of(&now, self.tool(cx));
 			self.seen = Some(now);
 			self.read_anew(self.commits.len(), cx);
 			self.show_selected(cx);
@@ -690,6 +741,9 @@ impl History {
 	}
 
 	fn arrived(&mut self, skip: usize, part: Result<Part, Failure>, cx: &mut Context<Self>) {
+		// every edit writes the current change of jj anew, and it is still the one that was selected
+		let change = self.selected_row().filter(|_| skip == 0);
+		let change = change.and_then(|row| self.commits[row].commit.change()).map(String::from);
 		if skip == 0 {
 			self.commits.clear();
 		}
@@ -706,7 +760,9 @@ impl History {
 				// no longer holds the chosen one, as after an amend or in the history of a file
 				if skip == 0 && self.selected_row().is_none() {
 					self.selected = None;
-					self.select(0, cx);
+					let mut commits = self.commits.iter();
+					let same = change.and_then(|change| commits.position(|listed| listed.commit.change() == Some(&change)));
+					self.select(same.unwrap_or(0), cx);
 				}
 			}
 			Err(error) => {
@@ -753,9 +809,10 @@ impl History {
 
 	/// looks for the words of the field in another place, where typing goes on
 	fn search_by(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+		let tool = self.tool(cx);
 		self.kind = kind;
 		let words = self.words.update(cx, |words, cx| {
-			words.set_placeholder(Self::placeholder(kind), window, cx);
+			words.set_placeholder(Self::placeholder(kind, tool), window, cx);
 			words.focus(window, cx);
 			words.value()
 		});
@@ -814,6 +871,7 @@ impl History {
 	fn commit_row(&self, listed: &Listed, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
 		let commit = &listed.commit;
 		let avatar = Avatars::square(&commit.email, Self::AVATAR, &self.session, cx);
+		let tool = self.tool(cx);
 		let theme = cx.theme();
 		let selected = self.selected.as_ref() == Some(&commit.hash);
 		let signatures = self.session.read(cx).signatures.read(cx);
@@ -840,6 +898,7 @@ impl History {
 					.child(lossy(&commit.author)),
 			)
 			.child(Badge::line(self.badges.at(&commit.hash), cx))
+			.children(self.marks(commit, index, selected, cx))
 			// the room stays the same without a sign, so that the names end in line
 			.child(div().flex_none().size_4().children(sign))
 			.child(
@@ -860,19 +919,31 @@ impl History {
 					.font_family(theme.mono_font_family.clone())
 					.text_xs()
 					.text_color(quiet)
-					.child(SharedString::from(String::from(Commit::short(&commit.hash)))),
+					.debug_selector(|| format!("id {index}"))
+					.child(match &commit.revision {
+						Some(revision) => {
+							let change = revision.change.short();
+							let looks = change.looks(if selected { white() } else { theme.blue });
+							StyledText::new(change.to_string()).with_highlights(looks)
+						}
+						None => StyledText::new(String::from(Commit::short(&commit.hash))),
+					}),
 			)
-			.child(div().debug_selector(|| format!("subject {index}")).flex_1().truncate().child(lossy(&commit.subject)));
-		let graph = listed.graph.clone().map(GraphCell::render);
+			.child(div().debug_selector(|| format!("subject {index}")).flex_1().truncate().child(commit.words()));
+		let node = Node::of(commit, self.seen.as_ref().and_then(Seen::current));
+		let graph = listed.graph.clone().map(|graph| GraphCell::render(graph, node, tool, cx));
 		let (in_menu, session) = (commit.clone(), self.session.clone());
 		h_flex()
 			.id(index)
-			.on_drag(Dragged::Commit(commit.clone()), |dragged, place, window, cx| {
-				cx.new(|cx| dragged.held_at(place, window, cx))
+			// everything that takes a commit does something of git with it
+			.when(tool == Tool::Git, |row| {
+				row.on_drag(Dragged::Commit(commit.clone()), |dragged, place, window, cx| {
+					cx.new(|cx| dragged.held_at(place, window, cx))
+				})
 			})
 			.debug_selector(|| format!("commit {index}"))
 			.role(Role::ListItem)
-			.aria_label(lossy(&commit.subject))
+			.aria_label(SharedString::from(commit.words()))
 			.h(px(Self::ROW))
 			.w_full()
 			// the graph brings room of its own, and text alone stands in line with the heading
@@ -900,24 +971,66 @@ impl History {
 			})
 	}
 
-	/// which commits the list holds, in words
-	pub fn title(&self) -> String {
+	/// what jj says of a change beside its words: that it can't be changed, has a conflict or several versions
+	fn marks(&self, commit: &Commit, index: usize, selected: bool, cx: &App) -> Option<impl IntoElement + use<>> {
+		let revision = commit.revision.as_ref()?;
+		let theme = cx.theme();
+		let (quiet, loud) = match selected {
+			true => (white(), white()),
+			false => (theme.muted_foreground, theme.danger),
+		};
+		let sign = |name: &'static str, icon: IconName, color: Hsla, words: String| {
+			div()
+				.id(name)
+				.debug_selector(|| format!("{name} {index}"))
+				.flex_none()
+				.tooltip(OpenMenu::hint(words))
+				.child(Icon::new(icon).xsmall().text_color(color))
+		};
+		let trunk = self.seen.as_ref().and_then(|seen| seen.references.as_ref()?.trunk());
+		let lock =
+			revision.immutable.map(|immutable: Immutable| sign("lock", IconName::Lock, quiet, immutable.reason(trunk)));
+		let warns = [
+			(revision.is_divergent(), "divergent", "This change has more than one version"),
+			(revision.is_conflicted, "conflict", "This change has a conflict"),
+		];
+		let warns = warns.into_iter().filter(|(is_so, ..)| *is_so);
+		let warns = warns.map(|(_, name, words)| sign(name, IconName::TriangleAlert, loud, String::from(words)));
+		let word = match (revision.is_hidden, revision.is_divergent()) {
+			(true, _) => Some(("Hidden", quiet)),
+			(_, true) => Some(("Divergent", loud)),
+			_ => None,
+		};
+		let word = word.map(|(word, color)| div().flex_none().text_xs().text_color(color).child(word));
+		Some(h_flex().flex_none().gap_1().children(word).children(warns).children(lock))
+	}
+
+	/// which commits the list holds, in words, and how many bytes of them are the name of what it was picked by
+	fn title_and_name(&self, cx: &App) -> (String, usize) {
 		match &self.scope {
-			Scope::Found(search) if self.is_similar => Query::new(search.words().unwrap_or_default()).similar(),
-			scope => scope.to_string(),
+			Scope::Found(search) if self.is_similar => {
+				let title = Query::new(search.words().unwrap_or_default()).similar();
+				let length = title.len();
+				(title, length)
+			}
+			scope => scope.title(self.tool(cx)),
 		}
+	}
+
+	#[cfg(test)]
+	pub fn title(&self, cx: &App) -> String {
+		self.title_and_name(cx).0
 	}
 
 	/// which commits the list holds, with the way back to all of them
 	fn heading(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
 		let theme = cx.theme();
-		let title = self.title();
-		let (icon, name) = match &self.scope {
-			Scope::Branch { name, .. } => match name.as_bytes().starts_with(b"refs/tags/") {
-				true => (IconName::Tag, Commit::short_name(name).len()),
-				false => (IconName::GitBranch, Commit::short_name(name).len()),
-			},
-			_ => (IconName::GitCommitHorizontal, title.len()),
+		let (title, name) = self.title_and_name(cx);
+		let icon = match (&self.scope, self.tool(cx)) {
+			(Scope::Branch { name, .. }, _) if name.as_bytes().starts_with(b"refs/tags/") => IconName::Tag,
+			(Scope::Branch { .. }, Tool::Git) => IconName::GitBranch,
+			(Scope::Branch { .. }, Tool::Jj) => IconName::Bookmark,
+			_ => IconName::GitCommitHorizontal,
 		};
 		let quiet = HighlightStyle {
 			color: Some(theme.muted_foreground),
@@ -959,14 +1072,9 @@ impl History {
 	/// choice of what its words are looked for in
 	pub fn search_field(this: &Entity<Self>, cx: &App) -> Input {
 		let (view, history) = (this.downgrade(), this.read(cx));
-		let chosen = history.kind;
+		let (chosen, tool) = (history.kind, history.tool(cx));
 		let badge = history.has_badge().then(|| {
-			// the field is narrow, and the menu and the heading have the whole name
-			let name = match chosen {
-				Kind::Hash => "Hash".into(),
-				_ => chosen.to_string().into(),
-			};
-			let kind = BadgeKind::Remote;
+			let (kind, name) = (BadgeKind::Remote, chosen.short_label(tool).into());
 			Badge { kind, name }.render(cx).flex_none()
 		});
 		let kinds = Button::new("search-kind")
@@ -982,7 +1090,7 @@ impl History {
 			.dropdown_menu(move |menu, _, _| {
 				Kind::ALL.into_iter().fold(menu, |menu, kind| {
 					let view = view.clone();
-					let item = PopupMenuItem::new(kind.to_string()).checked(kind == chosen);
+					let item = PopupMenuItem::new(kind.label(tool)).checked(kind == chosen);
 					menu.item(item.on_click(move |_, window, cx| {
 						// the history may be gone by the time the menu is clicked
 						view.update(cx, |this, cx| this.search_by(kind, window, cx)).ok();
@@ -1030,7 +1138,11 @@ impl History {
 		} else if self.scope == Scope::Everything {
 			message(String::from("No commits yet"), theme.muted_foreground).into_any_element()
 		} else {
-			message(String::from("No commits found"), theme.muted_foreground).into_any_element()
+			let nothing = match self.tool(cx) {
+				Tool::Git => "No commits found",
+				Tool::Jj => "No changes found",
+			};
+			message(String::from(nothing), theme.muted_foreground).into_any_element()
 		};
 		let list = div()
 			.id("commit-list")
@@ -1040,10 +1152,10 @@ impl History {
 			.on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_neighbor(false, cx)))
 			.on_action(cx.listener(|this, _: &Copy, window, cx| {
 				let marked = TextSelection::selected_text(window, cx);
-				match this.selected() {
-					Some(hash) if marked.trim_matches('\n').is_empty() => {
-						cx.write_to_clipboard(ClipboardItem::new_string(String::from(hash)))
-					}
+				let listed = this.selected_row().and_then(|row| this.commits.get(row));
+				let change = listed.and_then(|listed| listed.commit.revision.as_ref()).map(|revision| &revision.change);
+				match change.map(ToString::to_string).or(this.selected.clone()) {
+					Some(id) if marked.trim_matches('\n').is_empty() => cx.write_to_clipboard(ClipboardItem::new_string(id)),
 					// marked text is meant before the commit, and the window is what copies it
 					_ => cx.propagate(),
 				}
@@ -1069,15 +1181,21 @@ impl Render for History {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Badge, BadgeKind, Badges, Changeset, Gooey, History, Kind, Pages, Refreshed, Scope, Seen, Session, When},
+		super::{
+			Badge, BadgeKind, Badges, Changeset, Copy, Gooey, History, Kind, Pages, Refreshed, Repository, Scope, Seen,
+			Session, When,
+		},
 		crate::{
 			command::{Effect, Invocation},
 			git::Allowed,
 			sandbox::{Random, Sandbox},
 			ui::signatures::Signatures,
-			vcs::{Commit, Failure, Head, Search},
+			vcs::{ChangeId, Commit, Failure, Head, Search, Tool},
 		},
-		gpui::{App, AppContext, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, point, px, size},
+		gpui::{
+			App, AppContext, Context, Entity, FontWeight, Modifiers, TestAppContext, VisualTestContext, Window, point, px,
+			size, white,
+		},
 		gpui_component::{Root, input::InputEvent},
 		jiff::tz::TimeZone,
 		std::{
@@ -1125,11 +1243,14 @@ mod tests {
 
 		/// the history of a repository in a window of its own, with what the app sets up for its looks
 		pub fn in_window(sandbox: &Sandbox, folder: &Path, app: &mut TestAppContext) -> (Entity<Self>, VisualTestContext) {
+			Self::in_window_of(sandbox.open(folder).into(), app)
+		}
+
+		fn in_window_of(repository: Repository, app: &mut TestAppContext) -> (Entity<Self>, VisualTestContext) {
 			app.update(|cx| {
 				gpui_component::init(cx);
 				Gooey::apply_theme(cx);
 			});
-			let repository = sandbox.open(folder);
 			let mut view = None;
 			let (_, cx) = app.add_window_view(|window, cx| {
 				let session = cx.new(|cx| Session::new(repository, cx));
@@ -1160,10 +1281,10 @@ mod tests {
 		/// the heading and the commits once nothing is on its way anymore
 		fn read(view: &Entity<Self>, cx: &mut VisualTestContext) -> (String, Vec<String>) {
 			Self::until(view, cx, |history, _| !history.pages.asked);
-			view.read_with(cx, |history, _| {
+			view.read_with(cx, |history, cx| {
 				let commits = history.commits.iter();
 				let commits = commits.map(|listed| listed.commit.hash.clone());
-				(history.title(), commits.collect())
+				(history.title(cx), commits.collect())
 			})
 		}
 
@@ -1194,6 +1315,160 @@ mod tests {
 			let list = self.text(folder, &list);
 			list.lines().map(String::from).collect()
 		}
+	}
+
+	#[test]
+	fn seen_test_change_without_a_name_rewritten_in_terminal_shows() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("beside");
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["new", "--no-edit", "--message=beside", "@-"]);
+		let old = sandbox.jj_id(&folder, "subject(beside)");
+		let current = sandbox.jj_id(&folder, "@");
+		let mut app = TestAppContext::single();
+		let (view, mut cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let (heading, commits) = History::read(&view, &mut cx);
+		assert_eq!(heading, "Default Log");
+		assert!(commits.contains(&old) && commits.contains(&current));
+		sandbox.jj(&folder, &["describe", "subject(beside)", "--message=other"]);
+		let new = sandbox.jj_id(&folder, "subject(other)");
+		let (_, commits) = History::refreshed(&view, &mut cx);
+		assert!(commits.contains(&new) && !commits.contains(&old), "{commits:?}");
+		// nothing else has moved
+		assert_eq!(sandbox.jj_id(&folder, "@"), current);
+	}
+
+	#[test]
+	fn arrived_test_selected_change_stays_when_it_gets_another_commit() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("stays");
+		for message in ["one", "two", "three"] {
+			sandbox.jj_commit(&folder, message);
+		}
+		let mut app = TestAppContext::single();
+		let (view, mut cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let old = sandbox.jj_id(&folder, "subject(two)");
+		let row = History::read(&view, &mut cx).1.iter().position(|hash| *hash == old).expect("a row");
+		view.update(&mut cx, |history, cx| history.select(row, cx));
+		let change = sandbox.jj_change(&folder, "subject(two)");
+		sandbox.jj(&folder, &["describe", "subject(two)", "--message=2"]);
+		History::refreshed(&view, &mut cx);
+		let new = sandbox.jj_id(&folder, "subject(2)");
+		assert_ne!(old, new);
+		view.read_with(&cx, |history, cx| assert_eq!(history.on_screen(cx).0, Some(&*new)));
+		// its keys copy the id that stays the same too
+		cx.dispatch_action(Copy);
+		let copied = cx.read_from_clipboard().and_then(|copied| copied.text());
+		assert_eq!(copied, Some(change));
+		// one that is gone leaves the newest
+		sandbox.jj(&folder, &["abandon", "subject(2)"]);
+		let (_, commits) = History::refreshed(&view, &mut cx);
+		view.read_with(&cx, |history, _| assert_eq!(history.selected(), Some(&*commits[0])));
+	}
+
+	#[test]
+	fn commit_row_test_change_id_comes_first_with_its_unique_letters_bold() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("ids");
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let (_view, cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let mut bounds = {
+			let mut cx = cx.clone();
+			move |selector: &'static str| cx.debug_bounds(selector).expect(selector)
+		};
+		assert!(bounds("id 1").right() < bounds("subject 1").left());
+		let change = ChangeId { letters: String::from("kxqzmpvrnwlytosu"), unique: 2, offset: Some(1) };
+		let looks = change.short().looks(white());
+		assert_eq!(change.short().to_string(), "kxqzmpvr/1");
+		assert!(matches!(&looks, [(range, look)] if *range == (0..2) && look.font_weight == Some(FontWeight::BOLD)));
+	}
+
+	#[test]
+	fn line_test_current_change_has_its_sign_in_the_middle() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("sign");
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let (_view, mut cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let mut bounds = |selector: &'static str| cx.debug_bounds(selector).expect(selector);
+		let (row, disc, sign) = (bounds("commit 0"), bounds("current change"), bounds("current sign"));
+		assert_eq!(disc.center(), sign.center());
+		assert_eq!((disc.size, sign.size), (size(px(14.), px(14.)), size(px(10.), px(10.))));
+		// the first lane is twelve wide, and its line runs through the middle
+		assert_eq!(disc.center().x, bounds("graph Current").left() + px(6.));
+		// the line below the row takes one pixel
+		assert!((disc.center().y - row.center().y).abs() <= px(0.5), "{disc:?} in {row:?}");
+	}
+
+	#[test]
+	fn marks_test_lock_conflict_and_divergent_stand_in_the_rows_they_belong_to() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("marks");
+		let merge = sandbox.jj_conflict(&folder);
+		let mut app = TestAppContext::single();
+		let (view, mut cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let commits = History::read(&view, &mut cx).1;
+		let mut rows = |name: &str| {
+			let rows = (0..commits.len()).filter(|row| cx.debug_bounds(format!("{name} {row}").leak()).is_some());
+			rows.map(|row| commits[row].clone()).collect::<Vec<_>>()
+		};
+		assert_eq!(rows("conflict"), [merge]);
+		assert_eq!(rows("lock"), ["0".repeat(40)]);
+		assert_eq!(rows("divergent"), [""; 0]);
+		sandbox.jj_divergent(&folder);
+		let commits = History::refreshed(&view, &mut cx).1;
+		cx.run_until_parked();
+		let divergent = (0..commits.len()).filter(|row| cx.debug_bounds(format!("divergent {row}").leak()).is_some());
+		assert_eq!(divergent.count(), 2);
+	}
+
+	#[test]
+	fn badges_test_bookmark_of_a_remote_shows_where_it_differs_and_a_conflict_at_every_place() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let (view, mut cx) = History::in_window_of(sandbox.open_jj(&folder).into(), &mut app);
+		let drawn = |commit: &str, cx: &VisualTestContext| view.read_with(cx, |history, _| history.badges.drawn(commit));
+		let main = sandbox.jj_id(&folder, "main");
+		// the three others are not followed here, so they stand for themselves
+		assert_eq!(drawn(&main, &cx), ["B main", "R alike@origin", "R theirs@origin", "R topic@origin"]);
+		view.read_with(&cx, |history, _| assert!(history.waiting.is_empty()));
+		sandbox.jj_commit(&folder, "here");
+		sandbox.jj(&folder, &["bookmark", "move", "main", "--to=@-"]);
+		let here = sandbox.jj_id(&folder, "main");
+		History::refreshed(&view, &mut cx);
+		assert_eq!(drawn(&here, &cx), ["B main"]);
+		assert!(drawn(&main, &cx).contains(&String::from("R main@origin")));
+		// what no remote has yet waits to be pushed
+		view.read_with(&cx, |history, _| assert_eq!(history.waiting.keys().collect::<Vec<_>>(), [&here]));
+		let (heading, commits) = History::picked(&view, Some("refs/heads/main"), &mut cx);
+		assert_eq!((heading.as_str(), &commits[0]), ("main \u{203a} main@origin", &here));
+		assert_eq!(History::picked(&view, Some("refs/remotes/origin/theirs"), &mut cx).0, "theirs@origin");
+		History::picked(&view, None, &mut cx);
+		sandbox.commit(&elsewhere, "there", "1\n");
+		sandbox.git(&elsewhere, &["push", "--quiet", "origin", "main"]);
+		sandbox.jj(&folder, &["git", "fetch"]);
+		History::refreshed(&view, &mut cx);
+		let there = sandbox.jj_id(&folder, "main@origin");
+		assert_eq!(drawn(&here, &cx), ["B main??"]);
+		assert_eq!(drawn(&there, &cx), ["B main??", "R main@origin"]);
+	}
+
+	#[test]
+	fn title_test_every_list_in_the_words_of_jj() {
+		for (scope, heading) in [
+			(Scope::Everything, "Default Log"),
+			(Scope::of(Kind::Message, "fix"), "Description: fix"),
+			(Scope::of(Kind::Author, "ada"), "Author: ada"),
+			(Scope::of(Kind::Committer, "ada"), "Committer: ada"),
+			(Scope::of(Kind::Hash, "KXQZ/0"), "Change or Commit ID: kxqz/0"),
+			(Scope::of(Kind::File, "a/b c"), "File: a/b c"),
+		] {
+			assert_eq!(scope.title(Tool::Jj), (String::from(heading), heading.len()));
+		}
+		let menu = Kind::ALL.map(|kind| kind.label(Tool::Jj));
+		assert_eq!(menu, ["Description", "Author", "Committer", "Change or Commit ID", "File"]);
 	}
 
 	#[test]
@@ -1494,7 +1769,7 @@ mod tests {
 			let repository = sandbox.open(folder);
 			let references = smol::block_on(repository.references()).expect("references");
 			let status = smol::block_on(repository.status()).expect("status");
-			Self::of(&Seen { references: Some(references), head: Some(status.head) })
+			Self::of(&Seen { references: Some(references), head: Some(status.head), operation: None }, Tool::Git)
 		}
 	}
 
@@ -1521,7 +1796,7 @@ mod tests {
 	fn of_test_search_field_without_words_asks_for_everything_and_words_stay_as_typed() {
 		for kind in Kind::ALL {
 			for empty in ["", " ", "\t \n"] {
-				assert_eq!(Scope::of(kind, empty), Scope::Everything, "{kind} {empty:?}");
+				assert_eq!(Scope::of(kind, empty), Scope::Everything, "{kind:?} {empty:?}");
 			}
 		}
 		// the words for a message or an author are looked for with their spaces and their case
@@ -1606,7 +1881,7 @@ mod tests {
 			(Scope::Found(Search::File(PathBuf::from("a/b c"))), "History of a/b c"),
 		];
 		for (scope, heading) in headings {
-			assert_eq!(scope.to_string(), heading);
+			assert_eq!(scope.title(Tool::Git).0, heading);
 		}
 		// the answers to a search don't follow each other, so only they have no graph
 		assert!(!Scope::Everything.is_search());
@@ -1775,7 +2050,7 @@ mod tests {
 		let has_waiting = |options: &[&'static str]| {
 			sandbox.git(&folder, options);
 			let references = smol::block_on(sandbox.open(&folder).references());
-			let seen = Seen { references: Some(references.expect("references")), head: None };
+			let seen = Seen { references: Some(references.expect("references")), ..Seen::default() };
 			seen.has_waiting()
 		};
 		// nothing is known yet, as right after a repository was opened
@@ -1801,11 +2076,11 @@ mod tests {
 		let empty = sandbox.repository("empty");
 		assert_eq!(Badges::in_repository(&sandbox, &empty), Badges::default());
 		// nothing is known yet, as right after a repository was opened
-		assert_eq!(Badges::of(&Seen::default()), Badges::default());
-		let detached = Seen { references: None, head: Some(Head::Detached { commit: String::from("abc") }) };
-		assert_eq!(Badges::of(&detached).drawn("abc"), ["H HEAD"]);
-		let unborn = Seen { references: None, head: Some(Head::Unborn { branch: OsString::from("main") }) };
-		assert_eq!(Badges::of(&unborn), Badges::default());
+		assert_eq!(Badges::of(&Seen::default(), Tool::Git), Badges::default());
+		let detached = Seen { head: Some(Head::Detached { commit: String::from("abc") }), ..Seen::default() };
+		assert_eq!(Badges::of(&detached, Tool::Git).drawn("abc"), ["H HEAD"]);
+		let unborn = Seen { head: Some(Head::Unborn { branch: OsString::from("main") }), ..Seen::default() };
+		assert_eq!(Badges::of(&unborn, Tool::Git), Badges::default());
 		// a branch whose name is no valid text still has a badge
 		let odd = sandbox.repository("odd");
 		sandbox.commit(&odd, "file", "one\n");

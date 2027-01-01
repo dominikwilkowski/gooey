@@ -1,5 +1,5 @@
 use {
-	super::{Field, Upstream},
+	super::{Field, Immutable, Upstream},
 	crate::command::Redacted,
 	std::{
 		ffi::{OsStr, OsString},
@@ -18,8 +18,8 @@ pub struct Branch {
 	pub follows: Option<Place>,
 	/// whether this is the branch that is checked out
 	pub is_head: bool,
-	/// whether jj refuses to change the commit, which git never does
-	pub is_immutable: bool,
+	/// why jj refuses to change the commit, which git never does
+	pub immutable: Option<Immutable>,
 	/// the other places of a bookmark of jj that was moved here and elsewhere, and nothing where it is in no conflict
 	/// empty where it was deleted on one side
 	pub also_at: Option<Vec<String>>,
@@ -32,7 +32,7 @@ pub struct Branch {
 pub struct RemoteBranch {
 	pub name: OsString,
 	pub commit: String,
-	pub is_immutable: bool,
+	pub immutable: Option<Immutable>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub struct Tag {
 	pub object: String,
 	/// what the tag leads to in the end, which is the commit that the history shows the tag at
 	pub commit: String,
-	pub is_immutable: bool,
+	pub immutable: Option<Immutable>,
 }
 
 /// one of the folders that share a repository of jj, each with a current change of its own
@@ -101,6 +101,11 @@ impl References {
 	pub fn tag(&self, shown: &str) -> Option<&OsStr> {
 		let tags = self.tags.iter().map(|tag| tag.name.as_os_str());
 		Self::only(tags.filter(|name| name.to_string_lossy() == shown))
+	}
+
+	/// the name of the trunk of jj without its remote, and nothing where it is no bookmark of one
+	pub fn trunk(&self) -> Option<&str> {
+		Some(self.defaults.first()?.to_str()?.split_once('/')?.1)
 	}
 
 	/// the remote that goes by a name as the lists show it

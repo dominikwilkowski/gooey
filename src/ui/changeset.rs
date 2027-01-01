@@ -8,7 +8,7 @@ use {
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::DiffRow,
 		file_row::FileRow,
-		history::{Badge, When},
+		history::{Badge, BadgeKind, When},
 		hosted_signature::HostedSignatures,
 		message_images::MessageImages,
 		message_view::MessageView,
@@ -25,7 +25,7 @@ use {
 	},
 	crate::{
 		git::StashedFile,
-		vcs::{Body, Change, Commit, Details, Failure, FileDiff, LineKind, Person},
+		vcs::{Body, Change, ChangeId, Commit, Details, Failure, FileDiff, LineKind, Person, Tool},
 	},
 	gpui::{
 		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FontWeight, HitboxBehavior, Hsla,
@@ -150,10 +150,28 @@ impl ChangesetRow {
 	}
 }
 
+/// what a field of the details says
+enum Value {
+	Text(SharedString),
+	/// ids that a click copies, each in a line of its own with words behind it
+	Ids(Vec<(CopiedHash, SharedString)>),
+}
+
+impl Value {
+	fn is_empty(&self) -> bool {
+		match self {
+			Self::Text(text) => text.is_empty(),
+			Self::Ids(ids) => ids.is_empty(),
+		}
+	}
+}
+
 /// everything that is read about one commit
 struct Content {
+	/// only jj has it
+	change: Option<ChangeId>,
 	author: OsString,
-	fields: Vec<(&'static str, SharedString)>,
+	fields: Vec<(&'static str, Value)>,
 	message: SharedString,
 	files: Vec<ChangedFile>,
 	summary: SharedString,
@@ -163,6 +181,7 @@ struct Content {
 impl Content {
 	fn of(details: &Details, files: &[FileDiff], zone: &TimeZone) -> Self {
 		Self {
+			change: details.revision.as_ref().map(|revision| revision.change.clone()),
 			author: details.author.email.clone(),
 			fields: Self::fields(details, zone),
 			// the line feeds that end a message would only be an empty line below it
@@ -174,21 +193,43 @@ impl Content {
 	}
 
 	/// who made the commit, when, and under which hashes
-	fn fields(details: &Details, zone: &TimeZone) -> Vec<(&'static str, SharedString)> {
-		let person = |person: &Person| format!("{} <{}>", person.name.to_string_lossy(), person.email.to_string_lossy());
+	fn fields(details: &Details, zone: &TimeZone) -> Vec<(&'static str, Value)> {
+		let person = |person: &Person| {
+			let (name, email) = (person.name.to_string_lossy(), person.email.to_string_lossy());
+			Value::Text(format!("{name} <{email}>").into())
+		};
+		let when = |person: &Person| Value::Text(When::exact(person.when, zone).into());
+		let hash = |hash: &str| (CopiedHash::new(hash, hash), SharedString::default());
 		// a merge has a line for each parent, and the first commit of a history has none
-		let parents = details.parents.join("\n");
-		let fields = [
-			("Author", person(&details.author)),
-			("Author Date", When::exact(details.author.when, zone)),
-			("Committer", person(&details.committer)),
-			("Committer Date", When::exact(details.committer.when, zone)),
-			("Commit Hash", details.hash.clone()),
-			("Parent Hash", parents),
-			("Tree Hash", details.tree.clone()),
-		];
-		let fields = fields.into_iter().filter(|(_, value)| !value.is_empty());
-		fields.map(|(name, value)| (name, SharedString::from(value))).collect()
+		let parents = details.parents.iter().map(|parent| match &parent.change {
+			Some((change, subject)) => (CopiedHash::change(change, true), change.described(subject).into()),
+			None => hash(&parent.hash),
+		});
+		let parents = Value::Ids(parents.collect());
+		let commit = Value::Ids(vec![hash(&details.hash)]);
+		let fields = match &details.revision {
+			Some(revision) => vec![
+				("Change", Value::Ids(vec![(CopiedHash::change(&revision.change, false), SharedString::default())])),
+				("Commit", commit),
+				("Parent", parents),
+				// nobody made the first change of all
+				(
+					"Author",
+					if revision.change.is_root() { Value::Text(SharedString::default()) } else { person(&details.author) },
+				),
+				("Date", when(&details.author)),
+			],
+			None => vec![
+				("Author", person(&details.author)),
+				("Author Date", when(&details.author)),
+				("Committer", person(&details.committer)),
+				("Committer Date", when(&details.committer)),
+				("Commit Hash", commit),
+				("Parent Hash", parents),
+				("Tree Hash", Value::Ids(vec![hash(&details.tree)])),
+			],
+		};
+		fields.into_iter().filter(|(_, value)| !value.is_empty()).collect()
 	}
 
 	/// how much the commit changed, in words
@@ -458,7 +499,7 @@ impl Changeset {
 				let (details, files) = future::zip(repository.details(&asked), repository.changes_of(&asked, &[])).await;
 				// a large commit takes long enough to turn into rows that it must not happen where the window is drawn
 				let (details, mut files) = (details?, files?);
-				let beside = details.parents.get(2).filter(|_| of_stashes);
+				let beside = details.parents.get(2).filter(|_| of_stashes).map(|parent| &parent.hash);
 				let tracked = files.len();
 				if let Some(beside) = beside {
 					files.extend(repository.changes_of(OsStr::new(beside), &[]).await?);
@@ -600,22 +641,35 @@ impl Changeset {
 		cx: &Context<Self>,
 	) -> impl IntoElement + use<> {
 		let fields = content.fields.iter();
-		let fields = fields.map(|(name, value)| match name.ends_with(" Hash") {
-			true => {
-				let hashes = value.lines().map(|hash| CopiedHash::new(hash, hash));
-				Self::field(name, v_flex().items_start().children(hashes), cx)
+		let fields = fields.map(|(name, value)| match value {
+			Value::Ids(ids) => {
+				let ids = ids.iter().enumerate().map(|(line, (id, words))| {
+					if words.is_empty() {
+						return id.clone().into_any_element();
+					}
+					let words = SelectableText::new((*name, line), words.clone()).in_paint_order();
+					let words = div().flex_1().min_w_0().truncate().child(words);
+					h_flex().max_w_full().gap_2().child(id.clone()).child(words).into_any_element()
+				});
+				Self::field(name, v_flex().items_start().children(ids), cx)
 			}
-			false => {
-				let value = SelectableText::new(*name, value.clone());
+			Value::Text(text) => {
+				let value = SelectableText::new(*name, text.clone());
 				Self::field(name, value.in_paint_order(), cx)
 			}
 		});
 		// the list beside this one has the same badges, and a test that looks for one there must not find it here
-		let badges = shown.badges.iter().map(|badge| badge.render(cx).debug_selector(|| String::from("ref")));
-		let refs = (!shown.badges.is_empty()).then(|| {
-			let badges = h_flex().flex_wrap().gap_1().children(badges);
-			Self::field("Refs", badges, cx)
-		});
+		let refs = |name: &'static str, is_one: fn(&Badge) -> bool| {
+			let badges = shown.badges.iter().filter(|badge| is_one(badge));
+			let badges = badges.map(|badge| badge.render(cx).debug_selector(|| String::from("ref"))).collect::<Vec<_>>();
+			(!badges.is_empty()).then(|| Self::field(name, h_flex().flex_wrap().gap_1().children(badges), cx))
+		};
+		let refs = match content.change {
+			None => [refs("Refs", |_| true), None],
+			Some(_) => {
+				[refs("Bookmarks", |badge| badge.kind != BadgeKind::Tag), refs("Tags", |badge| badge.kind == BadgeKind::Tag)]
+			}
+		};
 		let signature = signature.map(|[words, key]| {
 			let words = SelectableText::new("Signature", words).in_paint_order();
 			let quiet = |name: &'static str, words: SharedString| {
@@ -627,7 +681,14 @@ impl Changeset {
 			let words = v_flex().child(words).children(key).children(hosted);
 			Self::field("Signature", words, cx)
 		});
-		v_flex().flex_grow_1().flex_basis(px(280.)).min_w_0().gap_1().children(fields).children(signature).children(refs)
+		v_flex()
+			.flex_grow_1()
+			.flex_basis(px(280.))
+			.min_w_0()
+			.gap_1()
+			.children(fields)
+			.children(signature)
+			.children(refs.into_iter().flatten())
 	}
 
 	/// what the commit says, as tall as it is, or cut with a soft edge where it would push the files too far down
@@ -757,6 +818,7 @@ impl Changeset {
 			// a stash is a merge to git and to nobody else
 			(true, _) => "This stash changes no files",
 			(false, true) => "This merge changes no files",
+			(false, false) if content.change.is_some() => "This change is empty",
 			(false, false) => "This commit changes no files",
 		}
 	}
@@ -827,8 +889,8 @@ impl Changeset {
 					row.on_drag(dragged, |dragged, place, window, cx| dragged.held_at(place, window, cx))
 				});
 				let about = (file.name.clone(), number);
-				let row = RowMenu::new(row, about, Outline::Square, move |menu, _, _| {
-					let menu = Self::menu(menu, path.clone(), commit.clone(), session.clone());
+				let row = RowMenu::new(row, about, Outline::Square, move |menu, _, cx| {
+					let menu = Self::menu(menu, path.clone(), commit.clone(), session.clone(), cx);
 					let Some(stashed) = in_stash.clone() else {
 						return menu;
 					};
@@ -876,10 +938,10 @@ impl Changeset {
 	}
 
 	/// the menu of a file of the commit, in which one that the commit deleted has nothing to show
-	pub fn menu(menu: PopupMenu, path: Option<PathBuf>, commit: String, session: Entity<Session>) -> PopupMenu {
+	pub fn menu(menu: PopupMenu, path: Option<PathBuf>, commit: String, session: Entity<Session>, cx: &App) -> PopupMenu {
 		let is_gone = path.is_none();
 		let (file, shows_history) = (path.clone(), session.clone());
-		let blame = PopupMenuItem::new("Blame").on_click(move |_, _, cx| {
+		let blame = PopupMenuItem::new(session.read(cx).repository.tool().blame()).on_click(move |_, _, cx| {
 			if let Some(path) = path.clone() {
 				BlameWindow::open(&session, Some(commit.clone()), path, cx);
 			}
@@ -1096,9 +1158,19 @@ impl Changeset {
 
 impl Render for Changeset {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let tool = self.session.read(cx).repository.tool();
+		let word = match tool {
+			Tool::Git => "commit",
+			Tool::Jj => "change",
+		};
 		let content = self.shown.as_ref().map(|shown| &shown.content);
 		let content = content.and_then(Loaded::ready);
 		let avatar = content.map(|content| Avatars::square(&content.author, Self::AVATAR, &self.session, cx));
+		let id = self.shown.as_ref().and_then(|shown| match tool {
+			Tool::Git => Some(CopiedHash::new(Commit::short(&shown.commit), &shown.commit)),
+			// jj says the change only with everything else
+			Tool::Jj => Some(CopiedHash::change(content?.change.as_ref()?, true)),
+		});
 		let shown = self.shown.as_ref().filter(|_| content.is_some());
 		let signatures = self.session.read(cx).signatures.clone();
 		let signature =
@@ -1114,7 +1186,7 @@ impl Render for Changeset {
 		let pane = v_flex().size_full().bg(theme.background);
 		let message = |text: String, color: Hsla| div().p_3().text_color(color).child(text);
 		let Some(shown) = &self.shown else {
-			return pane.child(message(String::from("No commit selected"), theme.muted_foreground));
+			return pane.child(message(format!("No {word} selected"), theme.muted_foreground));
 		};
 		let heading = h_flex()
 			.flex_none()
@@ -1128,7 +1200,7 @@ impl Render for Changeset {
 					.font_family(theme.mono_font_family.clone())
 					.font_weight(FontWeight::MEDIUM)
 					.text_color(theme.muted_foreground)
-					.child(CopiedHash::new(Commit::short(&shown.commit), &shown.commit)),
+					.children(id),
 			)
 			.child(div().flex_1())
 			// the message with its images is out of sight while the files show
@@ -1140,10 +1212,10 @@ impl Render for Changeset {
 			return pane.child(div().flex_1().min_h_0().child(tree.clone()));
 		}
 		match &shown.content {
-			Loaded::Loading => pane.child(message(String::from("Loading the commit\u{2026}"), theme.muted_foreground)),
+			Loaded::Loading => pane.child(message(format!("Loading the {word}\u{2026}"), theme.muted_foreground)),
 			// nothing was changed by reading, so the words for a change that was stopped would be wrong
 			Loaded::Failed(Failure::Stopped) => {
-				pane.child(message(String::from("Stopped. Click the commit again to load it."), theme.muted_foreground))
+				pane.child(message(format!("Stopped. Click the {word} again to load it."), theme.muted_foreground))
 			}
 			Loaded::Failed(error) => pane.child(message(error.to_string(), theme.danger)),
 			Loaded::Ready(content) => {
@@ -1190,13 +1262,13 @@ mod tests {
 	use {
 		super::{
 			BlameWindow, ChangedFile, ChangedImage, Changeset, ChangesetRow, Content, FileHistoryWanted, Gooey, ImageChange,
-			Shown,
+			Shown, Value,
 		},
 		crate::{
 			command::{Effect, Invocation},
 			sandbox::Sandbox,
 			ui::{diff_row::DiffRow, history::History, image_heading::ImageHeading, session::Session, stashes::Stashes},
-			vcs::{Body, Change, Details, FileDiff, Person},
+			vcs::{Body, Change, ChangeId, Details, FileDiff, Parent, Person, Revision},
 		},
 		gpui::{
 			App, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
@@ -1360,6 +1432,18 @@ mod tests {
 		}
 	}
 
+	impl Value {
+		fn drawn(&self) -> String {
+			match self {
+				Self::Text(text) => text.to_string(),
+				Self::Ids(ids) => {
+					let lines = ids.iter().map(|(id, words)| format!("{} {words}", id.shown()));
+					lines.map(|line| String::from(line.trim_end())).collect::<Vec<_>>().join("\n")
+				}
+			}
+		}
+	}
+
 	impl ChangedFile {
 		/// the files of a commit as the list names them, each with the letter of its change
 		fn listed(sandbox: &Sandbox, folder: &Path, commit: &str) -> Vec<(Option<Change>, String)> {
@@ -1490,7 +1574,7 @@ mod tests {
 		};
 		let drawn = |details: &Details| {
 			let fields = Content::fields(details, &TimeZone::UTC).into_iter();
-			fields.map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>()
+			fields.map(|(name, value)| format!("{name}: {}", value.drawn())).collect::<Vec<_>>()
 		};
 		// no parent in a first commit, and no date where the commit holds none
 		assert_eq!(
@@ -1503,8 +1587,42 @@ mod tests {
 				&format!("Tree Hash: {}", "cd".repeat(32)),
 			]
 		);
-		details.parents = vec![String::from("1111"), String::from("2222")];
+		details.parents = ["1111", "2222"].map(|hash| Parent { hash: String::from(hash), change: None }).to_vec();
 		assert_eq!(drawn(&details)[4], "Parent Hash: 1111\n2222");
+	}
+
+	#[test]
+	fn details_test_change_and_commit_id_both_show() {
+		let change = |letter: &str, unique, offset| ChangeId { letters: letter.repeat(32), unique, offset };
+		let revision =
+			|change| Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let parent = |change, words: &str| Parent { hash: "cd".repeat(20), change: Some((change, words.into())) };
+		let person = |when| Person { name: "Ada".into(), email: "ada@example.org".into(), when };
+		let mut details = Details {
+			hash: "ab".repeat(20),
+			parents: vec![parent(change("l", 9, None), "Above it"), parent(change("m", 1, Some(1)), "")],
+			author: person(Some(0)),
+			committer: person(Some(1)),
+			revision: Some(Box::new(revision(change("k", 2, None)))),
+			..Details::default()
+		};
+		let drawn = |details: &Details| {
+			let fields = Content::fields(details, &TimeZone::UTC).into_iter();
+			fields.map(|(name, value)| format!("{name}: {}", value.drawn())).collect::<Vec<_>>()
+		};
+		let expected = [
+			format!("Change: {}", "k".repeat(32)),
+			format!("Commit: {}", "ab".repeat(20)),
+			// never less than what names it, and by its number where there are several
+			String::from("Parent: lllllllll Above it\nmmmmmmmm/1 (no description set)"),
+			String::from("Author: Ada <ada@example.org>"),
+			String::from("Date: 1 January 1970 at 12:00:00 AM UTC"),
+		];
+		assert_eq!(drawn(&details), expected);
+		// the first commit of all, which nobody made
+		details =
+			Details { hash: "0".repeat(40), revision: Some(Box::new(revision(change("z", 1, None)))), ..Details::default() };
+		assert_eq!(drawn(&details), [format!("Change: {}", "z".repeat(32)), format!("Commit: {}", "0".repeat(40))]);
 	}
 
 	#[test]
@@ -1728,7 +1846,7 @@ mod tests {
 		cx.run_until_parked();
 		let fields = Changeset::read(&view, &cx, |shown| {
 			let fields = &shown.content.ready().expect("a commit").fields;
-			fields.iter().map(|(_, value)| format!("{value}\n")).collect::<String>()
+			fields.iter().map(|(_, value)| format!("{}\n", value.drawn())).collect::<String>()
 		});
 		let first = Changeset::place(String::from("field Author"), &mut cx).origin;
 		let last = Changeset::place(String::from("line 1:2"), &mut cx).bottom_right();

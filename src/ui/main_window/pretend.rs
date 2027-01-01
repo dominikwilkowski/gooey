@@ -115,7 +115,7 @@ impl MainWindow {
 				label: label.into(),
 				icon,
 				marks,
-				sign,
+				sign: sign.map(|sign| (sign, None)),
 				arrives,
 				selected: index == picked,
 				on_click: Some(Box::new(move |_, window, cx| clicked(index, window, cx))),

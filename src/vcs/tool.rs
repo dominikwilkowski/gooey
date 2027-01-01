@@ -1,6 +1,8 @@
 use {
+	super::Commit,
 	smol::fs,
 	std::{
+		ffi::OsStr,
 		fmt::{self, Display, Formatter},
 		path::Path,
 	},
@@ -29,6 +31,23 @@ impl Tool {
 			}
 		}
 		None
+	}
+
+	/// the short name of a branch or a tag, where jj puts the remote behind a bookmark
+	pub fn short_name(self, full: &OsStr) -> String {
+		let named = full.to_str().and_then(|full| full.strip_prefix("refs/remotes/"));
+		match (self, named.and_then(|named| named.split_once('/'))) {
+			(Self::Jj, Some((remote, bookmark))) => format!("{bookmark}@{remote}"),
+			_ => Commit::short_name(full),
+		}
+	}
+
+	/// what it calls the lines of who changed what
+	pub fn blame(self) -> &'static str {
+		match self {
+			Self::Git => "Blame",
+			Self::Jj => "Annotate",
+		}
 	}
 
 	/// the name of its file, and what i type for it

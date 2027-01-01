@@ -49,7 +49,7 @@ impl Blame {
 				let hash = Field::hash(hash)?;
 				let author = Person::parse([next()?, next()?, next()?]);
 				let (summary, before) = (next()?, next()?);
-				let revision = [next()?, next()?, next()?, next()?, next()?, next()?];
+				let revision = [next()?, next()?, next()?, next()?, next()?, next()?, next()?];
 				commit = *places.entry(hash.clone()).or_insert(blame.commits.len());
 				if commit == blame.commits.len() {
 					// the first parent comes first, and a file that came from two of them began in neither
@@ -142,7 +142,7 @@ mod tests {
 		assert_eq!(older.previous, None);
 		assert!(!newer.is_uncommitted());
 		let change = |revset| sandbox.jj_change(&folder, revset);
-		let known = blame.commits.iter().map(|commit| commit.revision.as_ref().expect("a revision").change.clone());
+		let known = blame.commits.iter().map(|commit| commit.revision.as_ref().expect("a revision").change.letters.clone());
 		assert_eq!(known.collect::<Vec<_>>(), [change("@-"), change("@--")]);
 		// as it was in a commit
 		let before = sandbox.annotated(&folder, "self.rs", Some(&first)).expect("a blame");

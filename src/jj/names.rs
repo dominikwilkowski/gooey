@@ -2,7 +2,7 @@ use {
 	super::Repository,
 	crate::{
 		command::{Effect, Invocation},
-		vcs::{Branch, Failure, Field, Place, References, RemoteBranch, Tag, Unreadable, Upstream, Workspace},
+		vcs::{Branch, Failure, Field, Immutable, Place, References, RemoteBranch, Tag, Unreadable, Upstream, Workspace},
 	},
 	smol::future,
 	std::{
@@ -19,7 +19,7 @@ struct Listed<'output> {
 	/// every place that it has, which are several in a conflict, and none where it was deleted here
 	commits: Vec<String>,
 	is_conflicted: bool,
-	is_immutable: bool,
+	immutable: Option<Immutable>,
 	/// how far a bookmark of a remote is ahead of the one here that follows it, and how far behind
 	ahead_behind: Option<(usize, usize)>,
 	/// two for the bookmark of a remote that the settings call the trunk, as they do in a clone, and one for any that
@@ -29,13 +29,12 @@ struct Listed<'output> {
 }
 
 impl<'output> Listed<'output> {
-	const TEMPLATE: [&'static str; 8] = [
+	const TEMPLATE: [&'static str; 7] = [
 		// without the quotes that jj puts around a name with a sign of its languages in it
 		"stringify(name)",
 		"if(remote, stringify(remote))",
 		"added_targets.map(|commit| if(commit, commit.commit_id())).join(\" \")",
 		"if(conflict, \"+\", \"-\")",
-		"if(normal_target, if(normal_target.immutable(), \"+\", \"-\"), \"-\")",
 		"if(remote && tracking_present, tracking_ahead_count.lower() ++ \" \" ++ tracking_behind_count.lower())",
 		// the trunk can be anything, and mostly names one bookmark or takes the first that is there of some
 		"if(remote && normal_target, if(normal_target.contained_in(\"trunk()\"), \
@@ -46,8 +45,15 @@ impl<'output> Listed<'output> {
 		 revset(normal_target.commit_id() ++ \"..@ ~ (@ & empty() & description(exact:''))\").len()))",
 	];
 
+	/// what stands above, and why the commit can't be changed
+	fn template() -> String {
+		let immutable = Immutable::TEMPLATE.replace("self.", "normal_target.");
+		let immutable = format!("if(normal_target, {immutable}, \"-\")");
+		Repository::template(&[&Self::TEMPLATE[..], &[&immutable]].concat())
+	}
+
 	fn parse(fields: &[&'output [u8]]) -> Option<Self> {
-		let [name, remote, commits, conflict, immutable, counts, trunk, behind] = fields else {
+		let [name, remote, commits, conflict, counts, trunk, behind, immutable] = fields else {
 			return None;
 		};
 		let counts = Field::split_once(counts, b" ");
@@ -57,7 +63,7 @@ impl<'output> Listed<'output> {
 			remote: str::from_utf8(remote).ok()?,
 			commits: commits.map(Field::hash).collect::<Option<_>>()?,
 			is_conflicted: *conflict == b"+",
-			is_immutable: *immutable == b"+",
+			immutable: Immutable::parse(immutable)?,
 			ahead_behind: counts.and_then(|(ahead, behind)| Some((Field::number(ahead)?, Field::number(behind)?))),
 			trunk: Field::number(trunk).unwrap_or(0),
 			behind: Field::number(behind).unwrap_or(0),
@@ -103,7 +109,7 @@ impl References {
 					branch: Self::full("refs/heads", OsStr::new(there.name)),
 				}),
 				is_head: false,
-				is_immutable: bookmark.is_immutable,
+				immutable: bookmark.immutable,
 				also_at: bookmark.is_conflicted.then(|| others.to_vec()),
 				behind: bookmark.behind,
 			});
@@ -115,7 +121,7 @@ impl References {
 		self.defaults.extend(default.map(|default| default.in_full()));
 		self.remote_branches.extend(there.iter().filter_map(|bookmark| {
 			let commit = bookmark.commits.first()?.clone();
-			Some(RemoteBranch { name: bookmark.in_full(), commit, is_immutable: bookmark.is_immutable })
+			Some(RemoteBranch { name: bookmark.in_full(), commit, immutable: bookmark.immutable })
 		}));
 		// my own settings of jj can name another order
 		self.branches.sort_by(|one, other| one.name.cmp(&other.name));
@@ -126,8 +132,8 @@ impl References {
 		let here = listed.iter().filter(|tag| tag.remote.is_empty());
 		self.tags.extend(here.filter_map(|tag| {
 			let commit = tag.commits.first()?.clone();
-			let (name, is_immutable) = (OsString::from(tag.name), tag.is_immutable);
-			Some(Tag { name, object: commit.clone(), commit, is_immutable })
+			let (name, immutable) = (OsString::from(tag.name), tag.immutable);
+			Some(Tag { name, object: commit.clone(), commit, immutable })
 		}));
 		self.tags.sort_by(|one, other| one.name.cmp(&other.name));
 	}
@@ -153,15 +159,16 @@ impl Workspace {
 impl Repository {
 	/// every bookmark, tag, remote and workspace in one state of the repository
 	pub(super) async fn references(&self, operation: &str) -> Result<References, Failure> {
-		let bookmarks = self.list(operation, &["bookmark", "list", "--all-remotes"], &Listed::TEMPLATE);
-		let tags = self.list(operation, &["tag", "list"], &Listed::TEMPLATE);
-		let workspaces = self.list(operation, &["workspace", "list"], &Workspace::TEMPLATE);
+		let (named, workspaces) = (Listed::template(), Self::template(&Workspace::TEMPLATE));
+		let bookmarks = self.list(operation, &["bookmark", "list", "--all-remotes"], &named);
+		let tags = self.list(operation, &["tag", "list"], &named);
+		let workspaces = self.list(operation, &["workspace", "list"], &workspaces);
 		let ((bookmarks, tags), (workspaces, remotes)) =
 			future::zip(future::zip(bookmarks, tags), future::zip(workspaces, self.git.remote_references())).await;
 		let (bookmarks, tags, workspaces) = (bookmarks?, tags?, workspaces?);
 		let unreadable = || Failure::Unreadable(Unreadable::References);
 		let names = |output| {
-			let listed = Self::fields(output, Listed::TEMPLATE.len()).map(|fields| Listed::parse(&fields));
+			let listed = Self::fields(output, Listed::TEMPLATE.len() + 1).map(|fields| Listed::parse(&fields));
 			// what jj calls the remote of git is its own copy of the names here
 			let listed = listed.filter(|listed| listed.as_ref().is_none_or(|listed| listed.remote != "git"));
 			listed.collect::<Option<Vec<_>>>().ok_or_else(unreadable)
@@ -175,8 +182,8 @@ impl Repository {
 	}
 
 	/// what a list of jj says in one state of the repository, where a zero byte stands behind every part
-	async fn list(&self, operation: &str, list: &[&'static str], parts: &[&str]) -> Result<Vec<u8>, Failure> {
-		let template = format!("{} ++ \"\\0\"", Self::template(parts));
+	async fn list(&self, operation: &str, list: &[&'static str], parts: &str) -> Result<Vec<u8>, Failure> {
+		let template = format!("{parts} ++ \"\\0\"");
 		let list = |folder: &Path| {
 			Invocation::jj(Effect::Reads, folder, list).option("--at-operation", operation).option("--template", template)
 		};
@@ -199,7 +206,7 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			sandbox::Sandbox,
-			vcs::{Branch, Place, References, Upstream, Workspace},
+			vcs::{Branch, Immutable, Place, References, Upstream, Workspace},
 		},
 		std::{
 			ffi::{OsStr, OsString},
@@ -243,8 +250,10 @@ mod tests {
 		let references = sandbox.jj_references(&folder);
 		assert_eq!(references.defaults, ["origin/main"]);
 		let remote =
-			references.remote_branches.iter().map(|branch| (branch.name.to_str().unwrap_or_default(), branch.is_immutable));
-		let theirs = [("origin/alike", true), ("origin/main", true), ("origin/theirs", true), ("origin/topic", true)];
+			references.remote_branches.iter().map(|branch| (branch.name.to_str().unwrap_or_default(), branch.immutable));
+		// all of them stand at the commit that the trunk is at
+		let theirs = ["origin/alike", "origin/main", "origin/theirs", "origin/topic"];
+		let theirs = theirs.map(|name| (name, Some(Immutable::InTrunk)));
 		// none of the remote that jj calls git
 		assert_eq!(remote.collect::<Vec<_>>(), theirs);
 		assert_eq!(references.remotes, ["origin"]);
@@ -280,11 +289,11 @@ mod tests {
 		assert_eq!(topic.upstream, Some(Upstream { name: "origin/topic".into(), ahead_behind: Some((3, 1)) }));
 		assert_eq!(topic.follows, Some(Place { remote: "origin".into(), branch: "refs/heads/topic".into() }));
 		// an empty change without a word is nothing that it is behind of
-		assert_eq!((topic.behind, topic.is_immutable, topic.is_head, &topic.also_at), (0, false, false, &None));
+		assert_eq!((topic.behind, topic.immutable, topic.is_head, &topic.also_at), (0, None, false, &None));
 		let mine = references.bookmark("mine");
 		assert_eq!((mine.behind, &mine.upstream, &mine.follows), (1, &None, &None));
 		let main = references.bookmark("main");
-		assert_eq!((main.behind, main.is_immutable), (0, true));
+		assert_eq!((main.behind, main.immutable), (0, Some(Immutable::InTrunk)));
 		fs::write(folder.join("edit"), "1").expect("a file");
 		sandbox.jj(&folder, &["status"]);
 		let references = sandbox.jj_references(&folder);
@@ -343,8 +352,8 @@ mod tests {
 		let references = sandbox.jj_references(&folder);
 		let names = references.branches.iter().map(|branch| &*branch.name).collect::<Vec<_>>();
 		assert_eq!(names, ["a/b", "quo\"te", "with space", "\u{fc}"].map(OsStr::new));
-		let tags = references.tags.iter().map(|tag| (&*tag.name, &tag.commit, tag.is_immutable)).collect::<Vec<_>>();
-		assert_eq!(tags, [(OsStr::new("v1"), &sandbox.jj_id(&folder, "v1"), true)]);
+		let tags = references.tags.iter().map(|tag| (&*tag.name, &tag.commit, tag.immutable)).collect::<Vec<_>>();
+		assert_eq!(tags, [(OsStr::new("v1"), &sandbox.jj_id(&folder, "v1"), Some(Immutable::BySettings))]);
 		let top = folder.canonicalize().expect("a folder");
 		let workspace = |name: &str, folder: PathBuf, revset: &str| Workspace {
 			name: OsString::from(name),

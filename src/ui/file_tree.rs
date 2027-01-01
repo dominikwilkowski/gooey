@@ -493,8 +493,8 @@ impl FileTree {
 			Some((file, commit)) => {
 				let session = self.session.clone();
 				let about = (SharedString::from(row.path), index);
-				let menu = move |menu, _: &mut Window, _: &mut Context<PopupMenu>| {
-					Changeset::menu(menu, Some(file.clone()), commit.clone(), session.clone())
+				let menu = move |menu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+					Changeset::menu(menu, Some(file.clone()), commit.clone(), session.clone(), cx)
 				};
 				RowMenu::new(line, about, Outline::Square, menu).into_any_element()
 			}

@@ -78,6 +78,20 @@ impl Commit {
 		hash.get(..8).unwrap_or(hash)
 	}
 
+	/// the first line of the message, where jj also says that one is missing or that no file changed
+	pub fn words(&self) -> String {
+		let Some(revision) = &self.revision else {
+			return self.subject.to_string_lossy().into_owned();
+		};
+		let words = revision.change.described(&self.subject);
+		if revision.is_empty && !revision.change.is_root() { format!("(empty) {words}") } else { words }
+	}
+
+	/// the change of jj that this is a version of, by all of its letters
+	pub fn change(&self) -> Option<&str> {
+		Some(&self.revision.as_ref()?.change.letters)
+	}
+
 	/// a branch or a tag by its short name, and a commit by the start of its hash
 	pub fn short_name(name: &OsStr) -> String {
 		let name = name.to_string_lossy();
@@ -100,7 +114,29 @@ pub enum Waiting {
 
 #[cfg(test)]
 mod tests {
-	use super::Commit;
+	use super::{super::ChangeId, Commit, Revision};
+
+	#[test]
+	fn words_test_change_without_words_or_files_says_so_as_jj_writes_it() {
+		let commit = |letters: &str, subject: &str, is_empty| Commit {
+			subject: subject.into(),
+			revision: Some(Box::new(Revision {
+				change: ChangeId { letters: letters.repeat(32), unique: 1, offset: None },
+				immutable: None,
+				is_empty,
+				is_conflicted: false,
+				is_hidden: false,
+			})),
+			..Commit::default()
+		};
+		assert_eq!(commit("k", "Fix it", false).words(), "Fix it");
+		assert_eq!(commit("k", "", false).words(), "(no description set)");
+		assert_eq!(commit("k", "Fix it", true).words(), "(empty) Fix it");
+		assert_eq!(commit("k", "", true).words(), "(empty) (no description set)");
+		assert_eq!(commit("z", "", true).words(), "root()");
+		// git has commits without a message too, and says nothing of them
+		assert_eq!(Commit { revision: None, ..commit("k", "", true) }.words(), "");
+	}
 
 	#[test]
 	fn short_test_hash_of_any_length_and_none() {

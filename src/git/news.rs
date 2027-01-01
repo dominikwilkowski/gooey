@@ -173,7 +173,7 @@ impl Repository {
 			let commits = String::from_utf8_lossy(&commits);
 			let commits = commits.lines().map(|commit| {
 				let (name, commit) = (followed.name.clone(), String::from(commit));
-				RemoteBranch { name, commit, is_immutable: false }
+				RemoteBranch { name, commit, immutable: None }
 			});
 			news.commits = commits.collect();
 		}

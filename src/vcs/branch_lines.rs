@@ -1,12 +1,6 @@
 use {
-	super::{Branch, Commit, Graph, GraphRow, Head, References, Segment, Stroke},
-	std::{
-		cmp::Reverse,
-		collections::HashMap,
-		ffi::OsStr,
-		fmt::{self, Display, Formatter},
-		sync::Arc,
-	},
+	super::{Branch, Commit, Graph, GraphRow, Head, References, Segment, Stroke, Tool},
+	std::{cmp::Reverse, collections::HashMap, ffi::OsStr, sync::Arc},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,15 +28,26 @@ pub struct BranchLine {
 	is_mine: bool,
 }
 
-impl Display for BranchLine {
-	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-		let name = &self.name;
+impl BranchLine {
+	/// whether this is the branch that everything else comes back to
+	pub fn is_main(&self) -> bool {
+		self.kind >= Kind::Main
+	}
+
+	/// what the line is called in the words of a tool, where jj puts the remote behind a bookmark
+	pub fn called(&self, tool: Tool) -> String {
+		let remote = self.name.strip_suffix(&self.own).and_then(|remote| remote.strip_suffix('/'));
+		let (name, branch) = match (tool, remote) {
+			(Tool::Git, _) => (self.name.clone(), "branch"),
+			(Tool::Jj, Some(remote)) => (format!("{}@{remote}", self.own), "bookmark"),
+			(Tool::Jj, None) => (self.name.clone(), "bookmark"),
+		};
 		match self.kind {
-			Kind::Detached => formatter.write_str("Detached HEAD"),
-			Kind::Tag => write!(formatter, "{name}, a tag"),
-			Kind::Merged => write!(formatter, "{name}, merged"),
-			Kind::Branch | Kind::Main => formatter.write_str(name),
-			Kind::Default => write!(formatter, "{name}, the default branch"),
+			Kind::Detached => String::from("Detached HEAD"),
+			Kind::Tag => format!("{name}, a tag"),
+			Kind::Merged => format!("{name}, merged"),
+			Kind::Branch | Kind::Main => name,
+			Kind::Default => format!("{name}, the default {branch}"),
 		}
 	}
 }
@@ -219,7 +224,7 @@ impl NamedGraph {
 mod tests {
 	use {
 		super::NamedGraph,
-		crate::vcs::{Branch, Commit, Edge, Head, References, RemoteBranch, Segment, Tag, Upstream},
+		crate::vcs::{Branch, Commit, Edge, Head, References, RemoteBranch, Segment, Tag, Tool, Upstream},
 		std::ffi::OsString,
 	};
 
@@ -237,7 +242,7 @@ mod tests {
 				assert_eq!(named.names.len(), named.row.segments.len());
 				let lines = named.row.segments.iter().zip(&named.names);
 				let out = lines.filter(|(segment, _)| matches!(segment, Segment::Out(_)));
-				let out = out.map(|(_, name)| name.as_ref().map_or(String::from("?"), |name| name.to_string()));
+				let out = out.map(|(_, name)| name.as_ref().map_or(String::from("?"), |name| name.called(Tool::Git)));
 				out.collect::<Vec<_>>().join(" + ")
 			});
 			rows.collect()
@@ -251,11 +256,11 @@ mod tests {
 			for (name, commit) in branches {
 				let (name, commit) = (OsString::from(name), String::from(*commit));
 				match name.to_string_lossy().starts_with("origin/") {
-					true => references.remote_branches.push(RemoteBranch { name, commit, is_immutable: false }),
+					true => references.remote_branches.push(RemoteBranch { name, commit, immutable: None }),
 					false => {
 						let (upstream, follows, also_at) = (None, None, None);
-						let (is_head, is_immutable, behind) = (false, false, 0);
-						let branch = Branch { name, commit, upstream, follows, is_head, is_immutable, also_at, behind };
+						let (is_head, immutable, behind) = (false, None, 0);
+						let branch = Branch { name, commit, upstream, follows, is_head, immutable, also_at, behind };
 						references.branches.push(branch);
 					}
 				}
@@ -294,7 +299,7 @@ mod tests {
 		let to = |hash: &str| Edge::Indirect(String::from(hash));
 		let mut names = |hash: &str, edges: Vec<Edge>| {
 			let named = graph.row(&Commit { hash: String::from(hash), edges, ..Commit::default() });
-			let names = named.names.iter().map(|name| name.as_ref().map_or(String::from("?"), |name| name.to_string()));
+			let names = named.names.iter().map(|name| name.as_ref().map_or(String::from("?"), |name| name.called(Tool::Git)));
 			names.collect::<Vec<_>>()
 		};
 		assert_eq!(names("m", vec![to("a")]), ["main"]);
@@ -370,7 +375,7 @@ mod tests {
 		let named = |mut references: References, head: &str| {
 			let tag = |name: &str, commit: &str| {
 				let commit = String::from(commit);
-				Tag { name: name.into(), object: commit.clone(), commit, is_immutable: false }
+				Tag { name: name.into(), object: commit.clone(), commit, immutable: None }
 			};
 			references.tags = vec![tag("v2", "b"), tag("v1", "a")];
 			let head = Head::Detached { commit: String::from(head) };

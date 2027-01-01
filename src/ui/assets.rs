@@ -12,6 +12,7 @@ gpui_kit_assets::icon_assets!(
 		ArrowDownToLine,
 		ArrowUpFromLine,
 		ArrowUpRight,
+		AtSign,
 		Bookmark,
 		CircleDashed,
 		CircleDashedCheck,
