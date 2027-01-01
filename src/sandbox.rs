@@ -150,6 +150,29 @@ impl Sandbox {
 		Repository::new(folder.to_path_buf(), Arc::clone(&self.runner))
 	}
 
+	/// the config that every jj of a sandbox reads in place of mine
+	pub fn jj_config(root: &Path) -> PathBuf {
+		root.join("home/jj.toml")
+	}
+
+	/// runs the real jj, which saves the edited files first
+	pub fn jj(&self, folder: &Path, options: &[&'static str]) -> Outcome {
+		let outcome = self.run(Invocation::jj(Effect::Writes, folder, options));
+		let errors = String::from_utf8_lossy(&outcome.errors);
+		assert!(outcome.succeeded(), "jj {options:?} failed: {errors}");
+		outcome
+	}
+
+	/// a new repository in the sandbox that jj and git share
+	pub fn jj_repository(&self, name: &str) -> PathBuf {
+		let config = "[user]\nname = \"Test Author\"\nemail = \"author@example.invalid\"\n";
+		fs::write(Self::jj_config(&self.root), config).expect("the config of jj is written");
+		let folder = self.root.join(name);
+		fs::create_dir(&folder).expect("the repository folder is new");
+		self.jj(&folder, &["git", "init", "--colocate"]);
+		folder
+	}
+
 	/// writes a file and commits everything, for tests that need history
 	pub fn commit(&self, folder: &Path, file: &str, content: &str) {
 		fs::write(folder.join(file), content).expect("the file is written");

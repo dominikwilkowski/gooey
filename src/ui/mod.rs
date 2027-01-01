@@ -30,7 +30,7 @@ mod file_tree;
 mod folder_field;
 mod general_preferences;
 mod gh_warning;
-mod git_preferences;
+mod git_notice;
 mod graph_cell;
 mod history;
 mod host_changes;
@@ -73,6 +73,7 @@ mod sticky;
 mod syntax;
 mod tall_list;
 mod text_pane;
+mod tool_preferences;
 mod tree;
 mod undo_list;
 mod updates;
@@ -676,9 +677,12 @@ impl Gooey {
 	fn runner(support: &Path, chosen: &Settings) -> Result<Runner, LogError> {
 		let log = ActivityLog::open(&support.join("activity"))?;
 		let runner = Runner::new(PathBuf::from("git"), log, env::vars_os());
-		let found = || runner.git_candidates().into_iter().next();
+		let found = || runner.candidates(Tool::Git).into_iter().next();
 		if let Some(git) = chosen.git.clone().or_else(found) {
 			runner.use_git(git);
+		}
+		if let Some(jj) = &chosen.jj {
+			runner.use_jj(jj.clone());
 		}
 		runner.keep_undo_for(chosen.undo_kept.duration());
 		Ok(runner)

@@ -13,7 +13,7 @@ mod runner;
 pub(crate) use {activity::ShellWord, cache::Cached, download::Passage};
 pub use {
 	activity::{ActivityLog, Age, End, Entry, Filter, LogError, Span, Standing},
-	binary::{BinaryError, GitVersion},
+	binary::{BinaryError, Release},
 	download::DownloadError,
 	invocation::{Effect, Invocation, InvocationError, Program},
 	masked::{Masked, Shown},

@@ -3,7 +3,7 @@ use {
 		ActivityLog, Effect, Invocation, LogError, Program, Report,
 		report::{Told, UntilStopped},
 	},
-	crate::settings::UndoKept,
+	crate::{settings::UndoKept, vcs::Tool},
 	nix::sys::signal::SigSet,
 	rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group},
 	smol::{
@@ -132,6 +132,8 @@ impl Drop for Group {
 pub struct Runner {
 	/// shared by every copy of this runner, so that another git reaches all of them
 	git: Arc<RwLock<PathBuf>>,
+	/// the jj that was chosen, shared like the git
+	jj: Arc<RwLock<Option<PathBuf>>>,
 	/// the folder of the openssh that was chosen, shared like the git
 	pub(super) openssh: Arc<RwLock<Option<PathBuf>>>,
 	/// the folders in which gpg is looked for, which are those where git looks for it
@@ -224,6 +226,7 @@ impl Runner {
 	pub fn new(git: PathBuf, log: ActivityLog, inherited: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
 		let mut runner = Self {
 			git: Arc::default(),
+			jj: Arc::default(),
 			openssh: Arc::default(),
 			gpg_folders: OsString::new(),
 			with_homebrew: OsString::new(),
@@ -262,6 +265,19 @@ impl Runner {
 	pub fn git(&self) -> PathBuf {
 		let git = self.git.read().unwrap_or_else(PoisonError::into_inner);
 		git.clone()
+	}
+
+	/// runs this jj from the next command on, for every repository that is open
+	pub fn use_jj(&self, jj: PathBuf) {
+		*self.jj.write().unwrap_or_else(PoisonError::into_inner) = Some(jj);
+	}
+
+	/// the jj that runs, which is only a name where none was found
+	/// without a choice it is looked up for every command, because it can be installed while the app runs
+	pub fn jj(&self) -> PathBuf {
+		let chosen = self.jj.read().unwrap_or_else(PoisonError::into_inner).clone();
+		let found = || self.candidates(Tool::Jj).into_iter().next();
+		chosen.or_else(found).unwrap_or_else(|| PathBuf::from(Tool::Jj.program()))
 	}
 
 	/// the git that is to run and is no file on this mac, which a disk that is away can take a while to say
@@ -337,6 +353,7 @@ impl Runner {
 		}
 		let program = match &invocation.program {
 			Program::Git => self.git(),
+			Program::Jj => self.jj(),
 			Program::Candidate(file) => file.to_path_buf(),
 			Program::Gpg(file) => Self::absolute(file.to_path_buf(), &self.gpg_folders),
 			// looked up for every command, because gh can be installed while the app runs
@@ -378,7 +395,8 @@ impl Runner {
 				command.envs(Self::WHEN_READING);
 			}
 		}
-		if invocation.program == Program::Git {
+		// jj starts git for everything that reaches a remote
+		if matches!(invocation.program, Program::Git | Program::Jj) {
 			command.env("PATH", self.git_search_path());
 		}
 		// what this one command asks for is set after what every command gets, so it wins
@@ -629,6 +647,8 @@ mod tests {
 					("GIT_CONFIG_NOSYSTEM", OsString::from("1")),
 					("GIT_CONFIG_GLOBAL", home.join(".gitconfig").into()),
 					("GNUPGHOME", home.join(".gnupg").into()),
+					// jj finds my own config in more than one place
+					("JJ_CONFIG", Sandbox::jj_config(root).into()),
 					// thousands of new repositories, and git's own template would write 70 kb of sample hooks
 					// into each of them
 					("GIT_TEMPLATE_DIR", Sandbox::template(root).into()),
@@ -1695,5 +1715,19 @@ mod tests {
 	fn run_test_folder_that_climbs_out_of_the_sandbox_is_refused() {
 		let sandbox = Sandbox::with_program("true");
 		sandbox.run(Invocation::git(Effect::Reads, &sandbox.root().join(".."), &["status"]));
+	}
+
+	#[test]
+	fn run_test_jj_of_a_test_reads_no_config_of_mine_and_the_log_shows_what_it_was() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("config");
+		let asked = Invocation::jj(Effect::Reads, &folder, &["config", "list", "user"]);
+		let said = String::from_utf8(sandbox.run(asked).output).expect("words");
+		assert_eq!(said, "user.name = \"Test Author\"\nuser.email = \"author@example.invalid\"\n");
+		let entry = sandbox.entries().pop().expect("an entry");
+		assert_eq!(entry.command, "jj --no-pager --color=never --ignore-working-copy config list user");
+		let asked = Invocation::jj(Effect::Reads, &folder, &["config", "path", "--user"]);
+		let path = String::from_utf8(sandbox.run(asked).output).expect("a path");
+		assert_eq!(Path::new(path.trim_end()), Sandbox::jj_config(sandbox.root()));
 	}
 }

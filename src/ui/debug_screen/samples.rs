@@ -11,7 +11,7 @@ use {
 		update::UpdateError,
 		vcs::{
 			Change, Commit, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, RemoteBranch, Status,
-			Unreadable,
+			Tool, Unreadable,
 		},
 	},
 	std::{
@@ -245,7 +245,7 @@ impl Samples {
 			}),
 			Failure::HostKeyGone(_) => [Failure::HostKeyGone(Self::path("/Users/somebody/.ssh/id_gone"))],
 			Failure::LeadNotLast => [Failure::LeadNotLast],
-			Failure::OpenSsh(_) => [Failure::OpenSsh(BinaryError::NoOpenSsh), Failure::OpenSsh(BinaryError::NoVersion)],
+			Failure::OpenSsh(_) => [Failure::OpenSsh(BinaryError::NoOpenSsh), Failure::OpenSsh(BinaryError::NoVersion(Tool::Git))],
 			Failure::NotAnIdentity => [Failure::NotAnIdentity],
 			Failure::AuthorSetApart => [Failure::AuthorSetApart],
 			Failure::FolderTaken => [Failure::FolderTaken],

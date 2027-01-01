@@ -43,6 +43,7 @@ impl std::error::Error for InvocationError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Program {
 	Git,
+	Jj,
 	/// a file that is asked for its version before it becomes a program of the app
 	Candidate(Box<Path>),
 	Ssh,
@@ -65,6 +66,7 @@ impl Display for Program {
 	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
 		formatter.write_str(match self {
 			Self::Git => "git",
+			Self::Jj => "jj",
 			Self::Candidate(file) | Self::Gpg(file) => return file.display().fmt(formatter),
 			Self::Ssh => "ssh",
 			Self::SshKeygen => "ssh-keygen",
@@ -113,6 +115,15 @@ impl Invocation {
 			paths: Vec::new(),
 			secret: None,
 		}
+	}
+
+	/// a command of jj, whose options go by the same rule
+	/// one that only reads leaves the files on disk alone, which jj otherwise saves first, whatever it is asked
+	pub fn jj(effect: Effect, folder: &Path, options: &[&'static str]) -> Self {
+		let mut jj = Self::tool(Program::Jj, effect, folder, &["--no-pager", "--color=never"]);
+		jj.options.extend((effect == Effect::Reads).then(|| OsString::from("--ignore-working-copy")));
+		jj.options.extend(options.iter().map(OsString::from));
+		jj
 	}
 
 	/// a command of another program, which gets options and their values only, because the words that end the
@@ -243,6 +254,12 @@ impl Invocation {
 
 	/// what i would type for it, without anything behind that, such as `git log`
 	pub(super) fn name(&self) -> String {
+		if self.program == Program::Jj {
+			// many commands of jj have a second word, as in `jj git fetch`, and no option of it stands alone
+			let words = self.options.iter().map(|word| word.to_string_lossy());
+			let words = words.skip_while(|word| word.starts_with('-')).take_while(|word| !word.starts_with('-'));
+			return words.take(2).fold(String::from("jj"), |name, word| format!("{name} {word}"));
+		}
 		if self.program != Program::Git {
 			let program = self.program.to_string();
 			let name = Path::new(&program).file_name().unwrap_or_default();
@@ -304,8 +321,18 @@ impl Invocation {
 	}
 
 	/// an option together with its value, such as `-m` and the message, so the value can't be read as an option
+	/// jj takes a value that starts with a dash for an option all the same, unless the two are one word, and so its
+	/// options go by their long names here
 	pub fn option(mut self, name: &'static str, value: impl Into<OsString>) -> Self {
-		self.options.extend([OsString::from(name), value.into()]);
+		match self.program {
+			Program::Jj => {
+				let mut word = OsString::from(name);
+				word.push("=");
+				word.push(value.into());
+				self.options.push(word);
+			}
+			_ => self.options.extend([OsString::from(name), value.into()]),
+		}
 		self
 	}
 
@@ -406,8 +433,12 @@ impl Invocation {
 		self.secret.map(|operand| self.options.len() + 1 + usize::from(operand))
 	}
 
-	/// file names that git takes by position, after everything else
+	/// file names that git and jj take by position, after everything else
 	pub fn paths<Name: AsRef<OsStr>>(mut self, paths: impl IntoIterator<Item = Name>) -> Self {
+		if self.program == Program::Jj {
+			self.operands.extend(paths.into_iter().map(|path| Self::fileset(path.as_ref()).into()));
+			return self;
+		}
 		if self.paths.is_empty() {
 			self = self.as_spelled();
 		}
@@ -421,6 +452,21 @@ impl Invocation {
 		self
 	}
 
+	/// a path from the top of the repository in the language that jj reads its paths in, where a bare name with a
+	/// bracket or a bar in it would stand for other files
+	/// a name that is no text is in no repository of jj, so it is none that this has to find
+	fn fileset(path: &OsStr) -> String {
+		let mut fileset = String::from("root:\"");
+		for sign in path.to_string_lossy().chars() {
+			match sign {
+				'"' | '\\' => fileset.extend(['\\', sign]),
+				sign => fileset.push(sign),
+			}
+		}
+		fileset.push('"');
+		fileset
+	}
+
 	pub fn input(mut self, input: Vec<u8>) -> Self {
 		self.input = input;
 		self
@@ -432,8 +478,12 @@ impl Invocation {
 	}
 
 	pub fn arguments(&self) -> Vec<&OsStr> {
+		let end = match self.program {
+			Program::Jj => "--",
+			_ => "--end-of-options",
+		};
 		let operands = (!self.operands.is_empty())
-			.then(|| std::iter::once(OsStr::new("--end-of-options")).chain(self.operands.iter().map(OsString::as_os_str)));
+			.then(|| std::iter::once(OsStr::new(end)).chain(self.operands.iter().map(OsString::as_os_str)));
 		let paths = (!self.paths.is_empty())
 			.then(|| std::iter::once(OsStr::new("--")).chain(self.paths.iter().map(OsString::as_os_str)));
 		self
@@ -682,5 +732,79 @@ mod tests {
 		sandbox.git(&folder, &["config", "core.precomposeUnicode", "true"]);
 		let listed = Invocation::git(Effect::Reads, &folder, &["ls-files", "-z"]).paths([name]);
 		assert_eq!(sandbox.run(listed).output, format!("{name}\0").into_bytes());
+	}
+
+	impl Sandbox {
+		/// the files of a repository of jj that one name stands for
+		fn named(&self, folder: &Path, name: &str) -> String {
+			let list = Invocation::jj(Effect::Reads, folder, &["file", "list"]);
+			let listed = self.run(list.option("--template", "path ++ \"\\0\"").paths([name]));
+			assert!(listed.succeeded(), "{name:?}: {}", String::from_utf8_lossy(&listed.errors));
+			String::from_utf8(listed.output).expect("names")
+		}
+	}
+
+	#[test]
+	fn jj_test_only_a_command_that_writes_saves_the_edited_files() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("edited");
+		fs::write(folder.join("a.txt"), "a").expect("written");
+		assert_eq!(sandbox.named(&folder, "a.txt"), "");
+		sandbox.jj(&folder, &["util", "snapshot"]);
+		assert_eq!(sandbox.named(&folder, "a.txt"), "a.txt\0");
+	}
+
+	#[test]
+	fn paths_test_name_is_never_a_pattern_for_jj() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("names");
+		let names = [
+			"a (1).txt",
+			"q|r~.txt",
+			"q",
+			"r~.txt",
+			"*.txt",
+			"-dash",
+			"--help",
+			"it's \"quoted\"",
+			"back\\slash",
+			"back\\nslash",
+			"line\nfeed",
+			"tab\tstop",
+			"root:x",
+			"~",
+			"all()",
+			"\u{fc}n\u{ef}",
+		];
+		for name in names {
+			fs::write(folder.join(name), name).expect("written");
+		}
+		sandbox.jj(&folder, &["util", "snapshot"]);
+		for name in names {
+			assert_eq!(sandbox.named(&folder, name), format!("{name}\0"));
+		}
+	}
+
+	#[test]
+	fn option_test_value_with_a_dash_in_front_is_no_option_for_jj() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("dashes");
+		for words in ["--help", "-m", "", "two\nlines"] {
+			let describe = Invocation::jj(Effect::Writes, &folder, &["describe"]).option("--message", words);
+			let described = sandbox.run(describe);
+			assert!(described.succeeded(), "{words:?}: {}", String::from_utf8_lossy(&described.errors));
+			let asked = Invocation::jj(Effect::Reads, &folder, &["log", "--no-graph"]).option("--revisions", "@");
+			let said = sandbox.run(asked.option("--template", "description")).output;
+			assert_eq!(String::from_utf8_lossy(&said).trim_end(), words);
+		}
+	}
+
+	#[test]
+	fn name_test_command_of_jj_goes_by_its_words_and_by_nothing_that_was_given_to_it() {
+		let named = |options: &[&'static str]| Invocation::jj(Effect::Reads, Path::new("/"), options);
+		assert_eq!(named(&["log", "--no-graph"]).option("--revisions", "secret").name(), "jj log");
+		assert_eq!(named(&["util", "snapshot"]).name(), "jj util snapshot");
+		assert_eq!(named(&["diff", "--git"]).paths(["a file"]).name(), "jj diff");
+		assert_eq!(named(&["config", "get", "revsets.log"]).name(), "jj config get");
 	}
 }

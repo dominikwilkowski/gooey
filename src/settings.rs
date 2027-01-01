@@ -268,6 +268,12 @@ pub struct Settings {
 	/// the git that i chose, and none where the app takes the first one on its search path
 	#[serde(default)]
 	pub git: Option<PathBuf>,
+	/// the jj that i chose, and none where the app takes the first one that it finds
+	#[serde(default)]
+	pub jj: Option<PathBuf>,
+	/// whether i ticked off that edited files go into the current change of jj without a click on refresh
+	#[serde(default)]
+	pub saves_when_asked: bool,
 	/// the folder of the openssh that i chose, and none where the app takes the first one on its search path
 	#[serde(default)]
 	pub openssh: Option<PathBuf>,

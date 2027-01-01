@@ -1,8 +1,8 @@
 use {
 	super::{
 		CloseWindow, Gooey, activity_preferences::ActivityPreferences, general_preferences::GeneralPreferences,
-		git_preferences::GitPreferences, host_preferences::HostPreferences, identity_preferences::IdentityPreferences,
-		signing_preferences::SigningPreferences,
+		host_preferences::HostPreferences, identity_preferences::IdentityPreferences,
+		signing_preferences::SigningPreferences, tool_preferences::ToolPreferences,
 	},
 	crate::{
 		git::Signing,
@@ -64,7 +64,15 @@ impl Preferences {
 			icon: IconName::GitBranch,
 			open: |preferences, window, cx| {
 				let runner = preferences.read(cx).gooey.runner.clone();
-				GitPreferences::open(preferences, runner, window, cx).into()
+				ToolPreferences::open(preferences, Tool::Git, runner, window, cx).into()
+			},
+		},
+		Tab {
+			label: "Jujutsu",
+			icon: IconName::Bookmark,
+			open: |preferences, window, cx| {
+				let runner = preferences.read(cx).gooey.runner.clone();
+				ToolPreferences::open(preferences, Tool::Jj, runner, window, cx).into()
 			},
 		},
 		Tab {
@@ -369,6 +377,7 @@ mod tests {
 	use {
 		super::Preferences,
 		crate::{
+			command::Runner,
 			git::{AllowedSigners, GpgKey, SigningKey},
 			sandbox::Sandbox,
 			settings::{FetchInterval, Settings, SettingsError, SettingsFile},
@@ -381,6 +390,7 @@ mod tests {
 			fs,
 			io::ErrorKind,
 			os::unix::fs::PermissionsExt,
+			sync::Arc,
 			thread,
 			time::{Duration, Instant},
 		},
@@ -393,7 +403,17 @@ mod tests {
 			label: &str,
 			app: &mut TestAppContext,
 		) -> (Entity<View>, VisualTestContext) {
-			let gooey = Gooey::sandboxed(sandbox);
+			Self::tab_with_runner(sandbox, Arc::clone(sandbox.runner()), label, app)
+		}
+
+		/// the same with another runner than the one of the sandbox
+		pub fn tab_with_runner<View: Render>(
+			sandbox: &Sandbox,
+			runner: Arc<Runner>,
+			label: &str,
+			app: &mut TestAppContext,
+		) -> (Entity<View>, VisualTestContext) {
+			let gooey = Gooey { runner: Ok(runner), ..Gooey::sandboxed(sandbox) };
 			let file = gooey.settings_file.clone().expect("settings");
 			app.update(|cx| {
 				gpui_component::init(cx);
@@ -721,5 +741,21 @@ mod tests {
 		let hour = FetchInterval::SixtyMinutes;
 		assert_eq!(chosen(hour), (None, hour));
 		assert_eq!(Settings::load(&path).map(|saved| saved.fetches), Ok(hour));
+	}
+
+	#[test]
+	fn tabs_test_every_one_has_its_room_in_a_window_that_never_gets_wider() {
+		let sandbox = Sandbox::new();
+		let mut app = TestAppContext::single();
+		let (_tab, mut cx) = Preferences::tab_in_window::<GeneralPreferences>(&sandbox, "General", &mut app);
+		cx.run_until_parked();
+		let mut end = px(0.);
+		for tab in Preferences::TABS {
+			let selector = Box::leak(format!("tab {}", tab.label).into_boxed_str());
+			let place = cx.debug_bounds(selector).expect("a tab");
+			assert!(place.left() >= end, "{} begins at {} and the one before it ends at {end}", tab.label, place.left());
+			end = place.right();
+		}
+		assert!(end <= px(620.), "the last one ends at {end}");
 	}
 }

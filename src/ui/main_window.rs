@@ -23,7 +23,7 @@ use {
 		commit_area::Unsent,
 		dragged::{Dragged, DropPlace, Target},
 		gh_warning::GhWarning,
-		git_preferences::GitNotice,
+		git_notice::GitNotice,
 		history::History,
 		open_menu::OpenMenu,
 		question::Question,
