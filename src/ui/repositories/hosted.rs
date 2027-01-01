@@ -1192,7 +1192,8 @@ found() { printf '{"total_count":%s,"items":' "$1"; shift; list "$@"; echo '}'; 
 		let sandbox = Sandbox::new();
 		// a push moved number 50 to the second page while the first one was read
 		let answers = r#"user/orgs*) named;;
-			*page=1) list me $(seq 1 50);; *page=2) list me $(seq 50 99);; *page=3) list me 100;;"#;
+			*page=1) list me $(seq 1 50);; *page=2) hold looked; list me $(seq 50 99);;
+			*page=3) list me 100;;"#;
 		let (hosted, cx) = sandbox.hosting(answers, cx);
 		Hosted::settled(&hosted, cx);
 		let wanted = Hosted::wanted(&hosted, cx);
@@ -1222,6 +1223,7 @@ found() { printf '{"total_count":%s,"items":' "$1"; shift; list "$@"; echo '}'; 
 		});
 		// a page that is asked for is not asked for again
 		cx.simulate_keystrokes("enter down enter");
+		sandbox.signal("looked");
 		Hosted::settled(&hosted, cx);
 		assert_eq!(sandbox.asked_for("page=2"), 1);
 		hosted.read_with(cx, |hosted, cx| {
@@ -1262,7 +1264,7 @@ found() { printf '{"total_count":%s,"items":' "$1"; shift; list "$@"; echo '}'; 
 		// github hands over what it finds in an order of its own, and every tenth one is read already
 		let answers = r#"user/orgs*) named;; user/repos*) list me $(seq -f 'r%03g' 10 10 500);;
 			search/*page=1) found 120 me $(seq -f 'r%03g' 495 -10 5);;
-			search/*page=2) found 120 me $(seq -f 'r%03g' 7 10 497);;
+			search/*page=2) hold looked; found 120 me $(seq -f 'r%03g' 7 10 497);;
 			search/*page=3) found 120 me $(seq -f 'r%03g' 801 820);;"#;
 		let (hosted, cx) = sandbox.hosting(answers, cx);
 		Hosted::settled(&hosted, cx);
@@ -1285,6 +1287,7 @@ found() { printf '{"total_count":%s,"items":' "$1"; shift; list "$@"; echo '}'; 
 			let more = String::from("100 repositories, and GitHub has more");
 			assert_eq!(hosted.news(cx), News::Waits(more));
 		});
+		sandbox.signal("looked");
 		Hosted::settled(&hosted, cx);
 		hosted.read_with(cx, |hosted, _| {
 			assert_eq!(hosted.listed.len(), 150);
