@@ -1,17 +1,19 @@
 use {
 	super::{
 		Gooey, SelectNext, SelectPrevious, ToggleStaged, TrashSelected,
+		bar::Bar,
 		browser::{BlameWindow, FileHistoryWanted},
 		changed_image::{ChangedImage, ImageChange},
 		changeset::Changeset,
 		commit_area::CommitArea,
 		conflicts::{Side as ConflictSide, Waits},
 		copied::Copied,
+		current_change::CurrentChange,
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::{DiffRow, Place},
 		file_row::{FileRow, Meant, Shown},
 		off::Off,
-		open_menu::DropdownMenu,
+		open_menu::{DropdownMenu, OpenMenu},
 		question::Question,
 		resolving::Resolving,
 		row_menu::{Outline, RowMenu},
@@ -22,8 +24,9 @@ use {
 	},
 	crate::{
 		git::{Action, NewPattern, PatternFile, Resolved, Side},
+		jj::HeldBack,
 		settings::FileView,
-		vcs::{Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status},
+		vcs::{Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status, Tool},
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
@@ -242,6 +245,8 @@ pub struct WorkingCopy {
 	session: Entity<Session>,
 	/// nothing where there is no index to commit from
 	commit_area: Option<Entity<CommitArea>>,
+	/// what stands in its place where every edit is part of a change already
+	current: Option<Entity<CurrentChange>>,
 	/// the files that are picked in the list, which a key or a menu acts on
 	picked: Picked<Shown>,
 	/// the one of them that was clicked last
@@ -264,6 +269,8 @@ pub struct WorkingCopy {
 	split: Entity<ResizableState>,
 	/// the keys of the file list only work while it has the focus, so that a space can be typed into a message
 	files_focus: FocusHandle,
+	/// the button of the bar, which has the keyboard first while the files may be out of date
+	bar_focus: FocusHandle,
 	/// the tick boxes that each click ticked and what they will show once git has done it, so that a click shows at
 	/// once, the last click last, with the numbers of the changes that it began
 	clicked: Vec<(Vec<u64>, BTreeMap<PathBuf, bool>)>,
@@ -275,6 +282,8 @@ impl EventEmitter<Remember> for WorkingCopy {}
 
 impl WorkingCopy {
 	const FILE_ROW: f32 = 28.;
+	/// the room of the letter of a file where it has only one
+	const ONE_LETTER: Pixels = px(28.);
 
 	pub fn new(
 		session: Entity<Session>,
@@ -288,7 +297,7 @@ impl WorkingCopy {
 		// the keys of the working copy work from the start, without a click into it
 		files_focus.focus(window, cx);
 		// everything drawn here comes from what git said last, so nothing is read or drawn again before that changes
-		let refreshed = cx.subscribe(&session, |this, session, _: &Refreshed, cx| {
+		let refreshed = cx.subscribe_in(&session, window, |this, session, _: &Refreshed, window, cx| {
 			// the answer after an earlier change says nothing yet about a box that was clicked since
 			if !session.read(cx).is_busy() {
 				this.clicked.clear();
@@ -299,6 +308,10 @@ impl WorkingCopy {
 			let selection = this.selection.as_ref();
 			let shown = selection.map(|selection| (selection.shown.clone(), selection.side));
 			this.show(shown, cx);
+			// the keyboard would be nowhere once the button is gone, and enter does what helps once there is one
+			if this.bar_focus.is_focused(window) || this.files_focus.is_focused(window) {
+				this.focus_files(window, cx);
+			}
 		});
 		// a change that was called off while it waited is followed by no refresh, and only the boxes of its click go back
 		let called_off = cx.subscribe(&session, |this, _, finished: &Finished, cx| {
@@ -313,7 +326,9 @@ impl WorkingCopy {
 			this.show(None, cx);
 		});
 		let (afterwards, repository) = (files_focus.clone(), session.read(cx).repository.git().cloned());
+		let current = repository.is_none().then(|| cx.new(|cx| CurrentChange::new(session.clone(), cx)));
 		Self {
+			current,
 			commit_area: repository.map(|git| cx.new(|cx| CommitArea::new(session.clone(), git, afterwards, window, cx))),
 			resolving: cx.new(|cx| Resolving::new(session.clone(), cx)),
 			session,
@@ -328,6 +343,7 @@ impl WorkingCopy {
 			files_scroll: UniformListScrollHandle::new(),
 			split: cx.new(|_| ResizableState::default()),
 			files_focus,
+			bar_focus: cx.focus_handle(),
 			clicked: Vec::new(),
 			_listing: None,
 			_subscriptions: [refreshed, called_off, waits],
@@ -343,7 +359,7 @@ impl WorkingCopy {
 		self.commit_area.as_ref()
 	}
 
-	fn files<'list>(&'list self, cx: &'list Context<Self>) -> impl Iterator<Item = &'list FileStatus> {
+	fn files<'list>(&'list self, cx: &'list App) -> impl Iterator<Item = &'list FileStatus> {
 		self.session.read(cx).files().iter().chain(&self.unchanged)
 	}
 
@@ -363,6 +379,13 @@ impl WorkingCopy {
 		let closed = &self.closed;
 		let is_open = |folder: &str| !closed.contains(folder);
 		self.rows = FileRow::of(self.view, &files, &self.tracked, is_open);
+		if let Some(Ok(saved)) = &session.saved {
+			let left_out = saved.left_out.iter();
+			self.rows.extend(
+				left_out
+					.map(|file| FileRow::LeftOut { label: file.path.to_string_lossy().into_owned(), reason: file.reason() }),
+			);
+		}
 		self.picked.keep(FileRow::shown(&self.rows));
 		let picked = &self.picked.keys;
 		self.selection.take_if(|selection| !picked.iter().any(|key| key.path == selection.shown.path));
@@ -416,9 +439,60 @@ impl WorkingCopy {
 		self.lay_out(cx);
 	}
 
-	/// gives the keyboard back to the file list, when the working copy comes on screen again
+	/// gives the keyboard back to the file list, when the working copy comes on screen again, or to the button that
+	/// brings it up to date
 	pub fn focus_files(&self, window: &mut Window, cx: &mut App) {
-		self.files_focus.focus(window, cx);
+		let has_button = self.held_back(cx).is_some_and(|reason| !matches!(reason, HeldBack::OtherJj(_)));
+		let focus = if has_button { &self.bar_focus } else { &self.files_focus };
+		focus.focus(window, cx);
+	}
+
+	fn tool(&self, cx: &App) -> Tool {
+		self.session.read(cx).repository.tool()
+	}
+
+	/// why the files that show may not be the ones on the disk
+	/// a repository that can't be read says so itself
+	fn held_back<'app>(&self, cx: &'app App) -> Option<&'app HeldBack> {
+		let session = self.session.read(cx);
+		session.status.ready()?;
+		session.saved.as_ref()?.as_ref().err()
+	}
+
+	/// says why they may be out of date, with what helps
+	fn bar(&self, reason: &HeldBack, cx: &Context<Self>) -> Bar {
+		let refresh = || {
+			Button::new("bar-refresh")
+				.debug_selector(|| String::from("bar Refresh"))
+				.label("Refresh")
+				.primary()
+				.track_focus(&self.bar_focus)
+				.on_click(cx.listener(|this, _, _, cx| this.session.update(cx, Session::refresh_as_asked)))
+		};
+		let buttons = match reason {
+			HeldBack::Setting | HeldBack::Lfs | HeldBack::GitHalfway(_) => vec![refresh()],
+			// it is saved by itself as soon as that one is done
+			HeldBack::OtherJj(_) => Vec::new(),
+			HeldBack::Stale => vec![
+				Button::new("bar-update")
+					.debug_selector(|| String::from("bar Update"))
+					.label("Update")
+					.primary()
+					.track_focus(&self.bar_focus)
+					.on_click(cx.listener(|this, _, _, cx| this.session.update(cx, Session::update_stale))),
+			],
+			HeldBack::Failed(error) => {
+				let error = error.clone();
+				let explain = Button::new("bar-why")
+					.debug_selector(|| String::from("bar Show Why"))
+					.label("Show Why")
+					.on_click(cx.listener(move |this, _, _, cx| {
+						this.session.update(cx, |session, cx| session.explain(error.clone(), cx));
+					}));
+				vec![explain, refresh()]
+			}
+		};
+		Bar::new(reason.to_string(), buttons)
 	}
 
 	/// shows the wanted file, or nothing when it is gone or nothing was chosen yet
@@ -790,7 +864,9 @@ impl WorkingCopy {
 		let (depth, label, change) = match row {
 			FileRow::Folder { depth, label, .. } => (*depth, label, None),
 			FileRow::File { depth, label, change } => (*depth, label, change.as_ref()),
+			FileRow::LeftOut { label, reason } => return Self::left_out_row(label, reason, index, cx),
 		};
+		let is_git = self.tool(cx) == Tool::Git;
 		let shown = change.map(Shown::of);
 		let selected = shown.as_ref().is_some_and(|shown| self.picked.keys.contains(shown));
 		// a line without a change keeps the room of the tick box and of the letters, so that all names stand in line
@@ -812,10 +888,22 @@ impl WorkingCopy {
 			Some(FileState::InChange { change, .. }) => (Self::change_badge(change, cx).into_any_element(), empty()),
 			None => (empty(), empty()),
 		};
-		let in_conflict = change.is_some_and(|file| matches!(file.state, FileState::Conflicted(_)));
+		let in_conflict = change.is_some_and(|file| {
+			matches!(file.state, FileState::Conflicted(_) | FileState::InChange { is_conflicted: true, .. })
+		});
+		// git says it with its letters
+		let conflict = (in_conflict && !is_git).then(|| {
+			div()
+				.id("conflict")
+				.debug_selector(|| format!("conflict {label}"))
+				.flex_none()
+				.child(Icon::new(IconName::TriangleAlert).small().text_color(if selected { white() } else { theme.warning }))
+				.tooltip(OpenMenu::hint("In conflict"))
+		});
 		// the box takes the click on the whole height of the row and some room beside it, because a small box
 		// alone is easy to miss
-		let tick_box = Checkbox::new(("staged", index)).h_full().px_1p5().items_center();
+		let tick_box = Checkbox::new(("staged", index)).debug_selector(|| format!("box {label}"));
+		let tick_box = tick_box.h_full().px_1p5().items_center();
 		let tick_box = match (change, &shown) {
 			// what the commit holds of it is just what is on the disk, and there is nothing to take out
 			(Some(file), _) if file.state == FileState::UNCHANGED => tick_box.checked(true).off(true),
@@ -836,14 +924,14 @@ impl WorkingCopy {
 		let arrow = match row {
 			FileRow::Folder { is_open: true, .. } => Some(IconName::ChevronDown),
 			FileRow::Folder { is_open: false, .. } => Some(IconName::ChevronRight),
-			FileRow::File { .. } => None,
+			FileRow::File { .. } | FileRow::LeftOut { .. } => None,
 		};
 		let arrow = arrow.map(|arrow| Icon::new(arrow).xsmall().text_color(theme.muted_foreground));
 		let moved_in = (self.view != FileView::List)
 			.then(|| h_flex().flex_none().justify_end().w(px(12. + 14. * depth as f32)).children(arrow));
 		let icon = match row {
 			FileRow::Folder { .. } => IconName::Folder,
-			FileRow::File { .. } => IconName::File,
+			FileRow::File { .. } | FileRow::LeftOut { .. } => IconName::File,
 		};
 		let line = h_flex()
 			.id(index)
@@ -856,15 +944,18 @@ impl WorkingCopy {
 			.gap_1()
 			.when(in_conflict, |row| row.bg(theme.danger.opacity(0.15)))
 			.when(selected, |row| row.bg(rgb(Gooey::SELECTED)).text_color(white()))
-			.child(tick_box)
-			.child(staged)
-			.child(unstaged)
+			.map(|row| match is_git {
+				true => row.child(tick_box).child(staged).child(unstaged),
+				// everything is part of the change, so there is nothing to tick and one letter says it all
+				false => row.pl_4().child(div().w(Self::ONE_LETTER).child(staged)),
+			})
 			.children(moved_in)
 			.child(Icon::new(icon).small().text_color(match selected {
 				true => white(),
 				false => theme.muted_foreground,
 			}))
-			.child(div().truncate().child(FileRow::one_line(label)));
+			.child(div().truncate().child(FileRow::one_line(label)))
+			.children(conflict.map(|conflict| div().flex_1().flex().justify_end().child(conflict)));
 		match (row, shown) {
 			(FileRow::Folder { path, .. }, _) => {
 				let folder = path.clone();
@@ -874,8 +965,10 @@ impl WorkingCopy {
 					.into_any_element()
 			}
 			// a file without a change is only there to be seen
-			(FileRow::File { .. }, None) => line.text_color(theme.muted_foreground).into_any_element(),
-			(FileRow::File { .. }, Some(shown)) => {
+			(FileRow::File { .. } | FileRow::LeftOut { .. }, None) => {
+				line.text_color(theme.muted_foreground).into_any_element()
+			}
+			(FileRow::File { .. } | FileRow::LeftOut { .. }, Some(shown)) => {
 				let (clicked, this) = (shown.clone(), cx.weak_entity());
 				let about = format!("{shown:?}");
 				line
@@ -892,6 +985,37 @@ impl WorkingCopy {
 					.into_any_element()
 			}
 		}
+	}
+
+	/// a file that is no part of the change, which can only be seen, and pointing at it says why
+	fn left_out_row(label: &str, reason: &str, index: usize, cx: &Context<Self>) -> AnyElement {
+		let theme = cx.theme();
+		let name = h_flex()
+			.size_full()
+			// the border takes a pixel, so that the letter and the name stand in line with the ones above
+			.pl(px(11.))
+			.pr_1()
+			.gap_1()
+			.border_1()
+			.border_dashed()
+			.border_color(theme.muted_foreground.opacity(0.6))
+			.rounded(theme.radius)
+			.text_color(theme.muted_foreground)
+			.child(div().w(Self::ONE_LETTER).child(Self::badge("A", theme.muted_foreground, cx)))
+			.child(Icon::new(IconName::File).small())
+			.child(div().truncate().child(FileRow::one_line(label)));
+		div()
+			.id(index)
+			.debug_selector(|| format!("left out {label}"))
+			.role(Role::ListItem)
+			.aria_label(FileRow::one_line(label))
+			.h(px(Self::FILE_ROW))
+			.w_full()
+			.px_1()
+			.py_px()
+			.child(name)
+			.tooltip(OpenMenu::hint(String::from(reason)))
+			.into_any_element()
 	}
 
 	/// the menu of a changed file, which offers for the files that its row means what would change something
@@ -919,13 +1043,7 @@ impl WorkingCopy {
 				session.update(cx, |session, cx| session.act(reopen.clone(), cx));
 			}));
 		}
-		let called = meant.called();
-		let (stage, unstage, trash) = (meant.staging(), meant.unstaging(), meant.trashing());
-		let (edited, patterns) = (meant.there(), meant.patterns());
-		let (session, resolving) = (working_copy.session.clone(), working_copy.resolving.clone());
-		let status = session.read(cx).status.ready();
-		let discard = status.map_or(Ok(None), |status| Question::discard(status, &meant));
-		let committed = meant.committed().cloned();
+		let (session, edited, committed) = (working_copy.session.clone(), meant.there(), meant.committed().cloned());
 		// git knows no lines of a file it doesn't track, and a file that is gone has none
 		let blamed = match meant.files[..] {
 			[file] if file.state != FileState::Untracked && !file.is_gone => Some(file.path.clone()),
@@ -938,6 +1056,30 @@ impl WorkingCopy {
 				BlameWindow::open(&shows_blame, None, path, cx);
 			}
 		};
+		let shows_history = session.clone();
+		let has_history = committed.is_some();
+		let show_history = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+			if let Some(path) = committed.clone() {
+				shows_history.update(cx, |_, cx| cx.emit(FileHistoryWanted(path)));
+			}
+		};
+		let (can_edit, edits) = (!edited.is_empty(), session.downgrade());
+		let edit = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+			let edited = edited.clone();
+			edits.update(cx, |session, cx| session.edit(edited, cx)).ok();
+		};
+		let tool = working_copy.tool(cx);
+		let edit = PopupMenuItem::new("Open in Editor").off(!can_edit).on_click(edit);
+		let blame = PopupMenuItem::new(tool.blame()).off(!can_blame).on_click(show_blame);
+		let history = PopupMenuItem::new("File History").off(!has_history).on_click(show_history);
+		if tool == Tool::Jj {
+			return menu.item(edit).separator().item(blame).item(history);
+		}
+		let called = meant.called();
+		let (stage, unstage, trash) = (meant.staging(), meant.unstaging(), meant.trashing());
+		let (patterns, resolving) = (meant.patterns(), working_copy.resolving.clone());
+		let status = session.read(cx).status.ready();
+		let discard = status.map_or(Ok(None), |status| Question::discard(status, &meant));
 		let act = |action: Option<Action>| {
 			let resolving = resolving.clone();
 			move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -949,13 +1091,7 @@ impl WorkingCopy {
 		// a discard that would be refused is offered all the same, and says why when it is picked
 		let (can_stage, can_unstage, can_trash, can_discard) =
 			(stage.is_some(), unstage.is_some(), trash.is_some(), !matches!(discard, Ok(None)));
-		let (this, shows_history) = (this.clone(), session.clone());
-		let has_history = committed.is_some();
-		let show_history = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-			if let Some(path) = committed.clone() {
-				shows_history.update(cx, |_, cx| cx.emit(FileHistoryWanted(path)));
-			}
-		};
+		let this = this.clone();
 		let ask = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
 			this.update(cx, |this, cx| this.ask(discard.clone(), window, cx)).ok();
 		};
@@ -969,11 +1105,6 @@ impl WorkingCopy {
 		let ask_to_stash = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
 			Session::ask(&stashes, stashing.clone(), window, cx);
 		};
-		let (can_edit, edits) = (!edited.is_empty(), session.downgrade());
-		let edit = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-			let edited = edited.clone();
-			edits.update(cx, |session, cx| session.edit(edited, cx)).ok();
-		};
 		// the first one is for everybody who works on this and the second one for me alone
 		let [ignore, exclude] =
 			[("Ignore", PatternFile::Gitignore), ("Exclude", PatternFile::Exclude)].map(|(label, file)| {
@@ -986,7 +1117,7 @@ impl WorkingCopy {
 				PopupMenuItem::submenu(label, choices).off(patterns.is_empty())
 			});
 		menu
-			.item(PopupMenuItem::new("Open in Editor").off(!can_edit).on_click(edit))
+			.item(edit)
 			.separator()
 			.item(PopupMenuItem::new(format!("Stage {called}")).off(!can_stage).on_click(act(stage)))
 			.item(PopupMenuItem::new(format!("Unstage {called}")).off(!can_unstage).on_click(act(unstage)))
@@ -995,8 +1126,8 @@ impl WorkingCopy {
 			.item(PopupMenuItem::new("Move to Trash").off(!can_trash).on_click(act(trash)))
 			.item(PopupMenuItem::new(stash).off(!can_stash).on_click(ask_to_stash))
 			.separator()
-			.item(PopupMenuItem::new("Blame").off(!can_blame).on_click(show_blame))
-			.item(PopupMenuItem::new("File History").off(!has_history).on_click(show_history))
+			.item(blame)
+			.item(history)
 			.separator()
 			.item(ignore)
 			.item(exclude)
@@ -1076,14 +1207,12 @@ impl WorkingCopy {
 							.on_click(set(unchanged)),
 					)
 			});
-		let heading = h_flex()
-			.flex_none()
-			.h(px(32.))
-			.px_3()
-			.gap_2()
-			.border_b_1()
-			.border_color(theme.border)
-			.child(Icon::new(IconName::GitBranch).small());
+		let heading = h_flex().flex_none().h(px(32.)).px_3().gap_2().border_b_1().border_color(theme.border).child(
+			Icon::new(if self.current.is_some() { IconName::GitCommitHorizontal } else { IconName::GitBranch }).small(),
+		);
+		if let Some(current) = &self.current {
+			return heading.children(current.read(cx).heading(cx)).child(div().flex_none().child(views));
+		}
 		// the menu gives way to the buttons
 		if let Some(waits) = Waits::of(&self.session, cx) {
 			return heading.child(waits.heading(cx));
@@ -1107,7 +1236,10 @@ impl WorkingCopy {
 		let content = match &session.status {
 			Loaded::Loading => message(String::from("Loading status…"), theme.muted_foreground),
 			Loaded::Failed(error) => message(error.to_string(), theme.danger),
-			Loaded::Ready(_) if self.rows.is_empty() => message(String::from("No changed files"), theme.muted_foreground),
+			Loaded::Ready(_) if self.rows.is_empty() => {
+				let words = if self.current.is_some() { "This change is empty" } else { "No changed files" };
+				message(String::from(words), theme.muted_foreground)
+			}
 			Loaded::Ready(_) => {
 				let rows = cx.processor(|this: &mut Self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>| {
 					// the list can be shorter than when the rows were asked for
@@ -1128,14 +1260,18 @@ impl WorkingCopy {
 			.border_color(theme.border)
 			.text_xs()
 			.text_color(theme.muted_foreground)
-			.child(div().w(px(76.)).pl_2().child("Status"))
+			.child(div().w(px(if self.current.is_some() { 50. } else { 76. })).pl_2().child("Status"))
 			.child("Filename");
 		let list = div()
 			.id("file-list")
 			.key_context("Files")
 			.track_focus(&self.files_focus)
-			.on_action(cx.listener(|this, _: &ToggleStaged, _, cx| this.toggle_staged(None, cx)))
-			.on_action(cx.listener(|this, _: &TrashSelected, _, cx| this.trash_picked(cx)))
+			// nothing else can be done with a file of jj yet
+			.when(self.current.is_none(), |list| {
+				list
+					.on_action(cx.listener(|this, _: &ToggleStaged, _, cx| this.toggle_staged(None, cx)))
+					.on_action(cx.listener(|this, _: &TrashSelected, _, cx| this.trash_picked(cx)))
+			})
 			.on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_neighbor(true, cx)))
 			.on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_neighbor(false, cx)))
 			.relative()
@@ -1150,7 +1286,7 @@ impl WorkingCopy {
 			.children(session.status.ready().map(|status| self.heading(status, cx)))
 			.map(|pane| match Waits::of(&self.session, cx).and_then(|waits| waits.banner(cx)) {
 				Some(banner) => pane.child(banner),
-				None => pane.children(self.commit_area.clone()),
+				None => pane.children(self.commit_area.clone()).children(self.current.clone()),
 			})
 			.child(columns)
 			.child(list)
@@ -1182,6 +1318,12 @@ impl WorkingCopy {
 			Changeset::counted(count(LineKind::Added), "insertion", "insertions"),
 			Changeset::counted(count(LineKind::Removed), "deletion", "deletions")
 		)
+	}
+
+	/// whether the change of jj does nothing to a file, which is only listed for the conflict that it came with
+	fn is_only_in_conflict(&self, path: &Path, cx: &App) -> bool {
+		let of_the_parent = FileState::InChange { change: None, is_conflicted: true };
+		self.files(cx).any(|file| file.path == path && file.state == of_the_parent)
 	}
 
 	/// the name of the shown file, and the switch between what is staged of it and what is not
@@ -1216,7 +1358,7 @@ impl WorkingCopy {
 					.gap_2()
 					.child(Icon::new(IconName::File).small())
 					.child(div().flex_1().truncate().font_weight(FontWeight::MEDIUM).child(FileRow::one_line(&name)))
-					.children((state != Some(FileState::UNCHANGED)).then_some(sides)),
+					.children((self.current.is_none() && state != Some(FileState::UNCHANGED)).then_some(sides)),
 			)
 			.child(
 				div().px_3().pb_1().text_xs().text_color(theme.muted_foreground).child(Text::new("summary".into(), summary)),
@@ -1260,8 +1402,10 @@ impl WorkingCopy {
 		let layout = words.layout().clone();
 		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme()).cursor_text();
 		let drawn = drawn.debug_selector(|| format!("diff {index}"));
+		// there is nothing to do with a part of a file in jj yet
+		let is_git = self.current.is_none();
 		let drawn = match *row {
-			DiffRow::Line { place: Some(place), .. } if !diff.untracked => drawn
+			DiffRow::Line { place: Some(place), .. } if is_git && !diff.untracked => drawn
 				// shift picks all lines from the one clicked last, and would select their words as well
 				.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, _, cx| {
 					if event.modifiers.shift {
@@ -1273,7 +1417,7 @@ impl WorkingCopy {
 						this.pick(place, event.modifiers(), cx);
 					}
 				})),
-			DiffRow::Hunk { file, hunk, .. } => {
+			DiffRow::Hunk { file, hunk, .. } if is_git => {
 				let some_picked = selection.picked.has_some_in(file, hunk);
 				let (discard, change) = Self::chunk_buttons(diff.side, diff.untracked, some_picked);
 				// as tall as its row, which is all the room a line of the diff has
@@ -1405,6 +1549,9 @@ impl WorkingCopy {
 				let words = match self.unchanged.iter().find(|file| file.path == selection.shown.path) {
 					Some(file) if file.is_gone => "This file is deleted, and Git lists no change of it.",
 					Some(_) => "This file is the same as in the last commit, so Git lists no change.",
+					None if self.is_only_in_conflict(&selection.shown.path, cx) => {
+						"This file was in conflict before this change, and nothing else is different"
+					}
 					None => "No content to show",
 				};
 				message(String::from(words), theme.muted_foreground).into_any_element()
@@ -1467,18 +1614,35 @@ impl WorkingCopy {
 
 impl Render for WorkingCopy {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-		h_resizable("working-copy")
+		let panes = h_resizable("working-copy")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(360.)).size_range(px(240.)..px(700.)).child(self.file_list(cx)))
-			.child(resizable_panel().child(self.diff(cx)))
+			.child(resizable_panel().child(self.diff(cx)));
+		let held_back = self.held_back(cx);
+		v_flex()
+			.size_full()
+			.children(held_back.map(|reason| {
+				// its button has the keyboard, and the arrows still go through the files
+				div()
+					.key_context("Files")
+					.flex_none()
+					.on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_neighbor(true, cx)))
+					.on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_neighbor(false, cx)))
+					.child(self.bar(reason, cx))
+			}))
+			// gray and still there to be looked at
+			.child(div().flex_1().min_h_0().w_full().when(held_back.is_some(), |panes| panes.opacity(0.5)).child(panes))
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use {
-		super::{ChangedImage, Picked, Resolving, Shown, ShownImage, WorkingCopy},
+		super::{
+			ChangedImage, FileRow, Picked, Resolving, SelectNext, Shown, ShownImage, ToggleStaged, TrashSelected, WorkingCopy,
+		},
 		crate::{
+			command::Effect,
 			git::{Action, Done, PushTo, Side},
 			sandbox::Sandbox,
 			settings::FileView,
@@ -1492,15 +1656,16 @@ mod tests {
 			vcs::{Body, Failure, FileDiff, LineId},
 		},
 		gpui::{
-			AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
-			VisualTestContext, point, px,
+			AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
+			ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px,
 		},
 		gpui_base::TextSelection,
 		std::{
 			cell::{Cell, RefCell},
 			collections::BTreeSet,
 			fs,
-			os::unix::fs::symlink,
+			fs::Permissions,
+			os::unix::fs::{PermissionsExt, symlink},
 			path::{Path, PathBuf},
 			rc::Rc,
 			thread,
@@ -2483,5 +2648,244 @@ mod tests {
 				view.tracked == [Path::new("first.txt")] && diff.is_some_and(|diff| diff.files.len() == 1)
 			})
 		});
+	}
+	impl main_window::Shown<'_> {
+		/// waits until something is there or gone
+		#[track_caller]
+		fn has(&mut self, selector: &'static str, wanted: bool) {
+			self.until(selector, |shown| (shown.cx.debug_bounds(selector).is_some() == wanted).then_some(()));
+		}
+
+		/// waits until the files are saved and nothing says any more that they may not be
+		#[track_caller]
+		fn is_saved(&mut self) {
+			self.until("saved", |shown| shown.session(|session| matches!(session.saved, Some(Ok(_)))).then_some(()));
+			self.has("bar", false);
+		}
+
+		/// presses enter and lets go of it, which is when a button takes it
+		fn press_enter(&mut self) {
+			let keystroke = Keystroke::parse("enter").expect("a key");
+			self.cx.simulate_event(KeyDownEvent {
+				keystroke: keystroke.clone(),
+				is_held: false,
+				prefer_character_input: false,
+			});
+			self.cx.simulate_event(KeyUpEvent { keystroke });
+			self.cx.run_until_parked();
+		}
+
+		/// the working copy of a repository of jj
+		fn of_jj<'app>(sandbox: &Sandbox, folder: &Path, app: &'app mut TestAppContext) -> main_window::Shown<'app> {
+			let mut shown = main_window::Shown::with_jj(sandbox, folder, app);
+			shown.cx.simulate_keystrokes("cmd-2");
+			shown.place("description");
+			shown
+		}
+	}
+
+	#[test]
+	fn file_list_test_no_boxes_and_no_staging_in_jj() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		for name in ["one.txt", "two"] {
+			fs::write(folder.join(name), "1\n").expect("written");
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("file one.txt");
+		shown.cx.simulate_keystrokes("down");
+		shown.place("diff 1");
+		assert!(shown.cx.debug_bounds("box one.txt").is_none());
+		let can = |shown: &mut main_window::Shown, action: &dyn gpui::Action| {
+			shown.cx.update(|window, cx| window.is_action_available(action, cx))
+		};
+		assert!(can(&mut shown, &SelectNext), "the list has the keyboard");
+		assert!(!can(&mut shown, &ToggleStaged) && !can(&mut shown, &TrashSelected));
+		let commands = sandbox.entries().len();
+		// where a file has its box in git, and where a chunk has its buttons and a line is picked
+		for row in ["file one.txt", "diff 0", "diff 1"] {
+			let row = shown.cx.debug_bounds(row).expect("a row");
+			for across in 1..20 {
+				let place = point(row.left() + row.size.width * (across as f32 / 20.), row.center().y);
+				shown.cx.simulate_click(place, Modifiers::none());
+			}
+		}
+		shown.cx.simulate_keystrokes("space cmd-backspace");
+		shown.cx.run_until_parked();
+		assert!(!shown.asks() && folder.join("one.txt").exists());
+		assert_eq!(WorkingCopy::selected(&mut shown).1, [0; 0]);
+		// the save of a refresh is none of their doing
+		let ran = sandbox.entries().split_off(commands).into_iter();
+		let wrote = ran.filter(|entry| entry.effect == Effect::Writes && !entry.command.ends_with("util snapshot"));
+		assert_eq!(wrote.map(|entry| entry.command).collect::<Vec<_>>(), [""; 0]);
+		// the last of the three things that its menu has, before it starts again
+		shown.open_menu("file one.txt");
+		shown.cx.simulate_keystrokes("down down down enter");
+		// the history of the file is another view
+		shown.has("description", false);
+		// git has all of that
+		let beside = sandbox.root().join("beside");
+		fs::write(beside.join("one.txt"), "1\n").expect("written");
+		shown.open(&beside);
+		shown.cx.simulate_keystrokes("cmd-1");
+		shown.place("box one.txt");
+		assert!(can(&mut shown, &ToggleStaged) && can(&mut shown, &TrashSelected));
+	}
+
+	#[test]
+	fn file_list_test_conflict_is_marked_and_one_of_before_says_so() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_conflict(&folder);
+		sandbox.jj(&folder, &["new"]);
+		fs::write(folder.join("fine"), "1\n").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("conflict both");
+		shown.place("file fine");
+		assert!(shown.cx.debug_bounds("conflict fine").is_none());
+		shown.working_copy().read_with(shown.cx, |view, cx| {
+			assert!(view.is_only_in_conflict(Path::new("both"), cx));
+			assert!(!view.is_only_in_conflict(Path::new("fine"), cx));
+		});
+	}
+
+	#[test]
+	fn file_list_test_files_left_out_come_last_and_say_why() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj(&folder, &["config", "set", "--repo", "snapshot.max-new-file-size", "10"]);
+		fs::create_dir(folder.join("a")).expect("a folder");
+		fs::write(folder.join("a/large"), "12345678901").expect("written");
+		fs::write(folder.join("small"), "1").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		for view in [FileView::List, FileView::Tree, FileView::AllFiles] {
+			shown.working_copy().update(shown.cx, |working_copy, cx| working_copy.set_view(view, cx));
+			let (small, large) = (shown.place("file small"), shown.place("left out a/large"));
+			assert!(small.y < large.y, "{view:?}");
+			let is_last = |view: &WorkingCopy| matches!(view.rows.last(), Some(FileRow::LeftOut { .. }));
+			assert!(shown.working_copy().read_with(shown.cx, |view, _| is_last(view)), "{view:?}");
+		}
+		// neither a click nor the arrows pick it
+		shown.click("left out a/large", Modifiers::none());
+		shown.cx.simulate_keystrokes("down down down");
+		let picked = shown.working_copy().read_with(shown.cx, |view, _| view.picked.keys.clone());
+		assert_eq!(picked, BTreeSet::from([Shown { path: PathBuf::from("small"), untracked: false }]));
+		let place = shown.place("left out a/large");
+		shown.cx.simulate_mouse_move(place, None, Modifiers::none());
+		shown.cx.executor().advance_clock(Duration::from_secs(1));
+		shown.place("hint Left out because it's larger than 10 bytes");
+	}
+
+	#[test]
+	fn bar_test_setting_off_and_enter_refreshes() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.runner().save_when_asked(true);
+		fs::write(folder.join("one"), "1\n").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("bar Refresh");
+		assert!(shown.cx.debug_bounds("file one").is_none());
+		shown.press_enter();
+		shown.is_saved();
+		// the keyboard is back in the list, until the next edit gives it to the button again
+		shown.place("file one");
+		shown.cx.simulate_keystrokes("down");
+		shown.place("diff 1");
+		fs::write(folder.join("two"), "2\n").expect("written");
+		shown.settle();
+		shown.has("bar", true);
+		assert!(shown.cx.debug_bounds("file two").is_none());
+		shown.cx.simulate_keystrokes("down");
+		shown.press_enter();
+		shown.is_saved();
+		shown.place("file two");
+	}
+
+	#[test]
+	fn bar_test_git_lfs_is_saved_only_by_a_click() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		fs::write(folder.join(".gitattributes"), "*.bin filter=lfs\n").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("bar");
+		shown.click("bar Refresh", Modifiers::none());
+		shown.is_saved();
+		shown.place("file .gitattributes");
+	}
+
+	#[test]
+	fn bar_test_git_halfway_stays_until_git_is_done() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let waits = folder.join(".git/MERGE_HEAD");
+		fs::write(&waits, format!("{}\n", sandbox.jj_id(&folder, "@-"))).expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("bar Refresh");
+		shown.press_enter();
+		shown.settle();
+		shown.place("bar Refresh");
+		fs::remove_file(waits).expect("removed");
+		shown.press_enter();
+		shown.is_saved();
+	}
+
+	#[test]
+	fn bar_test_another_jj_has_no_button_and_goes_by_itself() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut other = sandbox.jj_in_terminal(&folder);
+		fs::write(folder.join("one"), "1\n").expect("written");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("bar");
+		assert!(shown.cx.debug_bounds("bar Refresh").is_none());
+		fs::write(sandbox.root().join("may end"), "").expect("written");
+		assert!(other.wait().expect("ended").success());
+		shown.is_saved();
+		shown.place("file one");
+	}
+
+	#[test]
+	fn bar_test_stale_working_copy_is_updated_by_its_button() {
+		let sandbox = Sandbox::new();
+		let first = sandbox.jj_repository("first");
+		sandbox.jj_commit(&first, "one");
+		sandbox.jj(&first, &["workspace", "add", "../clone"]);
+		let folder = sandbox.root().join("clone");
+		fs::write(folder.join("edit"), "1\n").expect("written");
+		assert!(smol::block_on(sandbox.open_jj(&folder).reading(false)).saved.is_ok());
+		sandbox.jj(&first, &["abandon", "clone@"]);
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.place("bar Update");
+		assert!(folder.join("edit").exists());
+		shown.press_enter();
+		shown.is_saved();
+		assert!(!folder.join("edit").exists());
+	}
+
+	#[test]
+	fn bar_test_save_that_failed_shows_why() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let state = folder.join(".jj/working_copy");
+		let allow = |mode| fs::set_permissions(&state, Permissions::from_mode(mode)).expect("a mode");
+		allow(0o500);
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click("bar Show Why", Modifiers::none());
+		let is_told = shown.asks();
+		allow(0o700);
+		assert!(is_told);
+		shown.cx.simulate_keystrokes("escape");
+		shown.click("bar Refresh", Modifiers::none());
+		shown.is_saved();
 	}
 }

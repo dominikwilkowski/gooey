@@ -13,6 +13,7 @@ use {
 		vcs::{Failure, Field, Tool},
 	},
 	history::Listed,
+	reading::LastSave,
 	smol::fs,
 	std::{
 		ffi::OsStr,
@@ -30,6 +31,7 @@ pub struct Repository {
 	/// the list of commits that is being read, shared by every copy of this repository, because each part of a list is
 	/// read by a copy of its own
 	listed: Arc<Mutex<Option<Listed>>>,
+	last_save: Arc<Mutex<Option<LastSave>>>,
 }
 
 impl Repository {
@@ -48,7 +50,11 @@ impl Repository {
 		if fs::symlink_metadata(root.join(".git")).await.is_err() {
 			return Err(Failure::NotColocated(root));
 		}
-		Ok(Self { git: git::Repository::open(&root, runner, allowed).await?, listed: Arc::default() })
+		Ok(Self {
+			git: git::Repository::open(&root, runner, allowed).await?,
+			listed: Arc::default(),
+			last_save: Arc::default(),
+		})
 	}
 
 	/// for what only git can answer, such as what a signature is worth

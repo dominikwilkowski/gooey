@@ -44,6 +44,12 @@ pub enum FileRow {
 		/// what changed in the file, and nothing for a file that is listed although nothing did
 		change: Option<FileStatus>,
 	},
+	/// a file that jj leaves out of the change, which is only there to be seen
+	LeftOut {
+		label: String,
+		/// why it does
+		reason: String,
+	},
 }
 
 impl FileRow {
@@ -115,7 +121,7 @@ impl FileRow {
 	pub fn change(&self) -> Option<&FileStatus> {
 		match self {
 			Self::File { change, .. } => change.as_ref(),
-			Self::Folder { .. } => None,
+			Self::Folder { .. } | Self::LeftOut { .. } => None,
 		}
 	}
 
@@ -351,6 +357,7 @@ mod tests {
 					let star = if change.is_some() { " *" } else { "" };
 					format!("{}{label}{star}", "  ".repeat(*depth))
 				}
+				Self::LeftOut { label, .. } => format!("- {label}"),
 			});
 			drawn.collect()
 		}

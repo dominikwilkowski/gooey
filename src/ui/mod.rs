@@ -7,6 +7,7 @@ mod announcement;
 mod assets;
 mod avatars;
 mod background_fetch;
+mod bar;
 mod blame;
 mod branch_menu;
 mod branch_questions;
@@ -20,6 +21,7 @@ mod committer_menu;
 mod conflict_view;
 mod conflicts;
 mod copied;
+mod current_change;
 #[cfg(feature = "debug-screen")]
 mod debug_screen;
 mod diff_colors;

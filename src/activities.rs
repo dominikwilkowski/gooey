@@ -274,6 +274,35 @@ impl Activities {
 		cx.spawn(async move |_| told.recv().await.ok().flatten())
 	}
 
+	/// says for a moment what came of something in a repository that was over before it was worth a line
+	pub fn tell(key: String, icon: IconName, words: String, folder: PathBuf, cx: &mut App) {
+		let (key, since) = (SharedString::from(key), cx.background_executor().now());
+		let all = &mut cx.default_global::<Self>().all;
+		all.retain(|activity| activity.key != key);
+		all.push(Activity {
+			// no thing that i began has this number
+			ticket: 0,
+			key: key.clone(),
+			icon,
+			words,
+			standing: Standing::Over,
+			since,
+			explain: None,
+			folder: Some(folder),
+			stops: Stops::Never,
+			is_stopped: false,
+			stop: channel::bounded(1).0,
+			ended: channel::bounded(1).1,
+		});
+		cx.refresh_windows();
+		cx.spawn(async move |cx| {
+			cx.background_executor().timer(Self::LINGERS).await;
+			// one that took its place stays for as long as any other
+			cx.update(|cx| Self::remove(cx, |activity| activity.key == key && activity.since == since));
+		})
+		.detach();
+	}
+
 	/// shows whatever a runner and its copies run without a line of its own, once it takes a while
 	pub fn watch(runner: &Runner, cx: &mut App) {
 		let reports = runner.reports();

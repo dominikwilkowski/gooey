@@ -11,6 +11,7 @@ use {
 		signatures::Signatures,
 	},
 	crate::{
+		activities::Activities,
 		command::Runner,
 		git::{
 			self, Action, Allowed, Committer, Consequences, Described, Done, InProgress, Operation, PushTo, Reach,
@@ -22,6 +23,7 @@ use {
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
+	gpui_kit_assets::IconName,
 	smol::{
 		Timer,
 		channel::{self, Receiver, Sender},
@@ -274,6 +276,10 @@ pub struct Session {
 	refreshing: Option<Task<()>>,
 	/// whether i asked for the next refresh, which saves then also where jj doesn't by itself
 	is_asked_for: bool,
+	/// while the files of a stale workspace are brought up to date
+	updating: Option<Task<()>>,
+	/// while the jj of somebody else is in the way of a save
+	waits_for_others: Option<Task<()>>,
 	/// while the remotes are asked which branch is their default, and since when
 	asking: Option<(Task<()>, Instant)>,
 	/// new branches that no view has heard of yet, until git was read again
@@ -379,6 +385,8 @@ impl Session {
 			stop,
 			refreshing: None,
 			is_asked_for: false,
+			updating: None,
+			waits_for_others: None,
 			asking: None,
 			made_branches: Vec::new(),
 			missed_some: false,
@@ -1069,6 +1077,7 @@ impl Session {
 	/// goes on out of sight, where nothing opens about it and nobody hears of what is written in it
 	pub fn leave(&mut self) {
 		self.stop_watching();
+		self.waits_for_others = None;
 		self.is_out_of_sight = true;
 	}
 
@@ -1118,8 +1127,9 @@ impl Session {
 
 	/// the programs this repository has come to name since it was opened, which need my permission before anything is read
 	pub fn asks_for(&self) -> Option<&Allowed> {
-		match &self.status {
-			Loaded::Failed(Failure::NamesPrograms(asked)) => Some(asked),
+		match (&self.status, &self.saved) {
+			(Loaded::Failed(Failure::NamesPrograms(asked)), _)
+			| (_, Some(Err(HeldBack::Failed(Failure::NamesPrograms(asked))))) => Some(asked),
 			_ => None,
 		}
 	}
@@ -1171,6 +1181,54 @@ impl Session {
 		}
 	}
 
+	/// brings the files of a workspace up to what its change holds by now, and reads it anew
+	pub fn update_stale(&mut self, cx: &mut Context<Self>) {
+		let vcs::Repository::Jj(jj) = &self.repository else {
+			return;
+		};
+		// a second click has nothing to add
+		if self.updating.is_some() {
+			return;
+		}
+		let jj = jj.clone();
+		self.updating = Some(cx.spawn(async move |this, cx| {
+			let updated = cx.background_spawn(async move { jj.update_stale().await }).await;
+			this
+				.update(cx, |this, cx| {
+					this.updating = None;
+					if let Err(error) = updated {
+						this.report_failure(error, cx);
+					}
+					this.refresh_as_asked(cx);
+				})
+				.ok();
+		}));
+	}
+
+	/// says what a save took, and saves as soon as the jj of somebody else is done where that was in the way
+	fn hear_of_save(&mut self, cx: &mut Context<Self>) {
+		self.waits_for_others = None;
+		match &self.saved {
+			Some(Ok(saved)) => {
+				if let Some(words) = saved.told() {
+					let folder = self.repository.folder().to_path_buf();
+					let key = format!("saved {}", folder.display());
+					Activities::tell(key, IconName::RefreshCw, words, folder, cx);
+				}
+			}
+			// one out of sight is read anyway once i come back to it
+			Some(Err(HeldBack::OtherJj(others))) if !self.is_out_of_sight => {
+				let others = others.clone();
+				self.waits_for_others = Some(cx.spawn(async move |this, cx| {
+					cx.background_spawn(async move { others.gone().await }).await;
+					// it only was in the way of a save that the app does by itself or that i asked for
+					this.update(cx, Self::refresh_as_asked).ok();
+				}));
+			}
+			_ => {}
+		}
+	}
+
 	/// a refresh that i ask for, which saves my files in a repository of jj whatever keeps the app from it by itself
 	pub fn refresh_as_asked(&mut self, cx: &mut Context<Self>) {
 		self.is_asked_for = true;
@@ -1206,6 +1264,7 @@ impl Session {
 					this.references = read.references.into();
 					this.committer = read.committer.into();
 					(this.operation, this.saved) = (operation, saved);
+					this.hear_of_save(cx);
 					this.undoable = read.undoable;
 					this.in_progress = read.in_progress.into();
 					this.solved = read.solved;
@@ -1244,7 +1303,7 @@ pub use tests::Opened;
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Activity, Deleted, Finished, Refreshed, Refused, Report, Session},
+		super::{Activities, Activity, Deleted, Finished, Refreshed, Refused, Report, Session},
 		crate::{
 			command::{Effect, Invocation},
 			git::{
@@ -3463,7 +3522,74 @@ mod tests {
 			session.refresh(cx);
 		});
 		opened.until(|session| session.refreshing.is_none() && !session.missed_some);
-		assert_eq!(saved(&opened), Some(Err(HeldBack::Setting)));
+		let nothing = Saved { took_something: false, imported: Vec::new(), left_out: Vec::new() };
+		assert_eq!(saved(&opened), Some(Ok(nothing)));
 		assert_eq!(opened.session.read_with(&opened.cx, |session, _| session.files().len()), 2);
+		fs::write(folder.join("another"), "2").expect("written");
+		opened.session.update(&mut opened.cx, Session::refresh);
+		opened.until(|session| session.refreshing.is_none());
+		assert_eq!(saved(&opened), Some(Err(HeldBack::Setting)));
+	}
+
+	#[test]
+	fn watch_test_refresh_that_i_ask_for_is_not_out_of_date_by_what_it_wrote_itself() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("echo");
+		sandbox.runner().save_when_asked(true);
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.session.update(&mut opened.cx, |session, cx| {
+			session.watch(cx);
+			session.refresh_as_asked(cx);
+		});
+		let is_saved = |session: &Session| matches!(session.saved, Some(Ok(_)));
+		opened.until(|session| session.files().len() == 1 && is_saved(session));
+		// long enough for the disk to tell of it and for the refresh that follows
+		let began = Instant::now();
+		while began.elapsed() < Duration::from_secs(2) {
+			opened.until(|session| session.refreshing.is_none());
+			assert!(opened.session.read_with(&opened.cx, |session, _| is_saved(session)));
+			thread::sleep(Duration::from_millis(20));
+		}
+		fs::write(folder.join("file"), "2").expect("written");
+		opened.until(|session| session.saved == Some(Err(HeldBack::Setting)));
+	}
+
+	#[test]
+	fn refresh_test_save_is_told_once_and_one_without_an_edit_says_nothing() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("told");
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		let told = |opened: &mut Opened| {
+			opened.cx.update(|cx| Activities::all(cx).iter().map(|line| line.words.clone()).collect::<Vec<_>>())
+		};
+		opened.until(|session| session.refreshing.is_none());
+		assert_eq!(told(&mut opened), ["Refreshed, saved your changes"]);
+		opened.cx.executor().advance_clock(Activities::LINGERS);
+		opened.cx.run_until_parked();
+		assert_eq!(told(&mut opened), [""; 0]);
+		opened.session.update(&mut opened.cx, Session::refresh);
+		opened.until(|session| session.refreshing.is_none());
+		assert_eq!(told(&mut opened), [""; 0]);
+		// the words of jj about git are kept as they are
+		sandbox.commit(&folder, "by git", "1\n");
+		opened.session.update(&mut opened.cx, Session::refresh);
+		opened.until(|session| session.refreshing.is_none());
+		assert_eq!(told(&mut opened), ["Done importing changes from the underlying Git repo."]);
+	}
+
+	#[test]
+	fn refresh_test_save_that_another_jj_holds_back_comes_as_soon_as_that_is_done() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("others");
+		let mut other = sandbox.jj_in_terminal(&folder);
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.until(|session| matches!(session.saved, Some(Err(HeldBack::OtherJj(_)))));
+		// the editor goes away, and its jj with it
+		fs::write(sandbox.root().join("may end"), "").expect("written");
+		assert!(other.wait().expect("ended").success());
+		opened.until(|session| matches!(session.saved, Some(Ok(_))) && session.files().len() == 1);
 	}
 }

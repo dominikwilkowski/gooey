@@ -1,7 +1,7 @@
 use {
 	super::Repository,
 	crate::{
-		command::{Effect, Invocation, Others, RunError},
+		command::{Effect, Invocation, Others, Outcome, RunError},
 		git,
 		vcs::{Change, Failure, Field, FileState, FileStatus, Head, References, Status, Unreadable},
 	},
@@ -10,12 +10,16 @@ use {
 		fs, future,
 	},
 	std::{
-		collections::BTreeSet,
+		collections::{BTreeMap, BTreeSet},
 		ffi::{OsStr, OsString},
+		fmt::{self, Display, Formatter},
 		io::ErrorKind,
-		os::unix::ffi::{OsStrExt, OsStringExt},
+		os::unix::{
+			ffi::{OsStrExt, OsStringExt},
+			fs::MetadataExt,
+		},
 		path::{Path, PathBuf},
-		sync::Arc,
+		sync::{Arc, MutexGuard, PoisonError},
 	},
 };
 
@@ -48,6 +52,17 @@ pub struct LeftOut {
 	pub limit: u64,
 }
 
+/// what the last save found, by which the app knows without another one that nothing was written since
+#[derive(Debug)]
+pub struct LastSave {
+	files: OnDisk,
+	left_out: Vec<LeftOut>,
+}
+
+/// every file that git finds changed, with the moment of its last change and its size, and nothing where it is gone
+/// an edit changes the moment, puts a file on this list or takes it off
+type OnDisk = BTreeMap<PathBuf, Option<(i64, i64, u64)>>;
+
 /// why nothing was saved
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldBack {
@@ -65,7 +80,44 @@ pub enum HeldBack {
 	Failed(Failure),
 }
 
+impl Display for HeldBack {
+	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self {
+			Self::Setting => "This may be out of date. Refresh to see your files as they are now.",
+			Self::Lfs => "This repository uses Git LFS, and jj would save the big files themselves. Refresh to save anyway.",
+			Self::OtherJj(_) => "Another jj is running in this folder. Gooey saves once it's done.",
+			Self::GitHalfway(git::Operation::Patches) => {
+				"Git is in the middle of applying patches. Finish or abort it in Terminal, then refresh."
+			}
+			// neither of them can be finished or aborted, because git knows of nothing but the files
+			Self::GitHalfway(git::Operation::Stash(_) | git::Operation::Unknown) => {
+				"Git has files in conflict. Resolve them in Terminal, then refresh."
+			}
+			Self::GitHalfway(operation) => {
+				return write!(
+					formatter,
+					"Git is in the middle of a {operation}. Finish or abort it in Terminal, then refresh."
+				);
+			}
+			Self::Stale => {
+				"This change was rewritten somewhere else, so the working copy is stale. Update it, and unsaved edits stay \
+				 in the history."
+			}
+			Self::Failed(_) => "Your files couldn't be saved, so this may be out of date.",
+		})
+	}
+}
+
 impl Saved {
+	/// what the list of what goes on says about it, which is nothing where there was nothing to save
+	/// where jj took something over from git it says so itself, and doesn't say whether there were edits too
+	pub fn told(&self) -> Option<String> {
+		match &self.imported[..] {
+			[] => self.took_something.then(|| String::from("Refreshed, saved your changes")),
+			imported => Some(imported.join(" ")),
+		}
+	}
+
 	/// a commit that git made or checked out, and its branches and tags
 	const IMPORTED: [&'static str; 2] =
 		["Reset the working copy parent to the new Git HEAD.", "Done importing changes from the underlying Git repo."];
@@ -82,6 +134,20 @@ impl Saved {
 }
 
 impl LeftOut {
+	/// the names of the sizes as the settings of jj take them, in thousands and in steps of 1024
+	const UNITS: [(u64, &'static str); 6] =
+		[(1 << 30, "GB"), (1_000_000_000, "GB"), (1 << 20, "MB"), (1_000_000, "MB"), (1 << 10, "KB"), (1_000, "KB")];
+
+	/// why the file is no part of the change
+	pub fn reason(&self) -> String {
+		let mut units = Self::UNITS.iter();
+		let limit = match units.find(|(unit, _)| self.limit >= *unit && self.limit.is_multiple_of(*unit)) {
+			Some((unit, name)) => format!("{} {name}", self.limit / unit),
+			None => format!("{} bytes", self.limit),
+		};
+		format!("Left out because it's larger than {limit}")
+	}
+
 	/// one line for each file, which is more than one where its name has a line feed, up to the hint about them
 	fn parse_all(listed: &str) -> Option<Vec<Self>> {
 		let (mut files, mut entry) = (Vec::new(), String::new());
@@ -203,36 +269,72 @@ impl Repository {
 
 	async fn save(&self, is_asked_for: bool) -> Result<Saved, HeldBack> {
 		let runner = self.git.runner();
-		if !is_asked_for {
-			if runner.saves_when_asked() {
-				return Err(HeldBack::Setting);
-			}
-			if self.has_lfs().await.map_err(HeldBack::Failed)? {
-				return Err(HeldBack::Lfs);
-			}
+		let waits_for_me = match is_asked_for {
+			true => None,
+			false if runner.saves_when_asked() => Some(HeldBack::Setting),
+			false => self.has_lfs().await.map_err(HeldBack::Failed)?.then_some(HeldBack::Lfs),
+		};
+		let status = self.git.status().await.map_err(HeldBack::Failed)?;
+		// before the save, so that what is written meanwhile counts as not saved
+		let files = self.on_disk(&status).await;
+		if let Some(reason) = waits_for_me {
+			// what a save writes is heard like everything else, and must not bring the question up again
+			return match &*self.last_save() {
+				Some(last) if last.files == files => {
+					Ok(Saved { took_something: false, imported: Vec::new(), left_out: last.left_out.clone() })
+				}
+				_ => Err(reason),
+			};
 		}
-		if let Some(operation) = self.git_halfway().await.map_err(HeldBack::Failed)? {
+		if let Some(operation) = self.git_halfway(status).await.map_err(HeldBack::Failed)? {
 			return Err(HeldBack::GitHalfway(operation));
 		}
 		// the last question, because another one can start at any time
 		if let Some(others) = Others::running_jj(runner, self.folder()).await.map_err(HeldBack::Failed)? {
 			return Err(HeldBack::OtherJj(others));
 		}
-		let save = Invocation::jj(Effect::Writes, self.folder(), &["util", "snapshot"]);
-		// whoever asked can be gone before it has ended, and a jj that is stopped while it writes leaves locks behind
-		let (ended, end) = channel::bounded(1);
-		let runner = Arc::clone(runner);
-		smol::spawn(async move { ended.send(runner.run(save).await).await }).detach();
-		let outcome = end.recv().await.unwrap_or(Err(RunError::Interrupted(ErrorKind::UnexpectedEof)));
-		let outcome = outcome.map_err(|error| HeldBack::Failed(Failure::Run(error)))?;
+		let outcome = self.run_to_the_end(&["util", "snapshot"]).await.map_err(HeldBack::Failed)?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
-			Saved::parse(&said).ok_or(HeldBack::Failed(Failure::Unreadable(Unreadable::Status)))
+			let saved = Saved::parse(&said).ok_or(HeldBack::Failed(Failure::Unreadable(Unreadable::Status)))?;
+			*self.last_save() = Some(LastSave { files, left_out: saved.left_out.clone() });
+			Ok(saved)
 		} else if said.contains("The working copy is stale") {
 			Err(HeldBack::Stale)
 		} else {
 			Err(HeldBack::Failed(Failure::Refused(outcome)))
 		}
+	}
+
+	/// brings the files on the disk up to what the current change holds by now
+	/// jj saves what was edited meanwhile into the change as it was, which stays in the history
+	pub async fn update_stale(&self) -> Result<(), Failure> {
+		let outcome = self.run_to_the_end(&["workspace", "update-stale"]).await?;
+		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
+	}
+
+	/// runs what writes, also when whoever asked is gone before it has ended, because a jj that is stopped while it
+	/// writes leaves locks behind
+	async fn run_to_the_end(&self, options: &[&'static str]) -> Result<Outcome, Failure> {
+		let asked = Invocation::jj(Effect::Writes, self.folder(), options);
+		let (ended, end) = channel::bounded(1);
+		let runner = Arc::clone(self.git.runner());
+		smol::spawn(async move { ended.send(runner.run(asked).await).await }).detach();
+		let outcome = end.recv().await.unwrap_or(Err(RunError::Interrupted(ErrorKind::UnexpectedEof)));
+		outcome.map_err(Failure::Run)
+	}
+
+	fn last_save(&self) -> MutexGuard<'_, Option<LastSave>> {
+		self.last_save.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	async fn on_disk(&self, status: &Status) -> OnDisk {
+		let mut files = OnDisk::new();
+		for file in &status.files {
+			let known = fs::symlink_metadata(self.folder().join(&file.path)).await.ok();
+			files.insert(file.path.clone(), known.map(|file| (file.ctime(), file.ctime_nsec(), file.len())));
+		}
+		files
 	}
 
 	/// whether the rules of the repository hand any file to git lfs, as they are on the disk
@@ -262,8 +364,7 @@ impl Repository {
 	}
 
 	/// what git has begun here and not ended
-	async fn git_halfway(&self) -> Result<Option<git::Operation>, Failure> {
-		let mut status = self.git.status().await?;
+	async fn git_halfway(&self, mut status: Status) -> Result<Option<git::Operation>, Failure> {
 		// jj tells git of its own conflicts, which are no reason to wait, and git can't say whose they are
 		if status.files.iter().any(|file| matches!(file.state, FileState::Conflicted(_))) {
 			let known =
@@ -311,6 +412,7 @@ mod tests {
 		super::{HeldBack, LeftOut, Reading, Saved},
 		crate::{
 			command::{Effect, Invocation, Others},
+			git::Operation,
 			jj::Repository,
 			sandbox::Sandbox,
 			vcs::{self, Change, Failure, FileState, Head, Status},
@@ -318,7 +420,8 @@ mod tests {
 		smol::{Timer, future},
 		std::{
 			fs,
-			os::unix::fs::symlink,
+			fs::Permissions,
+			os::unix::fs::{PermissionsExt, symlink},
 			path::{Path, PathBuf},
 			process::{Child, Command, Stdio},
 			thread,
@@ -353,7 +456,7 @@ mod tests {
 		}
 
 		/// a jj that a shell started, as in a terminal, and that waits for its editor
-		fn jj_in_terminal(&self, folder: &Path) -> Child {
+		pub fn jj_in_terminal(&self, folder: &Path) -> Child {
 			let mut shell = Command::new("/bin/sh");
 			// a second command keeps the shell from becoming that jj itself
 			shell.args(["-c", "\"$JJ\" describe; exit $?"]).current_dir(folder);
@@ -509,6 +612,82 @@ mod tests {
 	}
 
 	#[test]
+	fn update_stale_test_goes_on_and_keeps_every_edit_that_was_never_saved() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("first");
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["workspace", "add", "../second"]);
+		let second = sandbox.root().join("second");
+		fs::write(second.join("edit"), "saved").expect("a file");
+		assert!(sandbox.jj_reading(&second, false).saved.expect("saved").took_something);
+		fs::write(second.join("edit"), "not saved").expect("a file");
+		fs::write(second.join("new"), "not saved").expect("a file");
+		sandbox.jj(&folder, &["abandon", "second@"]);
+		assert_eq!(sandbox.jj_reading(&second, true).saved, Err(HeldBack::Stale));
+		smol::block_on(sandbox.open_jj(&second).update_stale()).expect("updated");
+		let reading = sandbox.jj_reading(&second, true);
+		assert!(reading.saved.is_ok() && reading.files().is_empty());
+		assert!(!second.join("edit").exists() && !second.join("new").exists());
+		let holds_them = "--revision=files(\"edit\") & files(\"new\")";
+		for name in ["edit", "new"] {
+			let kept = sandbox.run(Invocation::jj(Effect::Reads, &second, &["file", "show", holds_them, name]));
+			assert_eq!(String::from_utf8_lossy(&kept.output), "not saved");
+		}
+		// it does no harm where nothing is stale
+		smol::block_on(sandbox.open_jj(&second).update_stale()).expect("nothing to do");
+	}
+
+	#[test]
+	fn held_back_test_every_reason_says_what_to_do() {
+		for (reason, words) in [
+			(HeldBack::Setting, "This may be out of date. Refresh to see your files as they are now."),
+			(
+				HeldBack::GitHalfway(Operation::Merge(Vec::new())),
+				"Git is in the middle of a merge. Finish or abort it in Terminal, then refresh.",
+			),
+			(
+				HeldBack::GitHalfway(Operation::Patches),
+				"Git is in the middle of applying patches. Finish or abort it in Terminal, then refresh.",
+			),
+			(
+				HeldBack::GitHalfway(Operation::Stash(None)),
+				"Git has files in conflict. Resolve them in Terminal, then refresh.",
+			),
+			(HeldBack::GitHalfway(Operation::Unknown), "Git has files in conflict. Resolve them in Terminal, then refresh."),
+		] {
+			assert_eq!(reason.to_string(), words);
+		}
+	}
+
+	#[test]
+	fn told_test_only_a_save_that_took_something_has_words_and_the_ones_of_jj_stay_as_they_are() {
+		let saved = |took_something, imported: &[&str]| Saved {
+			took_something,
+			imported: imported.iter().copied().map(String::from).collect(),
+			left_out: Vec::new(),
+		};
+		assert_eq!(saved(false, &[]).told(), None);
+		assert_eq!(saved(true, &[]).told().as_deref(), Some("Refreshed, saved your changes"));
+		assert_eq!(saved(true, &Saved::IMPORTED[1..]).told().as_deref(), Some(Saved::IMPORTED[1]));
+		assert_eq!(saved(true, &Saved::IMPORTED).told(), Some(Saved::IMPORTED.join(" ")));
+	}
+
+	#[test]
+	fn reason_test_limit_as_the_settings_of_jj_have_it() {
+		for (limit, words) in [
+			(1 << 20, "1 MB"),
+			(10_000_000, "10 MB"),
+			(1_572_864, "1536 KB"),
+			(5 << 30, "5 GB"),
+			(2_000, "2 KB"),
+			(10, "10 bytes"),
+		] {
+			let file = LeftOut { path: PathBuf::from("a"), bytes: u64::MAX, limit };
+			assert_eq!(file.reason(), format!("Left out because it's larger than {words}"));
+		}
+	}
+
+	#[test]
 	fn save_test_setting_off_saves_only_when_asked() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.jj_repository("setting");
@@ -519,6 +698,25 @@ mod tests {
 		let reading = sandbox.jj_reading(&folder, true);
 		let added = FileState::InChange { change: Some(Change::Added), is_conflicted: false };
 		assert_eq!(reading.files(), [("edit", None, added)]);
+		// nothing was written since, so nothing can be out of date
+		let nothing = Saved { took_something: false, imported: Vec::new(), left_out: Vec::new() };
+		assert_eq!(sandbox.jj_reading(&folder, false).saved, Err(HeldBack::Setting), "another one knows of no save");
+		let repository = sandbox.open_jj(&folder);
+		let reads = |is_asked_for| smol::block_on(repository.reading(is_asked_for)).saved;
+		assert!(reads(true).is_ok());
+		assert_eq!(reads(false), Ok(nothing.clone()));
+		let edits: [&dyn Fn(); 4] = [
+			&|| fs::write(folder.join("edit"), "3").expect("a file"),
+			&|| fs::write(folder.join("new"), "").expect("a file"),
+			&|| fs::set_permissions(folder.join("new"), Permissions::from_mode(0o755)).expect("a mode"),
+			&|| fs::remove_file(folder.join("edit")).expect("removed"),
+		];
+		for edit in edits {
+			edit();
+			assert_eq!(reads(false), Err(HeldBack::Setting));
+			assert!(reads(true).expect("saved").took_something);
+			assert_eq!(reads(false), Ok(nothing.clone()));
+		}
 		sandbox.runner().save_when_asked(false);
 		fs::write(folder.join("edit"), "2").expect("a file");
 		assert!(sandbox.jj_reading(&folder, false).saved.expect("saved").took_something);
@@ -539,8 +737,12 @@ mod tests {
 		fs::create_dir_all(&deep).expect("folders");
 		rules(&deep, "*.txt text\n*.psd\tfilter=lfs\n");
 		// asked for, it is saved all the same
-		assert!(sandbox.jj_reading(&folder, true).saved.expect("saved").took_something);
-		assert!(is_held_back());
+		let repository = sandbox.open_jj(&folder);
+		let reads = |is_asked_for| smol::block_on(repository.reading(is_asked_for)).saved;
+		assert!(reads(true).expect("saved").took_something);
+		assert!(reads(false).is_ok());
+		fs::write(folder.join("large.bin"), "1").expect("a file");
+		assert_eq!(reads(false), Err(HeldBack::Lfs));
 		fs::remove_file(deep.join(".gitattributes")).expect("removed");
 		assert!(!is_held_back());
 		// git reads no rules through a link
