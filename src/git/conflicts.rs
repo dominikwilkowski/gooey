@@ -267,6 +267,11 @@ impl Operation {
 	/// what git calls the side of any stash, which is no name that a branch can have
 	const STASHED: &'static [u8] = b"Stashed changes";
 
+	/// whether a commit ends it, while a rebase goes on with the words that it has, whatever stands in the fields
+	pub fn ends_in_a_commit(&self) -> bool {
+		matches!(self, Self::Merge(_) | Self::Squash(_) | Self::CherryPick(_) | Self::Revert(_))
+	}
+
 	/// what waits where some stashes fit the conflicts
 	fn stash(mut stashes: Vec<Stash>) -> Self {
 		match stashes.len() {

@@ -1,4 +1,7 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+	ffi::{OsStr, OsString},
+	path::PathBuf,
+};
 
 /// what a search of the history looks for
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +48,18 @@ impl Commit {
 	pub fn short(hash: &str) -> &str {
 		// a hash holds plain digits only, so any place in it is the end of a letter
 		hash.get(..8).unwrap_or(hash)
+	}
+
+	/// a branch or a tag by its short name, and a commit by the start of its hash
+	pub fn short_name(name: &OsStr) -> String {
+		let name = name.to_string_lossy();
+		let is_hash = name.len() >= 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+		let mut kinds = ["refs/heads/", "refs/remotes/", "refs/tags/"].into_iter();
+		let short = kinds.find_map(|kind| name.strip_prefix(kind));
+		String::from(match is_hash {
+			true => Self::short(&name),
+			false => short.unwrap_or(&name),
+		})
 	}
 }
 

@@ -2,9 +2,9 @@ use {
 	super::{
 		Gooey,
 		main_window::MainWindow,
-		session::{Finished, Reach, Session},
+		session::{Finished, Session},
 	},
-	crate::git::{Done, GitError},
+	crate::git::{Done, GitError, Reach},
 	gpui::{App, Entity, Global, InteractiveElement, IntoElement, ParentElement, Styled, Task, Text, WeakEntity, div},
 	gpui_component::{ActiveTheme, Sizable, StyledExt, button::Button, h_flex, v_flex},
 	std::path::PathBuf,

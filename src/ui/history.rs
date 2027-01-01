@@ -8,7 +8,7 @@ use {
 		graph_cell::GraphCell,
 		open_menu::{DropdownMenu, OpenMenu},
 		row_menu::{Outline, RowMenu},
-		session::{Activity, Refreshed, Session},
+		session::{Refreshed, Session},
 	},
 	crate::{
 		git::{GitError, Repository},
@@ -175,9 +175,9 @@ impl Display for Scope {
 		match self {
 			Self::Everything => formatter.write_str("All Branches and Tags"),
 			Self::Branch { name, follows } => {
-				formatter.write_str(&Activity::name(name))?;
+				formatter.write_str(&Commit::short_name(name))?;
 				match follows {
-					Some(follows) => write!(formatter, " \u{203a} {}", Activity::name(follows)),
+					Some(follows) => write!(formatter, " \u{203a} {}", Commit::short_name(follows)),
 					None => Ok(()),
 				}
 			}
@@ -915,8 +915,8 @@ impl History {
 		let title = self.title();
 		let (icon, name) = match &self.scope {
 			Scope::Branch { name, .. } => match name.as_bytes().starts_with(b"refs/tags/") {
-				true => (IconName::Tag, Activity::name(name).len()),
-				false => (IconName::GitBranch, Activity::name(name).len()),
+				true => (IconName::Tag, Commit::short_name(name).len()),
+				false => (IconName::GitBranch, Commit::short_name(name).len()),
 			},
 			_ => (IconName::GitCommitHorizontal, title.len()),
 		};

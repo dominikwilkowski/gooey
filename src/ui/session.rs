@@ -11,26 +11,26 @@ use {
 		signatures::Signatures,
 	},
 	crate::{
+		command::Runner,
 		git::{
-			Action, Allowed, Committer, Done, GitError, InProgress, MergeCommit, NewWorktree, Operation, PushTo, Repository,
-			Resolved, Stopped, TreeBranch, Undoable,
+			Action, Allowed, Committer, Consequences, Described, Done, GitError, InProgress, Operation, PushTo, Reach,
+			Repository, Resolved, Stopped, Undoable,
 		},
 		settings::{Settings, SettingsFile},
-		vcs::{Commit, FileDiff, FileStatus, References, Status},
+		vcs::{FileStatus, References, Status},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
 	smol::{
 		Timer,
 		channel::{self, Receiver, Sender},
-		fs, future,
+		fs,
 	},
 	std::{
 		collections::BTreeSet,
 		ffi::{OsStr, OsString},
 		mem,
-		path::{Path, PathBuf},
-		slice,
+		path::PathBuf,
 		time::{Duration, Instant},
 	},
 };
@@ -61,21 +61,6 @@ impl<Value> Loaded<Value> {
 	}
 }
 
-/// where a change takes place, which decides when the sidebar shows it
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-	Fetch,
-	/// a fetch that nobody asked for, which says nothing but what its line does
-	BackgroundFetch,
-	Pull,
-	Push,
-	/// the files move to another commit
-	CheckOut,
-	/// only what is staged changes, which the lists of the files show by themselves
-	Index,
-	Local,
-}
-
 /// a change that i asked for, for the part of the sidebar that says what goes on
 pub struct Activity {
 	/// the number of the change, by which it is stopped or cleared away
@@ -97,224 +82,9 @@ pub struct Activity {
 
 impl Activity {
 	fn new(ticket: u64, action: &Action, references: &References, undoing: &str) -> Self {
-		let (reach, words, what) = Self::described(action, references, undoing);
-		let moves_head = reach == Reach::CheckOut || matches!(action, Action::Undo(_) | Action::UndoTo(_));
-		Self {
-			ticket,
-			reach,
-			words,
-			what,
-			switches_to: Self::switches_to(action),
-			moves_head,
-			moves_push: moves_head
-				|| matches!(
-					action,
-					Action::Track { .. }
-						| Action::RenameBranch { .. }
-						| Action::RenameRemote { .. }
-						| Action::RenameRemoteBranch(..)
-						| Action::Push(PushTo { follows: true, .. })
-				),
-			result: None,
-		}
-	}
-
-	fn switches_to(action: &Action) -> Option<OsString> {
-		match action {
-			Action::Switch(branch) | Action::CheckOutRevision(branch) => Some(branch.clone()),
-			Action::WithStash { then, .. } => Self::switches_to(then),
-			_ => None,
-		}
-	}
-
-	/// whether it can end in a conflict that only git's own words tell of, while a rebase has an error for that
-	fn can_stop_at_a_conflict(action: &Action) -> bool {
-		match action {
-			Action::Merge(..) | Action::Pull(_) | Action::CherryPick(..) | Action::Revert(..) => true,
-			Action::WithStash { then, .. } => Self::can_stop_at_a_conflict(then),
-			_ => false,
-		}
-	}
-
-	/// a branch or a tag by its short name, and a commit by the start of its hash
-	pub fn name(name: &OsStr) -> String {
-		let name = name.to_string_lossy();
-		let is_hash = name.len() >= 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
-		let mut kinds = ["refs/heads/", "refs/remotes/", "refs/tags/"].into_iter();
-		let short = kinds.find_map(|kind| name.strip_prefix(kind));
-		String::from(match is_hash {
-			true => Commit::short(&name),
-			false => short.unwrap_or(&name),
-		})
-	}
-
-	fn files(paths: &[PathBuf]) -> String {
-		match paths {
-			[path] => path.display().to_string(),
-			paths => format!("{} files", paths.len()),
-		}
-	}
-
-	fn lines(diff: &FileDiff) -> String {
-		let path = diff.new_path.as_ref().or(diff.old_path.as_ref());
-		let path = path.map(|path| path.display().to_string());
-		format!("lines in {}", path.unwrap_or_default())
-	}
-
-	/// a change in words, as far as it can be told before git is asked
-	fn described(action: &Action, references: &References, undoing: &str) -> (Reach, [&'static str; 3], String) {
-		const STAGE: [&str; 3] = ["Staging", "Staged", "Stage failed:"];
-		const UNSTAGE: [&str; 3] = ["Unstaging", "Unstaged", "Unstage failed:"];
-		const FETCH: [&str; 3] = ["Fetching", "Fetched", "Fetch failed:"];
-		const PUSH: [&str; 3] = ["Pushing", "Pushed", "Push failed:"];
-		const DELETE: [&str; 3] = ["Deleting", "Deleted", "Delete failed:"];
-		const DROP: [&str; 3] = ["Dropping", "Dropped", "Drop failed:"];
-		const DISCARD: [&str; 3] = ["Discarding", "Discarded", "Discard failed:"];
-		let local = |words, what| (Reach::Local, words, what);
-		let index = |words, what| (Reach::Index, words, what);
-		let check_out = |done, name: &OsString| {
-			let words = ["Checking out", done, "Check Out failed:"];
-			(Reach::CheckOut, words, Self::name(name))
-		};
-		let remote = |name: &OsString| name.to_string_lossy().into_owned();
-		let folder = |path: &Path| {
-			let name = path.file_name().unwrap_or(path.as_os_str());
-			name.to_string_lossy().into_owned()
-		};
-		match action {
-			Action::Stage(paths) => index(STAGE, Self::files(paths)),
-			Action::StageUntracked(path, _) => index(STAGE, path.display().to_string()),
-			Action::StageAll => index(STAGE, String::from("all changes")),
-			Action::StageLines(diff, _) => index(STAGE, Self::lines(diff)),
-			Action::Unstage(paths) => index(UNSTAGE, Self::files(paths)),
-			Action::UnstageAll => index(UNSTAGE, String::from("all changes")),
-			Action::UnstageLines(diff, _) => index(UNSTAGE, Self::lines(diff)),
-			Action::Commit(..) => local(["Committing", "Committed", "Commit failed"], String::new()),
-			Action::Amend(..) => local(["Amending", "Amended", "Amend failed"], String::new()),
-			Action::Fetch(from) => {
-				let what = match (&from.remote, &references.remotes[..]) {
-					(Some(remote), _) | (None, [remote]) => remote.to_string_lossy().into_owned(),
-					_ => String::from("all remotes"),
-				};
-				(Reach::Fetch, FETCH, what)
-			}
-			Action::FetchInBackground => {
-				let what = match &references.fetched_unasked()[..] {
-					[remote] => remote.to_string_lossy().into_owned(),
-					remotes if remotes.len() == references.remotes.len() => String::from("all remotes"),
-					remotes => format!("{} remotes", remotes.len()),
-				};
-				(Reach::BackgroundFetch, FETCH, what)
-			}
-			Action::Pull(from) => {
-				let followed = || references.place(&references.followed()?.to_string_lossy());
-				let place = from.place.clone().or_else(followed);
-				let what = place.map(|place| place.to_string()).unwrap_or_default();
-				(Reach::Pull, ["Pulling", "Pulled", "Pull failed:"], what)
-			}
-			Action::Push(push) => (Reach::Push, PUSH, push.place.to_string()),
-			Action::QuickPush => (Reach::Push, PUSH, String::from("HEAD")),
-			Action::ForcePush(shown) => (Reach::Push, PUSH, shown.push.place.to_string()),
-			Action::Switch(name) | Action::CheckOut(name) | Action::CheckOutRevision(name) => check_out("Checked out", name),
-			Action::CreateBranch(new) if new.checks_out => check_out("Created branch", &new.name),
-			Action::CreateBranch(new) => {
-				local(["Creating branch", "Created branch", "Create Branch failed:"], Self::name(&new.name))
-			}
-			Action::RenameBranch { from, to } => {
-				local(["Renaming", "Renamed", "Rename failed:"], format!("{} to {}", from.display(), to.display()))
-			}
-			Action::DeleteBranch(name, _) | Action::DeleteTag(name) => local(DELETE, Self::name(name)),
-			Action::DeleteStash(_) => local(DROP, String::from("stash")),
-			Action::Track { branch, followed } => {
-				let what = Self::name(followed.as_ref().unwrap_or(branch));
-				let words = match followed {
-					Some(_) => ["Tracking", "Tracking", "Tracking failed:"],
-					None => ["Removing tracking from", "Removed tracking from", "Tracking failed:"],
-				};
-				local(words, what)
-			}
-			Action::DeleteRemoteBranch(shown) => {
-				let place = &shown.place;
-				let what = format!("{} on {}", Self::name(&place.branch), remote(&place.remote));
-				(Reach::Push, DELETE, what)
-			}
-			Action::RenameRemoteBranch(shown, to) => {
-				let place = &shown.place;
-				let (from, on) = (Self::name(&place.branch), remote(&place.remote));
-				(Reach::Push, ["Renaming", "Renamed", "Rename failed:"], format!("{from} to {} on {on}", to.display()))
-			}
-			Action::Merge(name, MergeCommit::Never) => local(["Squashing", "Squashed", "Squash failed:"], Self::name(name)),
-			Action::Merge(name, _) => local(["Merging", "Merged", "Merge failed:"], Self::name(name)),
-			Action::CherryPick(commits, _) => {
-				let what = match &commits[..] {
-					[commit] => Self::name(commit),
-					commits => format!("{} commits", commits.len()),
-				};
-				local(["Cherry-picking", "Cherry-picked", "Cherry-pick failed:"], what)
-			}
-			Action::Revert(commit, _) => local(["Reverting", "Reverted", "Revert failed:"], Self::name(commit)),
-			Action::Rebase(onto, _) => local(["Rebasing onto", "Rebased onto", "Rebase failed:"], Self::name(onto)),
-			Action::Reset { to, .. } => local(["Resetting to", "Reset to", "Reset failed:"], Self::name(to)),
-			Action::ContinueRebase(shown) => {
-				local(["Continuing", "Finished", "Continue failed:"], shown.operation.to_string())
-			}
-			Action::Abort(shown) => local(["Aborting", "Aborted", "Abort failed:"], shown.operation.to_string()),
-			Action::CreateTag(new) => local(["Creating tag", "Created tag", "Create Tag failed:"], Self::name(&new.name)),
-			Action::Discard(paths, _) => local(DISCARD, Self::files(paths)),
-			Action::DiscardLines(diff, _) => local(DISCARD, Self::lines(diff)),
-			Action::Resolve(solution) => {
-				local(["Resolving", "Resolved", "Resolve failed:"], solution.path().display().to_string())
-			}
-			Action::Reopen(shown) => {
-				local(["Reopening conflict in", "Reopened conflict in", "Reopen failed:"], shown.path.display().to_string())
-			}
-			Action::Trash(paths) => {
-				local(["Moving to Trash:", "Moved to Trash:", "Move to Trash failed:"], Self::files(paths))
-			}
-			Action::SaveStash { paths, .. } if paths.is_empty() => {
-				local(["Stashing", "Stashed", "Stash failed"], String::new())
-			}
-			Action::SaveStash { paths, .. } => local(["Stashing", "Stashed", "Stash failed:"], Self::files(paths)),
-			Action::WithStash { then, .. } => Self::described(then, references, undoing),
-			Action::ApplyStash { .. } => local(["Applying", "Applied", "Apply failed:"], String::from("stash")),
-			Action::ApplyStashedFile { file, .. } => {
-				local(["Applying", "Applied", "Apply failed:"], Self::files(slice::from_ref(&file.path)))
-			}
-			Action::Ignore(new, _) => local(["Ignoring", "Ignored", "Ignore failed:"], new.to_string()),
-			Action::Configure(_) => {
-				local(["Changing settings", "Settings changed", "Changing settings failed"], String::new())
-			}
-			Action::AddRemote { name, .. } => local(["Adding remote", "Added remote", "Add Remote failed:"], remote(name)),
-			Action::EditRemote { shown, .. } => {
-				local(["Editing remote", "Edited remote", "Edit Remote failed:"], remote(&shown.name))
-			}
-			Action::RenameRemote { from, to } => local(
-				["Renaming remote", "Renamed remote", "Rename Remote failed:"],
-				format!("{} to {}", from.display(), to.display()),
-			),
-			Action::RemoveRemote(name) => local(["Removing remote", "Removed remote", "Remove Remote failed:"], remote(name)),
-			Action::CreateWorktree(new) => {
-				local(["Adding worktree", "Added worktree", "Add Worktree failed:"], folder(&new.folder))
-			}
-			Action::RemoveWorktree(tree, _) => {
-				local(["Removing worktree", "Removed worktree", "Remove Worktree failed:"], folder(tree))
-			}
-			Action::InitializeSubmodule(path) => local(
-				["Initializing submodule", "Initialized submodule", "Initialize Submodule failed:"],
-				path.display().to_string(),
-			),
-			Action::UpdateSubmodule(path) => {
-				local(["Updating submodule", "Updated submodule", "Update Submodule failed:"], path.display().to_string())
-			}
-			Action::Undo(_) => local(["Undoing:", "Undone:", "Undo failed:"], String::from(undoing)),
-			Action::UndoTo(shown) => local(
-				["Undoing:", "Undone:", "Undo failed:"],
-				match shown.len() {
-					0 | 1 => String::from(undoing),
-					actions => format!("{actions} actions"),
-				},
-			),
-		}
+		let Described { reach, words, what } = action.described(references, undoing);
+		let Consequences { switches_to, moves_head, moves_push, .. } = action.consequences();
+		Self { ticket, reach, words, what, switches_to, moves_head, moves_push, result: None }
 	}
 
 	/// what the line about its failure begins with, which is its name
@@ -618,16 +388,6 @@ impl Session {
 		self.repository.allow(Settings::current(cx).allowed);
 	}
 
-	/// the new branch that is there once this is done
-	fn made_by(action: &Action) -> Option<&OsString> {
-		match action {
-			Action::CreateBranch(new) => Some(&new.name),
-			Action::CreateWorktree(NewWorktree { branch: TreeBranch::New { name, .. }, .. }) => Some(name),
-			Action::WithStash { then, .. } => Self::made_by(then),
-			_ => None,
-		}
-	}
-
 	/// runs the changes one after the other, in the order they were asked for, away from the window
 	/// a change of mine is finished even when its window closes, and so are the ones that wait behind it
 	fn work(repository: Repository, asked: Receiver<Waiting>, stopped: Receiver<()>, cx: &mut Context<Self>) {
@@ -635,9 +395,9 @@ impl Session {
 			while let Ok((ticket, action, answer, _kept)) = asked.recv().await {
 				// a stop that came when nothing was running is not meant for this change
 				while stopped.try_recv().is_ok() {}
-				let in_background = matches!(action, Action::FetchInBackground);
+				let Consequences { in_background, can_stop_at_a_conflict, makes_branch, makes_tree, renames, deletes, .. } =
+					action.consequences();
 				let running = Running { ticket, since: Instant::now() };
-				let can_stop = Activity::can_stop_at_a_conflict(&action);
 				let began = this.update(cx, |this, cx| {
 					if this.called_off.remove(&ticket) {
 						return false;
@@ -657,7 +417,7 @@ impl Session {
 					Ok(false) => continue,
 					Err(_) => break,
 				}
-				let may_begin = match Self::unless_stopped(answer.recv(), &stopped, false).await {
+				let may_begin = match Runner::unless_stopped(answer.recv(), &stopped, false).await {
 					Some(Ok(answer)) => answer,
 					None => Err(GitError::Stopped),
 					Some(Err(_)) => {
@@ -683,76 +443,32 @@ impl Session {
 					ready.filter(|_| in_background).cloned()
 				});
 				let seen = seen.ok().flatten();
-				let renamed = match &action {
-					Action::RenameBranch { from, to } => Some(Renamed { from: from.clone(), to: to.clone() }),
-					_ => None,
-				};
-				let deleted = match &action {
-					Action::DeleteBranch(name, _) => Some(References::full("refs/heads", name)),
-					Action::DeleteTag(name) => Some(References::full("refs/tags", name)),
-					_ => None,
-				};
-				let new_tree = match &action {
-					Action::CreateWorktree(new) => Some(new.folder.clone()),
-					_ => None,
-				};
-				let made_branch = Self::made_by(&action).cloned();
 				let was_there = this.read_with(cx, |this, _| {
 					let references = this.references.ready();
 					let mut branches = references.iter().flat_map(|all| &all.branches);
-					branches.any(|branch| Some(&branch.name) == made_branch.as_ref())
+					branches.any(|branch| Some(&branch.name) == makes_branch.as_ref())
 				});
 				let undoable = || {
 					let repository = repository.clone();
 					cx.background_spawn(async move { repository.undoable() })
 				};
 				let before = undoable().await;
-				// the words for a stash that the change makes first, which is still there where i stop the change,
-				// with the stashes from before it
-				// without that list nothing can be said for sure about a stash, and so nothing is
-				let mut aside = None;
-				// and the actions that an undo is about, by which the journal can say how far it got
-				let undoes = match &action {
-					Action::Undo(_) => Some((before.entries.clone(), 1)),
-					Action::UndoTo(shown) => {
-						let there = before.entries.iter().copied();
-						let there = there.filter(|id| shown.contains(id));
-						Some((there.collect::<Vec<_>>(), shown.len()))
+				let newest = before.entries.first().copied();
+				let result = match may_begin {
+					Ok(()) => {
+						let (repository, stopped) = (repository.clone(), stopped.clone());
+						let acting = async move { repository.apply_until(action, seen, &before, &stopped).await };
+						match in_background {
+							// it gives way to a change in another window, which must not depend on how busy this one is
+							true => smol::spawn(acting).await,
+							false => cx.background_spawn(acting).await,
+						}
 					}
-					_ => None,
-				};
-				let acting = async {
-					may_begin?;
-					if let Action::WithStash { message, .. } = &action {
-						let reading = repository.clone();
-						let before = cx.background_spawn(async move { reading.stashes().await });
-						aside = before.await.ok().map(|before| (message.clone(), before));
-					}
-					let acting = repository.clone();
-					let acting = async move { acting.apply(action).await };
-					match in_background {
-						// it gives way to a change in another window, which must not depend on how busy this one is
-						true => smol::spawn(acting).await,
-						false => cx.background_spawn(acting).await,
-					}
-				};
-				let result = match Self::unless_stopped(acting, &stopped, in_background).await {
-					Some(result) => result,
-					None => {
-						let repository = repository.clone();
-						let after = async move {
-							match (seen, undoes) {
-								(Some(seen), _) => repository.brought_since(&seen).await,
-								(None, Some((undoes, at_most))) => Err(repository.undo_stopped(&undoes, at_most).await),
-								(None, None) => Err(repository.stopped(aside).await),
-							}
-						};
-						cx.background_spawn(after).await
-					}
+					Err(refusal) => Err(refusal),
 				};
 				// a hook can fail once the worktree is there, and one that was there before keeps what i ticked
 				let was_taken = matches!(result, Err(GitError::NotANewFolder));
-				let made_tree = match new_tree.filter(|_| has_begun && !was_taken) {
+				let made_tree = match makes_tree.filter(|_| has_begun && !was_taken) {
 					Some(folder) => fs::canonicalize(folder).await.ok(),
 					None => None,
 				};
@@ -761,12 +477,7 @@ impl Session {
 				let may_wait = !in_background && has_begun && matches!(result, Err(_) | Ok(Done::AppliedWithConflicts { .. }));
 				let waits = if may_wait {
 					let repository = repository.clone();
-					let look = async move {
-						// the change can have been refused because of a program that the status would run
-						repository.check_programs().await?;
-						repository.in_progress(&repository.status().await?).await
-					};
-					cx.background_spawn(look).await.ok().flatten()
+					cx.background_spawn(async move { repository.in_progress_now().await }).await.ok().flatten()
 				} else {
 					None
 				};
@@ -774,7 +485,8 @@ impl Session {
 					.update(cx, |this, cx| {
 						// what waited before this change is no part of how it went
 						let waits = waits.filter(|waits| this.waits() != Some(waits));
-						let in_conflict = can_stop && waits.as_ref().is_some_and(|waits| waits.stopped == Stopped::Conflict);
+						let in_conflict =
+							can_stop_at_a_conflict && waits.as_ref().is_some_and(|waits| waits.stopped == Stopped::Conflict);
 						let result = match result {
 							// the working copy says it better than git's words about a conflict
 							Err(error) if in_conflict && error.is_from_git() => Err(error.about(GitError::InConflict)),
@@ -786,10 +498,10 @@ impl Session {
 						}
 						this.ended(ticket, &result, cx);
 						cx.emit(Finished { ticket, result: result.clone() });
-						if let Some(renamed) = renamed.filter(|_| result.is_ok()) {
-							cx.emit(renamed);
+						if let Some((from, to)) = renames.filter(|_| result.is_ok()) {
+							cx.emit(Renamed { from, to });
 						}
-						if let Some(deleted) = deleted.filter(|_| result.is_ok()) {
+						if let Some(deleted) = deletes.filter(|_| result.is_ok()) {
 							cx.emit(Deleted(deleted));
 						}
 						// a hook can fail once the branch is made and checked out, but one that was there is not new
@@ -797,15 +509,14 @@ impl Session {
 						// what to do and stays in sight
 						let is_new = result.is_ok() || was_there.is_ok_and(|was_there| !was_there);
 						if is_new && waits.is_none() {
-							this.made_branches.extend(made_branch);
+							this.made_branches.extend(makes_branch);
 						}
 						// nothing was built on a fetch that nobody asked for
 						if result.is_err() && !in_background {
 							this.call_off_behind(ticket, cx);
 						}
-						let newest = before.entries.first();
 						let made = undoable.entries.iter().copied();
-						let made = made.take_while(|entry| Some(entry) > newest);
+						let made = made.take_while(|entry| Some(*entry) > newest);
 						let made = made.collect::<Vec<_>>();
 						this.undoable = undoable;
 						match result {
@@ -829,26 +540,6 @@ impl Session {
 			}
 		});
 		working.detach();
-	}
-
-	/// the result of a change, or nothing when i stopped it, which drops the change and with it git and everything
-	/// git started
-	/// a session that goes away is no stop: its window closed, and the change it began is finished
-	/// only a fetch that nobody asked for ends with it, because the next session of the repository would wait for
-	/// one that it can't see
-	async fn unless_stopped<Value>(
-		acting: impl Future<Output = Value>,
-		stopped: &Receiver<()>,
-		in_background: bool,
-	) -> Option<Value> {
-		let stopped = async {
-			match stopped.recv().await {
-				Ok(()) => None,
-				Err(_) if in_background => None,
-				Err(_) => future::pending().await,
-			}
-		};
-		future::or(async { Some(acting.await) }, stopped).await
 	}
 
 	/// asks for a change of the repository and gives back the number under which its end is announced
@@ -954,7 +645,7 @@ impl Session {
 		if let Some(fetch) = self.background_fetch().filter(|fetch| *fetch != ticket) {
 			self.cancel_activity(fetch, cx);
 		}
-		let kept = (!matches!(action, Action::FetchInBackground)).then(|| cx.entity());
+		let kept = (!action.consequences().in_background).then(|| cx.entity());
 		// the queue has no limit and lives as long as the session, so this can't fail
 		self.waiting.try_send((ticket, action, answer, kept)).ok();
 		ticket
@@ -1459,52 +1150,23 @@ impl Session {
 		let began = Instant::now();
 		self.missed_some = false;
 		self.refreshing = Some(cx.spawn(async move |this, cx| {
-			let read = async move {
-				let undoable = repository.undoable();
-				// the permission is checked first, and without it git is asked for nothing but the config,
-				// which it reads without a program that the config names
-				let shown = async {
-					let (status, references) = match repository.check_programs().await {
-						Ok(()) => future::zip(repository.status(), repository.references()).await,
-						Err(refusal) => (Err(refusal.clone()), Err(refusal)),
-					};
-					let waits = match &status {
-						Ok(status) => repository.in_progress(status).await,
-						Err(_) => Ok(None),
-					};
-					// a failure takes only the way back to a conflict away, which undo and the terminal still have
-					let solved = match &status {
-						Ok(_) => repository.solved_files().await.unwrap_or_default(),
-						Err(_) => Vec::new(),
-					};
-					// words that can't be read are written by hand
-					let prepared = repository.prepared_message().await.ok().flatten();
-					(status, references, waits, solved, prepared)
-				};
-				let (shown, committer) = future::zip(shown, repository.committer()).await;
-				(shown, committer, undoable)
-			};
-			let ((status, references, waits, solved, prepared), committer, undoable) = cx.background_spawn(read).await;
+			let read = cx.background_spawn(async move { repository.reading().await }).await;
 			// the window may have closed while git was running, and then nobody needs the answer
 			this
 				.update(cx, |this, cx| {
-					this.status = status.map(Self::sorted_by_name).into();
-					this.references = references.into();
-					this.committer = committer.into();
-					this.undoable = undoable;
-					this.in_progress = waits.into();
-					this.solved = solved;
+					this.status = read.status.map(Self::sorted_by_name).into();
+					this.references = read.references.into();
+					this.committer = read.committer.into();
+					this.undoable = read.undoable;
+					this.in_progress = read.in_progress.into();
+					this.solved = read.solved;
 					let ends_in_a_commit = match this.waits() {
-						// a rebase goes on with the words that it has, whatever stands in the fields
-						Some(waits) => matches!(
-							waits.operation,
-							Operation::Merge(_) | Operation::Squash(_) | Operation::CherryPick(_) | Operation::Revert(_)
-						),
+						Some(waits) => waits.operation.ends_in_a_commit(),
 						// a squash and a pick that only stages leave nothing but the message once they are solved, and
 						// one that was left behind before is about something else
 						None => this.prepared.is_some(),
 					};
-					this.prepared = prepared.filter(|_| ends_in_a_commit);
+					this.prepared = read.prepared.filter(|_| ends_in_a_commit);
 					// what is checked out now shows by itself
 					let activity = this.activity.iter_mut();
 					for over in activity.filter(|activity| activity.result.is_some()) {
@@ -1533,20 +1195,19 @@ pub use tests::Opened;
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Activity, Deleted, Finished, Reach, Refreshed, Refused, Report, Session},
+		super::{Activity, Deleted, Finished, Refreshed, Refused, Report, Session},
 		crate::{
 			command::{Effect, Invocation},
 			git::{
 				Action, AtStake, Done, FetchFrom, GitError, Hooks, Lands, MergeCommit, NewBranch, NewPattern, NewTag,
-				NewWorktree, OwnCommits, PatternFile, Pick, PullFrom, PushTo, Remote, Repository, Risk, SharedBranch, Side,
-				SignOff, Solution, Stopped, TreeBranch, Upto,
+				NewWorktree, OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Repository, Risk, SharedBranch,
+				Side, SignOff, Solution, Stopped, TreeBranch, Upto,
 			},
 			sandbox::Sandbox,
 			vcs::{LineKind, Place, References},
 		},
 		gpui::{AppContext, Empty, Entity, TestAppContext},
 		gpui_component::{Root, WindowExt},
-		smol::{Timer, channel},
 		std::{
 			cell::RefCell,
 			ffi::{OsStr, OsString},
@@ -2599,6 +2260,48 @@ mod tests {
 	}
 
 	#[test]
+	fn work_test_stop_behind_a_stash_that_was_made_first_names_the_stash() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_other_branch("stopped behind it");
+		fs::write(folder.join("file"), "mine\n").expect("written");
+		let reached = sandbox.root().join("reached");
+		Sandbox::with_hook(&folder, "post-checkout", "[ \"$3\" = 1 ] || exit 0; touch ../reached; sleep 600");
+		let mut opened = Opened::new(&sandbox, &folder);
+		let switch = Box::new(Action::Switch(OsString::from("other")));
+		let switch = Action::WithStash { message: String::from("put aside"), reapplies: true, then: switch };
+		let switch = opened.act(switch);
+		opened.until(|_| reached.exists());
+		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(switch, cx));
+		let kept = GitError::StashKept { message: String::from("put aside"), cause: Box::new(GitError::Stopped) };
+		assert_eq!(opened.result(switch), Err(kept));
+		assert_eq!(sandbox.text(&folder, &["stash", "list", "--format=%gs"]), "On main: put aside");
+	}
+
+	#[test]
+	fn work_test_stop_while_the_stashes_are_read_ends_the_change() {
+		let hangs = "case \"$*\" in *\"stash list\"*) [ ! -e ../hangs ] || { touch ../reached; exec sleep 600; };; esac";
+		let sandbox = Sandbox::with_program(&format!("{hangs}\nexec git \"$@\""));
+		let folder = sandbox.with_other_branch("hangs there");
+		fs::write(folder.join("file"), "mine\n").expect("written");
+		let mut opened = Opened::new(&sandbox, &folder);
+		let [hangs, reached] = ["hangs", "reached"].map(|name| sandbox.root().join(name));
+		fs::write(&hangs, "").expect("written");
+		let switch = Box::new(Action::Switch(OsString::from("other")));
+		let switch = Action::WithStash { message: String::from("put aside"), reapplies: true, then: switch };
+		let switch = opened.act(switch);
+		opened.until(|_| reached.exists());
+		opened.session.update(&mut opened.cx, |session, cx| session.cancel_activity(switch, cx));
+		assert_eq!(opened.result(switch), Err(GitError::Stopped));
+		fs::remove_file(hangs).expect("removed");
+		// nothing was touched, and the next change has its turn
+		assert_eq!(sandbox.text(&folder, &["branch", "--show-current"]), "main");
+		assert_eq!(sandbox.text(&folder, &["stash", "list"]), "");
+		assert_eq!(fs::read(folder.join("file")).expect("readable"), b"mine\n");
+		let next = opened.act(Opened::branch("next"));
+		assert!(opened.result(next).is_ok());
+	}
+
+	#[test]
 	fn watch_test_conflict_that_begins_is_solved_and_ends_in_a_terminal_shows_by_itself() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_two_sides("outside");
@@ -2942,29 +2645,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn unless_stopped_test_only_my_own_stop_ends_a_change() {
-		let slow = async {
-			Timer::after(Duration::from_millis(200)).await;
-			"done"
-		};
-		// the window closes while the change runs, which takes the other end of the channel away
-		let (stop, stopped) = channel::bounded::<()>(1);
-		drop(stop);
-		assert_eq!(smol::block_on(Session::unless_stopped(slow, &stopped, false)), Some("done"));
-		// i press stop
-		let (stop, stopped) = channel::bounded(1);
-		stop.try_send(()).expect("room for one");
-		let never = async {
-			Timer::after(Duration::from_secs(60)).await;
-			"done"
-		};
-		assert_eq!(smol::block_on(Session::unless_stopped(never, &stopped, false)), None);
-		// nobody does anything
-		let (_stop, stopped) = channel::bounded::<()>(1);
-		assert_eq!(smol::block_on(Session::unless_stopped(async { "done" }, &stopped, false)), Some("done"));
-	}
-
 	impl Activity {
 		fn of(action: &Action, references: &References) -> Self {
 			Self::new(1, action, references, "")
@@ -3007,35 +2687,6 @@ mod tests {
 		/// the lines of the sidebar
 		fn lines(session: &Entity<Self>, cx: &TestAppContext) -> Vec<String> {
 			session.read_with(cx, |session, _| session.activity.iter().map(Activity::summary).collect())
-		}
-	}
-
-	#[test]
-	fn described_test_change_is_named_by_what_it_does_and_to_what() {
-		let hash = "0123456789abcdef".repeat(4);
-		let word = |text: &str| OsString::from(text);
-		let create = |checks_out: bool| {
-			Action::CreateBranch(NewBranch { name: word("topic"), start: word("main"), tracks: false, checks_out })
-		};
-		let stashed = |then: Action| Action::WithStash { message: String::new(), reapplies: true, then: Box::new(then) };
-		let merge = |name: &str| Action::Merge(word(name), MergeCommit::WhenNeeded);
-		for (action, words) in [
-			(Action::Switch(word("feature/long name")), "Checking out feature/long name"),
-			(Action::CheckOut(word(&hash)), "Checking out 01234567"),
-			(Action::CheckOutRevision(word(&hash[..40])), "Checking out 01234567"),
-			// a name of these letters alone is no hash
-			(Action::CheckOutRevision(word("decade")), "Checking out decade"),
-			(create(true), "Checking out topic"),
-			(stashed(Action::Switch(word("topic"))), "Checking out topic"),
-			(create(false), "Creating branch topic"),
-			(stashed(Action::Pull(PullFrom::default())), "Pulling"),
-			(Action::StageAll, "Staging all changes"),
-			(Action::Stage(vec![PathBuf::from("a"), PathBuf::from("b")]), "Staging 2 files"),
-			(merge("refs/heads/topic"), "Merging topic"),
-			(merge("refs/remotes/origin/a/b"), "Merging origin/a/b"),
-			(Action::SaveStash { message: String::new(), untracked: false, paths: Vec::new() }, "Stashing"),
-		] {
-			assert_eq!(Activity::of(&action, &References::default()).summary(), words);
 		}
 	}
 
@@ -3511,33 +3162,6 @@ mod tests {
 		};
 		assert_eq!(kept(GitError::Stopped), "Stopped");
 		assert_eq!(kept(GitError::NoOneBranchToPull), "Pull failed");
-	}
-
-	#[test]
-	fn described_test_remote_and_branch_are_told_before_git_is_asked_and_never_made_up() {
-		let sandbox = Sandbox::new();
-		let (folder, _) = sandbox.with_remote("named");
-		let read = || smol::block_on(sandbox.open(&folder).references()).expect("references");
-		let references = read();
-		let next = Place { remote: OsString::from("fork"), branch: OsString::from("refs/heads/next") };
-		let pull = |place: Option<Place>| Action::Pull(PullFrom { place, rebases: false });
-		let fetch = |remote: Option<&str>| Action::Fetch(FetchFrom { remote: remote.map(OsString::from), prunes: false });
-		let put_aside = Action::WithStash { message: String::new(), reapplies: false, then: Box::new(pull(None)) };
-		for (action, expected) in [
-			(Action::Push(PushTo::main()), "origin refs/heads/main"),
-			(pull(Some(next)), "fork refs/heads/next"),
-			(pull(None), "origin refs/heads/main"),
-			(put_aside, "origin refs/heads/main"),
-			(fetch(Some("fork")), "fork"),
-			(fetch(None), "origin"),
-		] {
-			let named = Activity::of(&action, &references).what;
-			assert_eq!(named, expected, "{action:?}");
-		}
-		sandbox.git(&folder, &["remote", "add", "fork", "nowhere"]);
-		assert_eq!(Activity::of(&fetch(None), &read()).what, "all remotes");
-		sandbox.git(&folder, &["checkout", "--quiet", "--detach"]);
-		assert_eq!(Activity::of(&pull(None), &read()).what, "");
 	}
 
 	#[test]

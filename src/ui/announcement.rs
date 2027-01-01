@@ -2,11 +2,11 @@ use {
 	super::{
 		Gooey,
 		main_window::MainWindow,
-		session::{Activity, Finished, Reach, Session},
+		session::{Activity, Finished, Session},
 	},
 	crate::{
 		command::Redacted,
-		git::{Done, GitError},
+		git::{Done, GitError, Reach},
 		settings::{Notification, Settings},
 	},
 	gpui::{App, Entity, SystemNotification},

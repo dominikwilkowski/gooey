@@ -118,6 +118,26 @@ impl Runner {
 		}
 	}
 
+	/// the result of a change, or nothing when i stopped it, which drops the change and with it git and everything
+	/// git started
+	/// a session that goes away is no stop: its window closed, and the change it began is finished
+	/// only a fetch that nobody asked for ends with it, because the next session of the repository would wait for
+	/// one that it can't see
+	pub async fn unless_stopped<Value>(
+		acting: impl Future<Output = Value>,
+		stopped: &Receiver<()>,
+		in_background: bool,
+	) -> Option<Value> {
+		let stopped = async {
+			match stopped.recv().await {
+				Ok(()) => None,
+				Err(_) if in_background => None,
+				Err(_) => future::pending().await,
+			}
+		};
+		future::or(async { Some(acting.await) }, stopped).await
+	}
+
 	/// calls off whatever is on its way for the details of the commits in this folder, and nothing that begins later
 	pub(crate) fn stop_details(&self, folder: &Path) {
 		// nothing is ever sent, and what waits hears that nobody could anymore
@@ -159,7 +179,11 @@ mod tests {
 			command::{Effect, Invocation, Program, Runner},
 			sandbox::Sandbox,
 		},
-		smol::{Timer, channel::Receiver, future},
+		smol::{
+			Timer,
+			channel::{self, Receiver},
+			future,
+		},
 		std::{fs, path::Path, sync::Arc, time::Duration},
 	};
 
@@ -286,6 +310,29 @@ mod tests {
 		}
 		let done = runner.for_details(here).until_stopped(future::ready(7));
 		assert_eq!(smol::block_on(done), Some(7));
+	}
+
+	#[test]
+	fn unless_stopped_test_only_my_own_stop_ends_a_change() {
+		let slow = async {
+			Timer::after(Duration::from_millis(200)).await;
+			"done"
+		};
+		// the window closes while the change runs, which takes the other end of the channel away
+		let (stop, stopped) = channel::bounded::<()>(1);
+		drop(stop);
+		assert_eq!(smol::block_on(Runner::unless_stopped(slow, &stopped, false)), Some("done"));
+		// i press stop
+		let (stop, stopped) = channel::bounded(1);
+		stop.try_send(()).expect("room for one");
+		let never = async {
+			Timer::after(Duration::from_secs(60)).await;
+			"done"
+		};
+		assert_eq!(smol::block_on(Runner::unless_stopped(never, &stopped, false)), None);
+		// nobody does anything
+		let (_stop, stopped) = channel::bounded::<()>(1);
+		assert_eq!(smol::block_on(Runner::unless_stopped(async { "done" }, &stopped, false)), Some("done"));
 	}
 
 	#[test]

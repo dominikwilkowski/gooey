@@ -2,14 +2,15 @@ use {
 	super::{
 		AtStake, FetchFrom, Field, FileDiff, GitError, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit, LineId,
 		MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, News, Overwrite, OwnCommits, PartialError, Past,
-		PatternFile, Place, PullFrom, PushTo, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch, SignOff,
-		Solution, StagedPath, Stash, StashedFile, Unreadable, Upto, Warnings, branches::OnDisk, signing::ConfigFile,
+		PatternFile, Place, PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch,
+		SignOff, Solution, StagedPath, Stash, StashedFile, Unreadable, Upto, Warnings, branches::OnDisk,
+		signing::ConfigFile,
 	},
 	crate::{
-		command::{Effect, Invocation, InvocationError, Outcome},
+		command::{Effect, Invocation, InvocationError, Outcome, Runner},
 		undo::{Entry, FileCopy, Journal, JournalError, Kind, ListedStash, Own, State, WorkingCopy},
 	},
-	smol::future,
+	smol::{channel::Receiver, future},
 	std::{
 		collections::{BTreeMap, BTreeSet},
 		ffi::{OsStr, OsString},
@@ -688,6 +689,48 @@ impl Repository {
 		};
 		let now = self.stash_list().await.unwrap_or_default();
 		now.first().is_some_and(|newest| !before.contains(newest))
+	}
+
+	/// carries an action out, and where i stop it says what is left of it
+	/// `seen` is what the remotes had before a fetch in the background, and `undoable` what there was to take back
+	/// before the action
+	pub async fn apply_until(
+		&self,
+		action: Action,
+		seen: Option<References>,
+		undoable: &Undoable,
+		stopped: &Receiver<()>,
+	) -> Result<Done, GitError> {
+		let in_background = action.consequences().in_background;
+		// the actions that an undo is about, by which the journal can say how far it got
+		let undoes = match &action {
+			Action::Undo(_) => Some((undoable.entries.clone(), 1)),
+			Action::UndoTo(shown) => {
+				let there = undoable.entries.iter().copied();
+				let there = there.filter(|id| shown.contains(id));
+				Some((there.collect::<Vec<_>>(), shown.len()))
+			}
+			_ => None,
+		};
+		// the words for a stash that the change makes first, which is still there where i stop the change,
+		// with the stashes from before it
+		// without that list nothing can be said for sure about a stash, and so nothing is
+		let mut aside = None;
+		let acting = async {
+			if let Action::WithStash { message, .. } = &action {
+				aside = self.stashes().await.ok().map(|before| (message.clone(), before));
+			}
+			// boxed, because the stack of a thread in the background is small
+			Box::pin(self.apply(action)).await
+		};
+		if let Some(result) = Runner::unless_stopped(acting, stopped, in_background).await {
+			return result;
+		}
+		match (seen, undoes) {
+			(Some(seen), _) => self.brought_since(&seen).await,
+			(None, Some((undoes, at_most))) => Err(self.undo_stopped(&undoes, at_most).await),
+			(None, None) => Err(self.stopped(aside).await),
+		}
 	}
 
 	/// what there is to say after i stopped a change, which can have put my changes aside by then

@@ -4,6 +4,7 @@ mod browsing;
 mod cloning;
 mod committer;
 mod conflicts;
+mod describing;
 mod details;
 mod discarding;
 mod drafting;
@@ -23,6 +24,7 @@ mod news;
 mod past;
 mod picking;
 mod programs;
+mod reading;
 mod rebasing;
 mod references;
 mod remote;
@@ -52,6 +54,7 @@ pub use {
 	branches::{MergeCommit, NewBranch, OwnCommits},
 	committer::{Committer, Origin, SignsWith},
 	conflicts::{InProgress, Operation, Rebase, Replayed, Squashed, Stopped, TerminalCommand},
+	describing::{Consequences, Described, Reach},
 	discarding::Upto,
 	host_keys::{HostChange, HostKey, HostKeys, HostLogin, HostName, HostSigning, HostUse},
 	identities::{ActiveIdentity, Identity},
@@ -65,6 +68,7 @@ pub use {
 	past::{Back, Past},
 	picking::Lands,
 	programs::{Allowed, NamedProgram},
+	reading::Reading,
 	rebasing::Risk,
 	remote::{FetchFrom, Overwrite, PullFrom, PushTo},
 	remote_branches::SharedBranch,

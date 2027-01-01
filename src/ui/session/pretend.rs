@@ -1,6 +1,6 @@
 use {
-	super::{Finished, Loaded, NowWaits, Reach, Report, Running, Session},
-	crate::git::{Action, Done, GitError},
+	super::{Finished, Loaded, NowWaits, Report, Running, Session},
+	crate::git::{Action, Done, GitError, Reach},
 	gpui::Context,
 	smol::channel::{self, Sender},
 	std::{

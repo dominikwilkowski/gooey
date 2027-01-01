@@ -4,9 +4,12 @@ use {
 		main_window::MainWindow,
 		question::Question,
 		quitting::Quitting,
-		session::{Activity, Reach, Session},
+		session::{Activity, Session},
 	},
-	crate::activities::{Activities, Standing},
+	crate::{
+		activities::{Activities, Standing},
+		git::Reach,
+	},
 	gpui::{
 		App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
 		StatefulInteractiveElement, Styled, Text, Window, div, ease_in_out, prelude::FluentBuilder, px,
