@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# builds target/Gooey.app from the cargo build, usage: ./scripts/bundle.sh [debug|release]
+# builds target/Gooey.app from the cargo build, usage: ./scripts/bundle.sh [debug|release|debug-screen]
 cd "$(dirname "$0")/.."
 profile="${1:-debug}"
-app="target/Gooey.app"
+name="Gooey"
+identifier="com.dominikwilkowski.gooey"
+features=""
+# macos shows no notifications of an app without a bundle, and this one is an app of its own beside the real one
+if [ "$profile" = debug-screen ]; then
+	profile="debug"
+	name="Gooey Debug"
+	identifier="com.dominikwilkowski.gooey.debug"
+	features="debug-screen"
+fi
+app="target/$name.app"
 iconset="target/Gooey.iconset"
 
 # the about window says which commit the app was built from
@@ -12,9 +22,9 @@ GOOEY_BUILD="$(git rev-parse --short HEAD)"
 export GOOEY_BUILD
 
 case "$profile" in
-	debug) cargo build --offline --locked ;;
+	debug) cargo build --offline --locked --features "$features" ;;
 	release) cargo build --offline --locked --release ;;
-	*) echo "Usage: ./scripts/bundle.sh [debug|release]" >&2; exit 1 ;;
+	*) echo "Usage: ./scripts/bundle.sh [debug|release|debug-screen]" >&2; exit 1 ;;
 esac
 
 rm -rf "$app" "$iconset"
@@ -39,11 +49,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Gooey</string>
+	<string>$name</string>
 	<key>CFBundleDisplayName</key>
-	<string>Gooey</string>
+	<string>$name</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.dominikwilkowski.gooey</string>
+	<string>$identifier</string>
 	<key>CFBundleExecutable</key>
 	<string>Gooey</string>
 	<key>CFBundleIconFile</key>
@@ -76,5 +86,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# the linker signs the program by its file name, and macos turns down every notification of an app whose signature has
+# another name than its bundle, without ever asking me, the release signs over this with the real certificate
+codesign --force --sign - "$app"
 
 echo "Built $app"

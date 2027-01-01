@@ -8,8 +8,8 @@ description = "A native macOS Git app, pronounced like GUI"
 publish = false
 
 [features]
-# a second window that makes up whatever can happen in the app and shows every part of the interface, only for
-# cargo run --features debug-screen, a release build with it does not compile
+# a second window that makes up whatever can happen in the app and shows every part of the interface, for
+# cargo run --features debug-screen and ./scripts/bundle.sh debug-screen, a release build with it does not compile
 debug-screen = []
 
 [dependencies]

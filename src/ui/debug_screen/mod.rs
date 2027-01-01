@@ -2,6 +2,7 @@ mod changes;
 mod events;
 mod gallery;
 mod home;
+mod notices;
 mod practice;
 mod questions;
 pub mod samples;
@@ -30,6 +31,7 @@ use {
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
+	notices::Notices,
 	practice::Practice,
 	questions::Questions,
 	std::{env, time::Duration},
@@ -134,6 +136,12 @@ impl DebugWindow {
 			label: "Activities",
 			icon: IconName::ScrollText,
 			open: |gooey, _, cx| Plain::open(gooey, Events::activities, cx),
+		},
+		Page {
+			group: Self::EVENTS,
+			label: "Notifications",
+			icon: IconName::Bell,
+			open: |gooey, _, cx| Plain::open(gooey, Notices::page, cx),
 		},
 		Page {
 			group: Self::EVENTS,

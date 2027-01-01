@@ -142,19 +142,15 @@ impl Events {
 		};
 		div()
 			.child(
-				DebugWindow::section(
-					"A New Version",
-					"Gooey 99.0.0 doesn't exist, so Install can only fail. Notifications need the real app bundle.",
-					cx,
-				)
-				.child(stage("Checking", "For 3 seconds, then there's nothing new", || Update::Checking))
-				.child(stage("Found", "With a button to install it", || Update::Found { can_install: true }))
-				.child(stage("Found, Can't Install", "Only a link to the release", || Update::Found { can_install: false }))
-				.child(stage("Downloading", "Until you stop it", || Update::Downloading))
-				.child(stage("Installed", "Restart really quits, and nothing starts after it", || {
-					Update::Installed(PathBuf::from("/nowhere/Gooey.app"))
-				}))
-				.child(stage("Nothing", "Takes the card away", || Update::Quiet)),
+				DebugWindow::section("A New Version", "Gooey 99.0.0 doesn't exist, so Install can only fail.", cx)
+					.child(stage("Checking", "For 3 seconds, then there's nothing new", || Update::Checking))
+					.child(stage("Found", "With a button to install it", || Update::Found { can_install: true }))
+					.child(stage("Found, Can't Install", "Only a link to the release", || Update::Found { can_install: false }))
+					.child(stage("Downloading", "Until you stop it", || Update::Downloading))
+					.child(stage("Installed", "Restart really quits, and nothing starts after it", || {
+						Update::Installed(PathBuf::from("/nowhere/Gooey.app"))
+					}))
+					.child(stage("Nothing", "Takes the card away", || Update::Quiet)),
 			)
 			.child(failures("The Check Fails", "", Update::Unchecked))
 			.child(failures("The Update Fails", "", Update::NotInstalled))

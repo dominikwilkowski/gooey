@@ -55,10 +55,11 @@ cargo test --test journeys -- "merge in conflict" "push with SHA-256" # run mult
 
 _(The tests create temporary repositories and a temporary home folder, one whole run writes several gigabytes of temporary files)_
 
-There is a debug screen built in under a feature flag, you can run it like this:
+There is a debug screen built-in under a feature flag, you run it like this:
 
 ```sh
-cargo run --features debug-screen
+./scripts/bundle.sh debug-screen
+open "target/Gooey Debug.app"
 ```
 
 ## Release
