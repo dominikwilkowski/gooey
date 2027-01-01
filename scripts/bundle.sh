@@ -7,6 +7,10 @@ profile="${1:-debug}"
 app="target/Gooey.app"
 iconset="target/Gooey.iconset"
 
+# the about window says which commit the app was built from
+GOOEY_BUILD="$(git rev-parse --short HEAD)"
+export GOOEY_BUILD
+
 case "$profile" in
 	debug) cargo build --offline --locked ;;
 	release) cargo build --offline --locked --release ;;

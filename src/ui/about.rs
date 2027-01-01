@@ -40,11 +40,17 @@ impl AboutWindow {
 
 impl Render for AboutWindow {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+		// only the bundle script knows the commit, so a plain cargo run has none
+		let version = match option_env!("GOOEY_BUILD") {
+			Some(build) => format!("{version} ({build})"),
+			None => String::from(version),
+		};
 		let theme = cx.theme();
 		let name = v_flex()
 			.gap_1()
 			.child(div().text_size(px(28.)).font_weight(FontWeight::BOLD).child("Gooey"))
-			.child(div().text_color(theme.muted_foreground).child(concat!("Version ", env!("CARGO_PKG_VERSION"))));
+			.child(div().text_color(theme.muted_foreground).child(version));
 		let words = v_flex()
 			.flex_1()
 			.items_center()
