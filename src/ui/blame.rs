@@ -1332,6 +1332,7 @@ mod tests {
 			path: Vec::new(),
 			previous: None,
 			is_boundary: false,
+			revision: None,
 		};
 		let lines = [0, 0, 1, 2, 2, 0].map(|commit| BlamedLine { commit, original: 1, content: Vec::new() });
 		let blame = Blame {

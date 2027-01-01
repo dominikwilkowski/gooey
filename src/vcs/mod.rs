@@ -22,7 +22,7 @@ pub use {
 	commit::{Commit, Edge, Search, Waiting},
 	content::{Content, Version, VersionContent, Versions},
 	details::{Details, Person},
-	diff::{Body, FileDiff, Hunk, Line, LineKind},
+	diff::{Blobs, Body, FileDiff, Hunk, Line, LineKind},
 	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},

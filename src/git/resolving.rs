@@ -136,7 +136,7 @@ pub enum NoLines {
 /// where the lines of one side of a conflict come from
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credit {
-	Commit { commit: BlamedCommit, is_replayed: bool },
+	Commit { commit: Box<BlamedCommit>, is_replayed: bool },
 	Unchanged,
 	Deleted,
 	Uncommitted,
@@ -412,7 +412,7 @@ impl Blamed<'_> {
 		}
 		let since = own.iter().filter(|(commit, _)| !commit.is_boundary);
 		if let Some((newest, _)) = since.max_by_key(|(commit, _)| commit.author.when) {
-			return Some(Credit::Commit { commit: (*newest).clone(), is_replayed: false });
+			return Some(Credit::Commit { commit: Box::new((*newest).clone()), is_replayed: false });
 		}
 		let (old, _) = own.first()?;
 		// two branches can have met more than once, and then the numbers are of two files

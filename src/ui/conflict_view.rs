@@ -1791,7 +1791,7 @@ mod tests {
 				author: Person { name: OsString::from("Me"), when: Some(0), ..Person::default() },
 				..BlamedCommit::default()
 			};
-			let credit = Credit::Commit { commit, is_replayed };
+			let credit = Credit::Commit { commit: Box::new(commit), is_replayed };
 			let holder = Some(OsString::from("release-2.0"));
 			view.credits = Some(Credits { places: vec![[Some(credit), None]], holder });
 			view.headline(0, Half::Here).detail

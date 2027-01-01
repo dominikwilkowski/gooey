@@ -1,10 +1,13 @@
+mod blame;
+mod browsing;
+mod details;
 mod history;
 
 use {
 	crate::{
 		command::{Effect, Invocation, Runner},
 		git::{self, Allowed, Warnings},
-		vcs::{Failure, Tool},
+		vcs::{Failure, Field, Tool},
 	},
 	history::Listed,
 	smol::fs,
@@ -62,6 +65,31 @@ impl Repository {
 	/// a command that only reads, in this repository
 	async fn ask(&self, asked: impl FnOnce(&Path) -> Invocation) -> Result<Vec<u8>, Failure> {
 		Self::read(self.git.runner(), asked(self.folder())).await
+	}
+
+	/// what stands for one commit in a revset, which is only ever named by its hash, and for the current change
+	/// without one
+	fn revset(commit: Option<&OsStr>) -> Result<String, Failure> {
+		let Some(commit) = commit else {
+			return Ok(String::from("@"));
+		};
+		let hash = Field::hash(commit.as_bytes()).ok_or(Failure::NoSuchCommit)?;
+		Ok(format!("commit_id({hash})"))
+	}
+
+	/// whether this is the first commit of all, which every repository of jj has and which git has never heard of
+	fn is_root(commit: &str) -> bool {
+		commit.bytes().all(|digit| digit == b'0')
+	}
+
+	/// one file as it is named from the top of the repository, in the language of jj for files
+	fn fileset(file: &Path) -> String {
+		format!("root-file:{}", Invocation::quoted(&file.to_string_lossy()))
+	}
+
+	/// a template of some parts with a zero byte between them, which no name and no message can hold
+	fn template(parts: &[&str]) -> String {
+		parts.join(" ++ \"\\0\" ++ ")
 	}
 }
 

@@ -620,7 +620,7 @@ impl Display for Failure {
 				"The branch \u{201c}{}\u{201d} has commits that aren't on any other branch, remote branch or tag, so it wasn't deleted. Tick Force Deletion to delete it anyway",
 				branch.display()
 			),
-			Self::NoSuchCommit => formatter.write_str("Git doesn't know a commit by this name"),
+			Self::NoSuchCommit => formatter.write_str("There's no commit by this name"),
 			Self::NothingToSaveIn => formatter.write_str(
 				"Gooey saves what it discards so Undo can bring it back. It can't do that before the first commit, while files are in conflict, or while a file is only added with git add --intent-to-add",
 			),
@@ -1017,7 +1017,7 @@ mod tests {
 		}
 		assert_eq!(
 			kept(Failure::NoSuchCommit).to_string(),
-			"Your changes are saved as the stash \u{201c}mine\u{201d}. Git doesn't know a commit by this name"
+			"Your changes are saved as the stash \u{201c}mine\u{201d}. There's no commit by this name"
 		);
 	}
 }

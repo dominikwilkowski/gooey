@@ -71,6 +71,19 @@ impl Field {
 		Some(path)
 	}
 
+	/// a path as it stands in a diff header, where only a name that would break its line is in quotes
+	pub fn written(path: &[u8]) -> Vec<u8> {
+		if !path.iter().any(|byte| byte.is_ascii_control() || matches!(byte, b'"' | b'\\')) {
+			return path.to_vec();
+		}
+		let bytes = path.iter().flat_map(|byte| match byte {
+			b'"' | b'\\' => vec![b'\\', *byte],
+			byte if byte.is_ascii_control() => format!("\\{byte:03o}").into_bytes(),
+			byte => vec![*byte],
+		});
+		[&b"\""[..], &bytes.collect::<Vec<_>>(), b"\""].concat()
+	}
+
 	pub fn split_once<'text>(text: &'text [u8], separator: &[u8]) -> Option<(&'text [u8], &'text [u8])> {
 		let position = text.windows(separator.len()).position(|window| window == separator)?;
 		Some((&text[..position], &text[position + separator.len()..]))
@@ -114,6 +127,21 @@ mod tests {
 		for _ in 0..5000 {
 			let length = random.next() as usize % 30;
 			Field::path(&random.bytes(b"\"\\0123789abnt \xFF", length));
+		}
+	}
+
+	#[test]
+	fn written_test_comes_back_whole_and_stays_on_one_line() {
+		for plain in [&b"plain/name with space"[..], b"caf\xC3\xA9", b"-dash", b"a\xFF"] {
+			assert_eq!(Field::written(plain), plain);
+		}
+		let mut random = Random(54);
+		for _ in 0..5000 {
+			let length = random.next() as usize % 30;
+			let name = random.bytes(b"\"\\0123 abnt\n\r\t\x7F\x01\xFF", length);
+			let written = Field::written(&name);
+			assert!(!written.contains(&b'\n'), "{name:?}");
+			assert_eq!(Field::path(&written), Some(name));
 		}
 	}
 

@@ -92,7 +92,7 @@ impl FileDiff {
 	];
 
 	/// the same file with a note in place of its lines, when it has more lines than can be shown
-	fn within_limits(mut self) -> Self {
+	pub(crate) fn within_limits(mut self) -> Self {
 		let lines = match &self.body {
 			Body::Text(hunks) => hunks.iter().map(|hunk| hunk.lines.len()).sum::<usize>(),
 			Body::Conflict(diff) => diff.iter().filter(|byte| **byte == b'\n').count(),
@@ -337,7 +337,11 @@ impl FileDiff {
 		Some(Blobs { old: blob(old)?, new: blob(new)? })
 	}
 
-	fn hunk<'output>(header: &[u8], lines: &mut Peekable<impl Iterator<Item = &'output [u8]>>) -> Option<Hunk> {
+	/// the hunk that begins with this line, whose lines are counted, so that nothing in them can end it early
+	pub(crate) fn hunk<'output>(
+		header: &[u8],
+		lines: &mut Peekable<impl Iterator<Item = &'output [u8]>>,
+	) -> Option<Hunk> {
 		let (ranges, heading) = Field::split_once(header.strip_prefix(b"@@ -")?, b" @@")?;
 		let (old, new) = Field::split_once(ranges, b" +")?;
 		let (old_start, old_count) = Self::range(old)?;

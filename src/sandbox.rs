@@ -188,6 +188,12 @@ impl Sandbox {
 		id
 	}
 
+	/// the change id of the one commit that a revset stands for
+	pub fn jj_change(&self, folder: &Path, revset: &str) -> String {
+		let asked = Invocation::jj(Effect::Reads, folder, &["log", "--no-graph", "--template=change_id"]);
+		String::from_utf8(self.run(asked.option("--revisions", revset)).output).expect("an id")
+	}
+
 	/// writes a file and commits everything, for tests that need history
 	pub fn commit(&self, folder: &Path, file: &str, content: &str) {
 		fs::write(folder.join(file), content).expect("the file is written");

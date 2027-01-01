@@ -1486,6 +1486,7 @@ mod tests {
 			author: person(b"caf\xE9 <script>", Some(0)),
 			committer: person(b"--committer", None),
 			message: Vec::new(),
+			revision: None,
 		};
 		let drawn = |details: &Details| {
 			let fields = Content::fields(details, &TimeZone::UTC).into_iter();

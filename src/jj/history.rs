@@ -3,13 +3,13 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
-		vcs::{Commit, Edge, Failure, Field, Revision, Search, Unreadable},
+		vcs::{Commit, Edge, Failure, Field, Revision, Search, Unreadable, Waiting},
 	},
 	std::{
 		collections::HashMap,
 		ffi::{OsStr, OsString},
 		os::unix::ffi::OsStringExt,
-		path::{Path, PathBuf},
+		path::Path,
 		sync::PoisonError,
 	},
 };
@@ -22,27 +22,51 @@ pub(super) struct Listed {
 	operation: String,
 }
 
+impl Revision {
+	pub(super) const TEMPLATE: [&'static str; 6] = [
+		"self.change_id()",
+		"self.change_id().shortest().prefix().len()",
+		"if(self.divergent() || self.hidden(), self.change_offset())",
+		"if(self.immutable(), \"+\", \"-\")",
+		"if(self.empty(), \"+\", \"-\")",
+		"if(self.conflict(), \"+\", \"-\")",
+	];
+
+	pub(super) fn parse(fields: &[&[u8]]) -> Option<Self> {
+		let [change, unique, offset, immutable, empty, conflict] = fields else {
+			return None;
+		};
+		let is = |flag: &[u8]| match flag {
+			b"+" => Some(true),
+			b"-" => Some(false),
+			_ => None,
+		};
+		Some(Self {
+			change: str::from_utf8(change).ok().filter(|change| Repository::is_change(change))?.into(),
+			unique: Field::number(unique)?,
+			offset: Field::number(offset),
+			is_immutable: is(immutable)?,
+			is_empty: is(empty)?,
+			is_conflicted: is(conflict)?,
+		})
+	}
+}
+
 impl Commit {
 	/// one line per commit with a zero byte between its parts and one in front, which is where the graph ends that jj
 	/// draws beside it
 	/// the parents come first and are put in by each list
-	const TEMPLATE: [&'static str; 10] = [
+	const TEMPLATE: [&'static str; 4] = [
 		"author.name()",
 		"author.email()",
 		"description.first_line()",
 		// the first commit of all was made by nobody
 		"if(root, \"\", author.timestamp().format(\"%s\"))",
-		"change_id",
-		"change_id.shortest().prefix().len()",
-		"if(divergent || hidden, change_offset)",
-		"if(immutable, \"+\", \"-\")",
-		"if(empty, \"+\", \"-\")",
-		"if(conflict, \"+\", \"-\")",
 	];
 
 	fn template(parents: &str) -> String {
-		let fields = [&["commit_id", parents], &Self::TEMPLATE[..]].concat();
-		format!("\"\\0\" ++ {} ++ \"\\n\"", fields.join(" ++ \"\\0\" ++ "))
+		let fields = [&["commit_id", parents], &Self::TEMPLATE[..], &Revision::TEMPLATE].concat();
+		format!("\"\\0\" ++ {} ++ \"\\n\"", Repository::template(&fields))
 	}
 
 	/// the commits among the lines of a log, where a line that only has a piece of the graph is none
@@ -54,9 +78,7 @@ impl Commit {
 
 	fn parse_row(row: &[u8]) -> Option<Self> {
 		let fields = row.split(|byte| *byte == 0).collect::<Vec<_>>();
-		let [hash, parents, author, email, subject, authored, change, unique, offset, immutable, empty, conflict] =
-			fields[..]
-		else {
+		let [hash, parents, author, email, subject, authored, ref revision @ ..] = fields[..] else {
 			return None;
 		};
 		let parents = parents.split(|byte| *byte == b' ').filter(|parent| !parent.is_empty());
@@ -65,19 +87,6 @@ impl Commit {
 			[b'-', hash @ ..] => Field::hash(hash).map(|_| Edge::Missing),
 			_ => None,
 		});
-		let is = |flag: &[u8]| match flag {
-			b"+" => Some(true),
-			b"-" => Some(false),
-			_ => None,
-		};
-		let revision = Revision {
-			change: str::from_utf8(change).ok().filter(|change| Repository::is_change(change))?.into(),
-			unique: Field::number(unique)?,
-			offset: Field::number(offset),
-			is_immutable: is(immutable)?,
-			is_empty: is(empty)?,
-			is_conflicted: is(conflict)?,
-		};
 		Some(Self {
 			hash: Field::hash(hash)?,
 			edges: edges.collect::<Option<_>>()?,
@@ -85,7 +94,7 @@ impl Commit {
 			email: OsString::from_vec(email.to_vec()),
 			subject: OsString::from_vec(subject.to_vec()),
 			authored: Field::seconds(authored),
-			revision: Some(Box::new(revision)),
+			revision: Some(Box::new(Revision::parse(revision)?)),
 		})
 	}
 
@@ -200,7 +209,7 @@ impl Repository {
 				return self.saying(search, true, skip, count).await;
 			}
 		};
-		let files = self.tracked().await?;
+		let files = self.files_of(None).await?;
 		let names = files.iter().map(|file| file.to_string_lossy()).collect::<Vec<_>>();
 		let closest = Query::new(words).closest_files(names.iter().map(AsRef::as_ref));
 		let closest = closest.into_iter().take(Self::SIMILAR_FILES).map(|place| &*files[place]).collect::<Vec<_>>();
@@ -212,7 +221,7 @@ impl Repository {
 
 	/// the commits below the current change that changed one of these files
 	fn changing(files: &[&Path]) -> String {
-		let files = files.iter().map(|file| format!("root-file:{}", Invocation::quoted(&file.to_string_lossy())));
+		let files = files.iter().map(|file| Self::fileset(file));
 		format!("(::@ & files({}))", files.collect::<Vec<_>>().join(" | "))
 	}
 
@@ -234,13 +243,14 @@ impl Repository {
 		self.found(&texts.collect::<Vec<_>>().join(" & "), skip, count).await
 	}
 
-	/// every file of the current change
-	async fn tracked(&self) -> Result<Vec<PathBuf>, Failure> {
-		let list =
-			|folder: &Path| Invocation::jj(Effect::Reads, folder, &["file", "list"]).option("--template", "path ++ \"\\0\"");
-		let listed = self.ask(list).await?;
-		let names = listed.split(|byte| *byte == 0).filter(|name| !name.is_empty());
-		Ok(names.map(|name| PathBuf::from(OsString::from_vec(name.to_vec()))).collect())
+	/// every commit that waits to be pushed, which are the ones that a bookmark here leads to and none of a remote
+	/// none waits to be pulled, because a fetch moves the bookmarks here along
+	pub async fn waiting(&self) -> Result<HashMap<String, Waiting>, Failure> {
+		let log = ["log", "--no-graph", "--revisions=remote_bookmarks()..bookmarks()", "--template=commit_id ++ \"\\n\""];
+		let listed = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &log)).await?;
+		let lines = listed.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+		let waiting = lines.map(|hash| Some((Field::hash(hash)?, Waiting::ToPush)));
+		waiting.collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::Log))
 	}
 
 	/// a part of the commits that a revset stands for, with the lines between them
@@ -346,9 +356,10 @@ mod tests {
 			command::{Effect, Invocation},
 			jj::Repository,
 			sandbox::{Random, Sandbox},
-			vcs::{Commit, Edge, Failure, Search},
+			vcs::{Commit, Edge, Failure, Search, Waiting},
 		},
 		std::{
+			collections::HashMap,
 			ffi::OsStr,
 			fs,
 			path::{Path, PathBuf},
@@ -357,7 +368,7 @@ mod tests {
 	};
 
 	impl Sandbox {
-		fn open_jj(&self, folder: &Path) -> Repository {
+		pub(in crate::jj) fn open_jj(&self, folder: &Path) -> Repository {
 			smol::block_on(Repository::open(folder, self.runner().clone(), &[])).expect("a repository")
 		}
 
@@ -641,5 +652,22 @@ mod tests {
 		sandbox.shows(&folder, "gone()");
 		let refused = smol::block_on(sandbox.open_jj(&folder).history(0, 10)).expect_err("no such function");
 		assert!(matches!(refused, Failure::Refused(_)) && refused.to_string().contains("gone"), "{refused}");
+	}
+
+	#[test]
+	fn waiting_test_only_what_a_bookmark_here_leads_to_and_no_remote_has() {
+		let sandbox = Sandbox::new();
+		let origin = sandbox.jj_repository("origin");
+		sandbox.jj_commit(&origin, "pushed");
+		sandbox.jj(&origin, &["bookmark", "create", "main", "--revision=@-"]);
+		sandbox.jj(sandbox.root(), &["git", "clone", "--colocate", "origin/.git", "clone"]);
+		let folder = sandbox.root().join("clone");
+		sandbox.jj_commit(&folder, "first");
+		sandbox.jj_commit(&folder, "second");
+		let repository = sandbox.open_jj(&folder);
+		let waiting = || smol::block_on(repository.waiting()).expect("an answer");
+		assert!(waiting().is_empty());
+		sandbox.jj(&folder, &["bookmark", "move", "main", "--to=subject(first)"]);
+		assert_eq!(waiting(), HashMap::from([(sandbox.jj_id(&folder, "subject(first)"), Waiting::ToPush)]));
 	}
 }

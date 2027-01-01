@@ -1,4 +1,7 @@
-use {super::Person, std::ffi::OsString};
+use {
+	super::{Person, Revision},
+	std::ffi::OsString,
+};
 
 /// a commit that some lines of a file come from
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13,6 +16,8 @@ pub struct BlamedCommit {
 	pub previous: Option<(String, Vec<u8>)>,
 	/// whether git was told not to look behind it, so that its lines can be older
 	pub is_boundary: bool,
+	/// what only jj knows of it, and nothing in a repository of git
+	pub revision: Option<Box<Revision>>,
 }
 
 impl BlamedCommit {

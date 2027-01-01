@@ -1,11 +1,7 @@
 use {
 	super::{Details, Failure, Field, FileDiff, Person, Repository, Unreadable, Warnings},
 	crate::command::{Effect, Invocation},
-	std::{
-		ffi::{OsStr, OsString},
-		os::unix::ffi::OsStringExt,
-		path::Path,
-	},
+	std::{ffi::OsStr, path::Path},
 };
 
 impl Details {
@@ -29,18 +25,12 @@ impl Details {
 		let (hash, tree) = (Field::hash(next()?)?, Field::hash(next()?)?);
 		let parents = next()?.split(|byte| *byte == b' ').filter(|parent| !parent.is_empty());
 		let parents = parents.map(Field::hash).collect::<Option<_>>()?;
-		let mut person = || {
-			Some(Person {
-				name: OsString::from_vec(next()?.to_vec()),
-				email: OsString::from_vec(next()?.to_vec()),
-				when: Field::seconds(next()?),
-			})
-		};
+		let mut person = || Some(Person::parse([next()?, next()?, next()?]));
 		let (author, committer) = (person()?, person()?);
 		// git ends what it prints with a line feed of its own
 		let message = next()?;
 		let message = message.strip_suffix(b"\n").unwrap_or(message).to_vec();
-		Some(Self { hash, tree, parents, author, committer, message })
+		Some(Self { hash, tree, parents, author, committer, message, revision: None })
 	}
 }
 
