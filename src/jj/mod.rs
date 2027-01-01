@@ -60,6 +60,11 @@ impl Repository {
 		self.git.folder()
 	}
 
+	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from
+	pub(crate) fn for_details(&self) -> Self {
+		Self { git: self.git.for_details(), ..self.clone() }
+	}
+
 	/// what a command of jj answers, which also says things that are no part of the answer, such as a hint
 	async fn read(runner: &Runner, asked: Invocation) -> Result<Vec<u8>, Failure> {
 		git::Repository::read(runner, asked, Warnings::AreBesideThePoint).await

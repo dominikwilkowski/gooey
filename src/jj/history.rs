@@ -373,7 +373,7 @@ mod tests {
 	};
 
 	impl Sandbox {
-		pub(in crate::jj) fn open_jj(&self, folder: &Path) -> Repository {
+		pub fn open_jj(&self, folder: &Path) -> Repository {
 			smol::block_on(Repository::open(folder, self.runner().clone(), &[])).expect("a repository")
 		}
 

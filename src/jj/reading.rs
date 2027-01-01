@@ -1,17 +1,21 @@
 use {
 	super::Repository,
 	crate::{
-		command::{Effect, Invocation, Others},
+		command::{Effect, Invocation, Others, RunError},
 		git,
 		vcs::{Change, Failure, Field, FileState, FileStatus, Head, References, Status, Unreadable},
 	},
-	smol::{channel::Sender, fs, future},
+	smol::{
+		channel::{self, Sender},
+		fs, future,
+	},
 	std::{
 		collections::BTreeSet,
 		ffi::{OsStr, OsString},
 		io::ErrorKind,
 		os::unix::ffi::{OsStrExt, OsStringExt},
 		path::{Path, PathBuf},
+		sync::Arc,
 	},
 };
 
@@ -179,6 +183,15 @@ impl Repository {
 	/// safe
 	/// asked for is a click on refresh or its shortcut, which saves where the app doesn't by itself
 	pub async fn reading(&self, is_asked_for: bool) -> Reading {
+		// the permission is checked first, as for git, which answers some questions here too
+		if let Err(refusal) = self.git.check_programs().await {
+			return Reading {
+				status: Err(refusal.clone()),
+				references: Err(refusal.clone()),
+				operation: Err(refusal.clone()),
+				saved: Err(HeldBack::Failed(refusal)),
+			};
+		}
 		let saved = self.save(is_asked_for).await;
 		let operation = self.latest_operation().await;
 		let (status, references) = match &operation {
@@ -206,7 +219,12 @@ impl Repository {
 			return Err(HeldBack::OtherJj(others));
 		}
 		let save = Invocation::jj(Effect::Writes, self.folder(), &["util", "snapshot"]);
-		let outcome = runner.run(save).await.map_err(|error| HeldBack::Failed(Failure::Run(error)))?;
+		// whoever asked can be gone before it has ended, and a jj that is stopped while it writes leaves locks behind
+		let (ended, end) = channel::bounded(1);
+		let runner = Arc::clone(runner);
+		smol::spawn(async move { ended.send(runner.run(save).await).await }).detach();
+		let outcome = end.recv().await.unwrap_or(Err(RunError::Interrupted(ErrorKind::UnexpectedEof)));
+		let outcome = outcome.map_err(|error| HeldBack::Failed(Failure::Run(error)))?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
 			Saved::parse(&said).ok_or(HeldBack::Failed(Failure::Unreadable(Unreadable::Status)))
@@ -245,7 +263,6 @@ impl Repository {
 
 	/// what git has begun here and not ended
 	async fn git_halfway(&self) -> Result<Option<git::Operation>, Failure> {
-		self.git.check_programs().await?;
 		let mut status = self.git.status().await?;
 		// jj tells git of its own conflicts, which are no reason to wait, and git can't say whose they are
 		if status.files.iter().any(|file| matches!(file.state, FileState::Conflicted(_))) {
@@ -288,9 +305,11 @@ mod tests {
 		super::{HeldBack, LeftOut, Reading, Saved},
 		crate::{
 			command::{Effect, Invocation, Others},
+			jj::Repository,
 			sandbox::Sandbox,
-			vcs::{Change, FileState, Head, Status},
+			vcs::{self, Change, Failure, FileState, Head, Status},
 		},
+		smol::{Timer, future},
 		std::{
 			fs,
 			os::unix::fs::symlink,
@@ -633,5 +652,52 @@ mod tests {
 			panic!("no change");
 		};
 		assert_eq!(commit, sandbox.jj_id(&folder, "@-"));
+	}
+
+	#[test]
+	fn save_test_goes_on_to_its_end_when_nobody_waits_for_it_anymore() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("left");
+		let repository = sandbox.open_jj(&folder);
+		let [begun, ended] = ["begun", "ended"].map(|name| sandbox.root().join(name));
+		let script = format!(
+			"case \"$*\" in *'util snapshot'*) touch '{}'; sleep 0.5; touch '{}';; esac\nexec '{}' \"$@\"",
+			begun.display(),
+			ended.display(),
+			sandbox.runner().jj().display()
+		);
+		sandbox.runner().use_jj(sandbox.program_at("slow/jj", &script));
+		let until = async |file: &Path| {
+			let began = Instant::now();
+			while !file.exists() {
+				assert!(began.elapsed() < Duration::from_secs(30), "{} never came", file.display());
+				Timer::after(Duration::from_millis(5)).await;
+			}
+		};
+		let is_read = async { repository.reading(false).await.saved.is_ok() };
+		let was_left = smol::block_on(future::or(is_read, async {
+			until(&begun).await;
+			false
+		}));
+		assert!(!was_left && !ended.exists(), "it has ended before it was left");
+		smol::block_on(until(&ended));
+	}
+
+	#[test]
+	fn reading_test_program_that_is_not_allowed_anymore_is_asked_about_also_where_nothing_is_saved() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("named");
+		sandbox.runner().save_when_asked(true);
+		sandbox.git(&folder, &["config", "filter.odd.clean", "touch ran"]);
+		let refused = smol::block_on(Repository::open(&folder, sandbox.runner().clone(), &[])).expect_err("a question");
+		let Failure::NamesPrograms(asked) = refused.clone() else { panic!("{refused:?}") };
+		let opened = smol::block_on(Repository::open(&folder, sandbox.runner().clone(), &[asked]));
+		let repository = vcs::Repository::from(opened.expect("allowed"));
+		assert_eq!(repository.allowed_here().len(), 1);
+		let vcs::Repository::Jj(jj) = &repository else { panic!("git") };
+		assert!(smol::block_on(jj.reading(false)).status.is_ok());
+		repository.allow(Vec::new());
+		let reading = smol::block_on(jj.reading(false));
+		assert_eq!((reading.status, reading.references.err()), (Err(refused.clone()), Some(refused)));
 	}
 }

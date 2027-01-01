@@ -497,7 +497,7 @@ mod tests {
 		shown.open(&tree);
 		shown.main.update_in(shown.cx, |main, window, cx| {
 			let working_copy = &main.ready().expect("open").working_copy;
-			let commit_area = working_copy.read(cx).commit_area().clone();
+			let commit_area = working_copy.read(cx).commit_area().expect("an area").clone();
 			commit_area.update(cx, |area, cx| area.fill(&message, window, cx));
 		});
 		shown.open(&folder);
@@ -511,7 +511,7 @@ mod tests {
 		shown.open(&tree);
 		let typed = shown.main.read_with(shown.cx, |main, cx| {
 			let working_copy = &main.ready().expect("open").working_copy;
-			working_copy.read(cx).commit_area().read(cx).typed(cx)
+			working_copy.read(cx).commit_area().expect("an area").read(cx).typed(cx)
 		});
 		assert_eq!(typed, message);
 	}

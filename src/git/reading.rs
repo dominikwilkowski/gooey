@@ -17,6 +17,21 @@ pub struct Reading {
 	pub prepared: Option<String>,
 }
 
+impl Reading {
+	/// what another tool says about its repository, where nothing waits of what only git has
+	pub fn of_another_tool(status: Result<Status, Failure>, references: Result<References, Failure>) -> Self {
+		Self {
+			status,
+			references,
+			committer: Err(Failure::OnlyInGit),
+			undoable: Undoable::default(),
+			in_progress: Ok(None),
+			solved: Vec::new(),
+			prepared: None,
+		}
+	}
+}
+
 impl Repository {
 	pub async fn reading(&self) -> Reading {
 		let undoable = self.undoable();

@@ -3,8 +3,8 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		vcs::{
-			Blobs, Body, Details, Failure, Field, FileDiff, Hunk, Line, LineKind, Person, Revision, Signature, SignedBy,
-			Unreadable,
+			Blobs, Body, Details, Failure, Field, FileDiff, FileStatus, Hunk, Line, LineKind, Person, Revision, Signature,
+			SignedBy, Unreadable,
 		},
 	},
 	std::{
@@ -249,9 +249,10 @@ impl<'output> Changed<'output> {
 }
 
 impl Repository {
-	/// what a template says about one commit, and no such commit where it says nothing at all
-	async fn shown(&self, commit: &OsStr, template: String) -> Result<Vec<u8>, Failure> {
-		let revset = Self::revset(Some(commit))?;
+	/// what a template says about one commit, or without one about the current change, and no such commit where it says
+	/// nothing at all
+	async fn shown(&self, commit: Option<&OsStr>, template: String) -> Result<Vec<u8>, Failure> {
+		let revset = Self::revset(commit)?;
 		let options = [
 			"log",
 			"--no-graph",
@@ -268,13 +269,22 @@ impl Repository {
 
 	pub async fn details(&self, commit: &OsStr) -> Result<Details, Failure> {
 		let fields = [&Details::TEMPLATE[..], &Revision::TEMPLATE, &["self.description()"]].concat();
-		let shown = self.shown(commit, Self::template(&fields)).await?;
+		let shown = self.shown(Some(commit), Self::template(&fields)).await?;
 		Details::parse_shown(&shown).ok_or(Failure::Unreadable(Unreadable::Commit))
 	}
 
 	/// what a commit changed in the given files, or in every file when none is given
 	/// a merge is compared with what jj makes of its parents, so that only what was changed by hand is in it
 	pub async fn changes_of(&self, commit: &OsStr, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
+		self.changed(Some(commit), paths).await
+	}
+
+	/// what the current change does to one of its files
+	pub async fn changes_in(&self, file: &FileStatus) -> Result<Vec<FileDiff>, Failure> {
+		self.changed(None, &[&file.path]).await
+	}
+
+	async fn changed(&self, commit: Option<&OsStr>, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
 		let shown = self.shown(commit, Changed::template(paths)).await?;
 		Changed::parse(&shown).ok_or(Failure::Unreadable(Unreadable::Diff))
 	}
@@ -684,5 +694,22 @@ mod tests {
 		let conflict = Side::parse(b"conflict*", b"").flatten().expect("a side");
 		assert_eq!((conflict.mode, conflict.blob), ("100755", None));
 		assert!(Side::parse(b"file", b"").is_none());
+	}
+
+	#[test]
+	fn changes_in_test_file_of_the_current_change_alone_where_a_renamed_one_says_what_it_was() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("current");
+		fs::write(folder.join("old"), "1\n2\n3\n4\n").expect("written");
+		sandbox.jj_commit(&folder, "base");
+		fs::rename(folder.join("old"), folder.join("new")).expect("renamed");
+		fs::write(folder.join("new"), "1\n2\n3\nfour\n").expect("written");
+		fs::write(folder.join("base.txt"), "other").expect("written");
+		let repository = sandbox.open_jj(&folder);
+		let status = smol::block_on(repository.reading(false)).status.expect("a status");
+		let renamed = status.files.iter().find(|file| file.path == Path::new("new")).expect("listed");
+		let changes = smol::block_on(repository.changes_in(renamed)).expect("changes");
+		assert_eq!(FileDiff::names(&changes), [(Some("old"), Some("new"))]);
+		assert_eq!(changes[0].hunks().len(), 1);
 	}
 }

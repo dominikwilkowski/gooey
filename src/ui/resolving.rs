@@ -108,7 +108,10 @@ impl Resolving {
 	}
 
 	fn read(&self, path: PathBuf, cx: &mut Context<Self>) -> Task<()> {
-		let read = Found::read(self.session.read(cx).repository.git().clone(), path.clone());
+		let Some(repository) = self.session.read(cx).repository.git().cloned() else {
+			return Task::ready(());
+		};
+		let read = Found::read(repository, path.clone());
 		cx.spawn(async move |this, cx| {
 			let found = cx.background_spawn(read).await;
 			// the window may have closed while git was asked
@@ -151,16 +154,16 @@ impl Resolving {
 
 	/// shows the lines first, because who wrote them takes git longer
 	fn lines(&self, file: Conflicted, view: ConflictView, cx: &mut Context<Self>) -> Shown {
-		let repository = self.session.read(cx).repository.git().clone();
+		let repository = self.session.read(cx).repository.git().cloned();
 		let view = cx.new(|_| view);
 		let resolves = cx.subscribe(&view, |this, _, solution: &Solution, cx| {
 			this.begin(Action::Resolve(Box::new(solution.clone())), cx);
 		});
 		let reads = view.update(cx, |_, cx| {
 			cx.spawn(async move |view, cx| {
-				let credits = async move { repository.credits(&file).await };
+				let credits = async move { repository?.credits(&file).await.ok() };
 				// without an answer the names of the sides stand alone
-				if let Ok(credits) = cx.background_spawn(credits).await {
+				if let Some(credits) = cx.background_spawn(credits).await {
 					view.update(cx, |view, cx| view.set_credits(credits, cx)).ok();
 				}
 			})
@@ -657,7 +660,7 @@ mod tests {
 			shown.press("file one");
 			let settings = SettingsFile::open(sandbox.root().join("ticks.json"));
 			let working_copy = shown.working_copy();
-			let area = working_copy.read_with(shown.cx, |view, _| view.commit_area().clone());
+			let area = working_copy.read_with(shown.cx, |view, _| view.commit_area().expect("an area").clone());
 			let mine = (String::from("my words"), String::from("and more"));
 			shown.cx.update(|window, cx| {
 				cx.set_global(settings.expect("settings"));

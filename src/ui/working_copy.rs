@@ -240,7 +240,8 @@ pub enum Remember {
 /// the commit area and the changed files on the left, and the diff of the selected file on the right
 pub struct WorkingCopy {
 	session: Entity<Session>,
-	commit_area: Entity<CommitArea>,
+	/// nothing where there is no index to commit from
+	commit_area: Option<Entity<CommitArea>>,
 	/// the files that are picked in the list, which a key or a menu acts on
 	picked: Picked<Shown>,
 	/// the one of them that was clicked last
@@ -311,9 +312,9 @@ impl WorkingCopy {
 			this.picked = Picked::default();
 			this.show(None, cx);
 		});
-		let afterwards = files_focus.clone();
+		let (afterwards, repository) = (files_focus.clone(), session.read(cx).repository.git().cloned());
 		Self {
-			commit_area: cx.new(|cx| CommitArea::new(session.clone(), afterwards, window, cx)),
+			commit_area: repository.map(|git| cx.new(|cx| CommitArea::new(session.clone(), git, afterwards, window, cx))),
 			resolving: cx.new(|cx| Resolving::new(session.clone(), cx)),
 			session,
 			picked: Picked::default(),
@@ -338,8 +339,8 @@ impl WorkingCopy {
 		self.resolving.read(cx).foot()
 	}
 
-	pub fn commit_area(&self) -> &Entity<CommitArea> {
-		&self.commit_area
+	pub fn commit_area(&self) -> Option<&Entity<CommitArea>> {
+		self.commit_area.as_ref()
 	}
 
 	fn files<'list>(&'list self, cx: &'list Context<Self>) -> impl Iterator<Item = &'list FileStatus> {
@@ -376,10 +377,10 @@ impl WorkingCopy {
 			(self.tracked, self._listing) = (Vec::new(), None);
 			return;
 		}
-		let repository = session.repository.git().clone();
+		let repository = session.repository.clone();
 		self._listing = Some(cx.spawn(async move |this, cx| {
 			let read = async move {
-				let mut tracked = repository.tracked().await?;
+				let mut tracked = repository.files_of(None).await?;
 				// a long list takes long enough to sort that it must not happen where the window is drawn
 				tracked.sort_by(|one, other| FileRow::in_tree(one, other));
 				Ok::<_, Failure>(tracked)
@@ -450,7 +451,7 @@ impl WorkingCopy {
 			(false, _) => Side::Unstaged,
 		};
 		let images_from = self.session.read(cx).repository.clone();
-		let (repository, renderer) = (images_from.git().clone(), cx.svg_renderer());
+		let (repository, renderer) = (images_from.clone(), cx.svg_renderer());
 		let colors_from = images_from.clone();
 		let shown = Shown::of(&file);
 		let untracked = shown.untracked;
@@ -461,14 +462,7 @@ impl WorkingCopy {
 		let before = before.unwrap_or_default();
 		let reading = cx.spawn(async move |this, cx| {
 			let read = async move {
-				let files = match (file.state, side) {
-					(FileState::Untracked, _) => repository.untracked_diff(&file.path).await.map(|file| vec![file]),
-					(_, Side::Staged) => {
-						let names = file.staged_names().map(PathBuf::as_path).collect::<Vec<_>>();
-						repository.diff(Side::Staged, &names).await
-					}
-					(_, Side::Unstaged) => repository.diff(Side::Unstaged, &[&file.path]).await,
-				};
+				let files = repository.changes_in(&file, side).await;
 				// a large diff takes long enough to turn into rows that it must not happen where the window is drawn
 				files.map(|files| ShownDiff {
 					side,
@@ -1156,7 +1150,7 @@ impl WorkingCopy {
 			.children(session.status.ready().map(|status| self.heading(status, cx)))
 			.map(|pane| match Waits::of(&self.session, cx).and_then(|waits| waits.banner(cx)) {
 				Some(banner) => pane.child(banner),
-				None => pane.child(self.commit_area.clone()),
+				None => pane.children(self.commit_area.clone()),
 			})
 			.child(columns)
 			.child(list)
@@ -2461,5 +2455,33 @@ mod tests {
 		assert_eq!(shown.cx.debug_bounds("file new-69"), None);
 		shown.cx.simulate_keystrokes("down");
 		assert_eq!(shown.cx.debug_bounds("file new-69"), Some(last));
+	}
+
+	#[test]
+	fn show_test_file_of_a_change_of_jj_shows_what_changed_and_nothing_commits_from_an_index() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("shown");
+		sandbox.jj_commit(&folder, "first");
+		fs::write(folder.join("first.txt"), "second").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.cx.update(gpui_component::init);
+		let session = opened.session.clone();
+		let view = opened.cx.add_empty_window().update(|window, cx| {
+			cx.new(|cx| WorkingCopy::new(session, FileView::AllFiles, BTreeSet::new(), false, window, cx))
+		});
+		let file = Shown { path: PathBuf::from("first.txt"), untracked: false };
+		view.update(&mut opened.cx, |view, cx| {
+			assert!(view.commit_area().is_none());
+			view.picked.keys.insert(file.clone());
+			view.show(Some((file, Side::Unstaged)), cx);
+			view.list_tracked(cx);
+		});
+		let cx = opened.cx.clone();
+		opened.until(|_| {
+			view.read_with(&cx, |view, _| {
+				let diff = view.selection.as_ref().and_then(|selection| selection.diff.ready());
+				view.tracked == [Path::new("first.txt")] && diff.is_some_and(|diff| diff.files.len() == 1)
+			})
+		});
 	}
 }

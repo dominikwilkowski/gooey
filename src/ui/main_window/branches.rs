@@ -1894,7 +1894,7 @@ pub(super) mod tests {
 			let typed = |shown: &Shown| {
 				shown.main.read_with(shown.cx, |main, cx| {
 					let working_copy = main.ready().expect("open").working_copy.read(cx);
-					working_copy.commit_area().read(cx).typed(cx)
+					working_copy.commit_area().expect("an area").read(cx).typed(cx)
 				})
 			};
 			fs::write(folder.join("file"), solution).expect("written");
@@ -1925,14 +1925,14 @@ pub(super) mod tests {
 			shown.place("Branches topic");
 			shown.main.update_in(shown.cx, |main, window, cx| {
 				let open = main.ready().expect("open");
-				let area = open.working_copy.read(cx).commit_area().clone();
+				let area = open.working_copy.read(cx).commit_area().expect("an area").clone();
 				let typed = (String::from(typed), String::new());
 				area.update(cx, |area, cx| area.fill(&typed, window, cx));
 			});
 			let holds = |shown: &Shown| {
 				shown.main.read_with(shown.cx, |main, cx| {
 					let working_copy = main.ready().expect("open").working_copy.read(cx);
-					working_copy.commit_area().read(cx).typed(cx).0
+					working_copy.commit_area().expect("an area").read(cx).typed(cx).0
 				})
 			};
 			sandbox.stops(&folder, &["merge", "topic"]);
@@ -1961,7 +1961,7 @@ pub(super) mod tests {
 		let typed = |shown: &Shown| {
 			shown.main.read_with(shown.cx, |main, cx| {
 				let working_copy = main.ready().expect("open").working_copy.read(cx);
-				working_copy.commit_area().read(cx).typed(cx)
+				working_copy.commit_area().expect("an area").read(cx).typed(cx)
 			})
 		};
 		shown.place("waits");

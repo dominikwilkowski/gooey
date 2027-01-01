@@ -13,9 +13,10 @@ use {
 	crate::{
 		command::Runner,
 		git::{
-			Action, Allowed, Committer, Consequences, Described, Done, InProgress, Operation, PushTo, Reach, Repository,
-			Resolved, Stopped, Undoable,
+			self, Action, Allowed, Committer, Consequences, Described, Done, InProgress, Operation, PushTo, Reach,
+			Repository, Resolved, Stopped, Undoable,
 		},
+		jj::{self, HeldBack, Saved},
 		settings::{Settings, SettingsFile},
 		vcs::{self, Failure, FileStatus, References, Status},
 	},
@@ -259,6 +260,10 @@ pub struct Session {
 	pub solved: Vec<Resolved>,
 	/// the message that git prepared for the commit that ends it
 	pub prepared: Option<String>,
+	/// what came of saving the files before the last refresh, which only jj does
+	pub saved: Option<Result<Saved, HeldBack>>,
+	/// the state that jj was read in, which is another one after everything that changes it
+	pub operation: Option<String>,
 	running: Option<Running>,
 	/// the changes that were called off while they waited, which are let go of when their turn comes
 	called_off: BTreeSet<u64>,
@@ -267,6 +272,8 @@ pub struct Session {
 	waiting: Sender<Waiting>,
 	stop: Sender<()>,
 	refreshing: Option<Task<()>>,
+	/// whether i asked for the next refresh, which saves then also where jj doesn't by itself
+	is_asked_for: bool,
 	/// while the remotes are asked which branch is their default, and since when
 	asking: Option<(Task<()>, Instant)>,
 	/// new branches that no view has heard of yet, until git was read again
@@ -345,7 +352,9 @@ impl Session {
 		let (waiting, asked) = channel::unbounded();
 		let (stop, stopped) = channel::bounded(1);
 		// each change has its own line
-		Self::work(repository.git().told_elsewhere(), asked, stopped, cx);
+		if let Some(git) = repository.git() {
+			Self::work(git.told_elsewhere(), asked, stopped, cx);
+		}
 		let details = repository.for_details();
 		let mut session = Self {
 			signatures: Signatures::new(details.clone(), cx),
@@ -361,12 +370,15 @@ impl Session {
 			in_progress: Loaded::Loading,
 			solved: Vec::new(),
 			prepared: None,
+			saved: None,
+			operation: None,
 			running: None,
 			called_off: BTreeSet::new(),
 			tickets: 0,
 			waiting,
 			stop,
 			refreshing: None,
+			is_asked_for: false,
 			asking: None,
 			made_branches: Vec::new(),
 			missed_some: false,
@@ -386,7 +398,7 @@ impl Session {
 	}
 
 	fn take_permissions(&mut self, cx: &mut Context<Self>) {
-		self.repository.git().allow(Settings::current(cx).allowed);
+		self.repository.allow(Settings::current(cx).allowed);
 	}
 
 	/// runs the changes one after the other, in the order they were asked for, away from the window
@@ -569,10 +581,10 @@ impl Session {
 	pub fn ask_for_defaults(&mut self, cx: &mut Context<Self>) {
 		let remotes = self.references.ready().map(|known| known.remotes.clone());
 		let remotes = remotes.filter(|remotes| !remotes.is_empty());
-		let (Some(remotes), None) = (remotes, &self.asking) else {
+		let (Some(remotes), None, Some(git)) = (remotes, &self.asking, self.repository.git()) else {
 			return;
 		};
-		let repository = self.repository.git().told_elsewhere();
+		let repository = git.told_elsewhere();
 		let asking = cx.spawn(async move |this, cx| {
 			// it gives way to a change of mine, which must not depend on how busy the window is
 			let asking = smol::spawn(async move { repository.ask_for_defaults(&remotes).await });
@@ -642,6 +654,12 @@ impl Session {
 	/// asked for meanwhile would run first
 	fn queue(&mut self, action: Action, answer: Receiver<Result<(), Failure>>, cx: &mut Context<Self>) -> u64 {
 		let ticket = self.announce(&action, cx);
+		// nothing would ever give it its turn
+		if self.repository.git().is_none() {
+			self.call_off(ticket, Failure::OnlyInGit, cx);
+			self.report_failure(Failure::OnlyInGit, cx);
+			return ticket;
+		}
 		// a fetch that nobody asked for keeps nothing waiting, and is made another time
 		if let Some(fetch) = self.background_fetch().filter(|fetch| *fetch != ticket) {
 			self.cancel_activity(fetch, cx);
@@ -728,7 +746,14 @@ impl Session {
 		Looking: Future<Output = Result<Found, Failure>> + Send + 'static,
 	{
 		// the repository can have been closed behind a menu or a dialog, and then nothing is left to act on
-		let Ok(repository) = this.read_with(cx, |session, _| session.repository.git().clone()) else {
+		let asked = this.update(cx, |session, cx| {
+			let git = session.repository.git().cloned();
+			if git.is_none() {
+				session.report_failure(Failure::OnlyInGit, cx);
+			}
+			git
+		});
+		let Ok(Some(repository)) = asked else {
 			return Task::ready(Ok(()));
 		};
 		let this = this.clone();
@@ -1145,19 +1170,41 @@ impl Session {
 		}
 	}
 
+	/// a refresh that i ask for, which saves my files in a repository of jj whatever keeps the app from it by itself
+	pub fn refresh_as_asked(&mut self, cx: &mut Context<Self>) {
+		self.is_asked_for = true;
+		self.refresh(cx);
+	}
+
 	/// a newer refresh replaces a running one, because only the latest answer is worth showing
 	pub fn refresh(&mut self, cx: &mut Context<Self>) {
+		// with jj a refresh also saves, and what came of that is said only once
+		if self.refreshing.is_some() && self.repository.git().is_none() {
+			self.missed_some = true;
+			return;
+		}
 		let repository = self.repository.clone();
+		let is_asked_for = mem::take(&mut self.is_asked_for);
 		let began = Instant::now();
 		self.missed_some = false;
 		self.refreshing = Some(cx.spawn(async move |this, cx| {
-			let read = cx.background_spawn(async move { repository.git().reading().await }).await;
+			let read = async move {
+				match repository {
+					vcs::Repository::Git(git) => (git.reading().await, None, None),
+					vcs::Repository::Jj(jj) => {
+						let jj::Reading { status, references, operation, saved } = jj.reading(is_asked_for).await;
+						(git::Reading::of_another_tool(status, references), operation.ok(), Some(saved))
+					}
+				}
+			};
+			let (read, operation, saved) = cx.background_spawn(read).await;
 			// the window may have closed while git was running, and then nobody needs the answer
 			this
 				.update(cx, |this, cx| {
 					this.status = read.status.map(Self::sorted_by_name).into();
 					this.references = read.references.into();
 					this.committer = read.committer.into();
+					(this.operation, this.saved) = (operation, saved);
 					this.undoable = read.undoable;
 					this.in_progress = read.in_progress.into();
 					this.solved = read.solved;
@@ -1201,16 +1248,17 @@ mod tests {
 			command::{Effect, Invocation},
 			git::{
 				Action, AtStake, Done, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree,
-				OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Repository, Risk, SharedBranch, Side, SignOff,
-				Solution, Stopped, TreeBranch, Upto,
+				OwnCommits, PatternFile, Pick, PullFrom, PushTo, Reach, Remote, Risk, SharedBranch, Side, SignOff, Solution,
+				Stopped, TreeBranch, Upto,
 			},
+			jj::{HeldBack, Saved},
 			sandbox::Sandbox,
-			vcs::{Failure, LineKind, Place, References},
+			vcs::{self, Failure, FileState, Head, LineKind, Place, References, Tool},
 		},
 		gpui::{AppContext, Empty, Entity, TestAppContext},
 		gpui_component::{Root, WindowExt},
 		std::{
-			cell::RefCell,
+			cell::{Cell, RefCell},
 			ffi::{OsStr, OsString},
 			fs,
 			net::TcpListener,
@@ -1234,7 +1282,7 @@ mod tests {
 			Self::with(sandbox.open(folder))
 		}
 
-		pub fn with(repository: Repository) -> Self {
+		pub fn with(repository: impl Into<vcs::Repository>) -> Self {
 			let mut cx = TestAppContext::single();
 			let session = cx.new(|cx| Session::new(repository, cx));
 			let ended = Rc::new(RefCell::new(Vec::new()));
@@ -1267,6 +1315,20 @@ mod tests {
 
 		pub fn act(&mut self, action: Action) -> u64 {
 			self.session.update(&mut self.cx, |session, cx| session.act(action, cx))
+		}
+
+		/// asks for some actions of git in a repository of jj, each of which is over at once and has run nothing
+		pub fn refuses(&mut self, sandbox: &Sandbox, actions: impl IntoIterator<Item = Action>) {
+			let commands = sandbox.entries().len();
+			for action in actions {
+				let words = format!("{action:?}");
+				let ticket = self.act(action);
+				self.cx.run_until_parked();
+				let ended = self.ended.borrow().iter().find(|ended| ended.ticket == ticket).map(|ended| ended.result.clone());
+				assert_eq!(ended, Some(Err(Failure::OnlyInGit)), "{words}");
+				assert_eq!(self.report(), Some(Err(Failure::OnlyInGit)), "{words}");
+			}
+			assert_eq!(sandbox.entries().len(), commands);
 		}
 
 		/// how a change ended
@@ -3307,5 +3369,98 @@ mod tests {
 				refusal: Box::new(Failure::StashKept { message: String::from("aside"), cause: Box::new(Failure::Stopped) }),
 			})
 		);
+	}
+
+	#[test]
+	fn session_test_repository_of_jj_is_read_and_has_nothing_of_what_only_git_has() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("read");
+		sandbox.jj_commit(&folder, "first");
+		fs::write(folder.join("b"), "1").expect("written");
+		fs::write(folder.join("A"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.until(|session| session.refreshing.is_none());
+		let state = opened.session.read_with(&opened.cx, |session, _| {
+			assert_eq!(session.repository.tool(), Tool::Jj);
+			assert!(matches!(&session.status.ready().expect("a status").head, Head::Change { .. }));
+			assert!(session.files().iter().all(|file| matches!(file.state, FileState::InChange { .. })));
+			assert_eq!(session.files().iter().map(|file| &file.path).collect::<Vec<_>>(), ["A", "b"].map(Path::new));
+			assert!(matches!(&session.saved, Some(Ok(Saved { took_something: true, .. }))));
+			assert!(!session.is_busy() && session.undoing().is_none() && session.waits().is_none());
+			assert!(session.solved.is_empty() && session.prepared.is_none());
+			session.operation.clone().expect("a state")
+		});
+		// what comes later shows by itself, and it is another state
+		opened.session.update(&mut opened.cx, Session::watch);
+		// the listener starts beside everything else, so the file is written until it was heard
+		let (began, written) = (Instant::now(), Cell::new(0));
+		opened.until(|session| {
+			if began.elapsed().as_secs() >= written.get() {
+				written.set(written.get() + 1);
+				fs::write(folder.join("c"), written.get().to_string()).expect("written");
+			}
+			session.files().len() == 3 && session.operation.as_ref() != Some(&state)
+		});
+	}
+
+	#[test]
+	fn act_test_no_action_of_git_ever_runs_in_a_repository_of_jj() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("refused");
+		sandbox.jj_commit(&folder, "first");
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.until(|session| session.refreshing.is_none());
+		opened.refuses(
+			&sandbox,
+			[
+				Action::StageAll,
+				Action::Commit(String::from("words"), SignOff::No, Hooks::Run),
+				Action::FetchInBackground,
+				Action::QuickPush,
+				Action::Switch("main".into()),
+				Action::Undo(None),
+			],
+		);
+		// and a question that comes before one is none that git is asked
+		let commands = sandbox.entries().len();
+		let session = opened.session.downgrade();
+		opened.cx.update(gpui_component::init);
+		let (_, window) = opened.cx.add_window_view(|window, cx| Root::new(cx.new(|_| Empty), window, cx));
+		window.update(|window, cx| {
+			Session::begin(&session, Action::Switch("main".into()), window, cx);
+			Session::quick_push(&session, window, cx);
+		});
+		opened.cx.run_until_parked();
+		assert_eq!(opened.report(), Some(Err(Failure::OnlyInGit)));
+		assert!(!opened.session.read_with(&opened.cx, |session, _| session.is_busy()));
+		assert_eq!(sandbox.entries().len(), commands);
+	}
+
+	#[test]
+	fn refresh_test_one_that_i_ask_for_while_another_runs_still_saves() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("asked");
+		sandbox.runner().save_when_asked(true);
+		fs::write(folder.join("file"), "1").expect("written");
+		let mut opened = Opened::with(sandbox.open_jj(&folder));
+		opened.until(|session| session.refreshing.is_none());
+		let saved = |opened: &Opened| opened.session.read_with(&opened.cx, |session, _| session.saved.clone());
+		assert_eq!(saved(&opened), Some(Err(HeldBack::Setting)));
+		opened.session.update(&mut opened.cx, |session, cx| {
+			session.refresh(cx);
+			session.refresh_as_asked(cx);
+		});
+		opened.until(|session| session.refreshing.is_none() && !session.missed_some);
+		assert!(matches!(saved(&opened), Some(Ok(Saved { took_something: true, .. }))));
+		// nor does one that comes by itself right after it take its place, and it counts for itself alone
+		fs::write(folder.join("another"), "1").expect("written");
+		opened.session.update(&mut opened.cx, |session, cx| {
+			session.refresh_as_asked(cx);
+			session.refresh(cx);
+		});
+		opened.until(|session| session.refreshing.is_none() && !session.missed_some);
+		assert_eq!(saved(&opened), Some(Err(HeldBack::Setting)));
+		assert_eq!(opened.session.read_with(&opened.cx, |session, _| session.files().len()), 2);
 	}
 }

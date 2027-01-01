@@ -62,6 +62,8 @@ pub enum Failure {
 	NotColocated(PathBuf),
 	/// the repository's own config names programs for git to run, and nobody has allowed them yet
 	NamesPrograms(Allowed),
+	/// something that only git has, in a repository that is worked on with another tool
+	OnlyInGit,
 	/// a name that git would have taken for an option
 	Invocation(InvocationError),
 	Journal(JournalError),
@@ -941,6 +943,7 @@ impl Display for Failure {
 			Self::NamesPrograms(_) => formatter.write_str(
 				"This repository's Git settings name programs for Git to run, and you haven't allowed them yet",
 			),
+			Self::OnlyInGit => formatter.write_str("This only works with Git, and this repository uses jj"),
 		}
 	}
 }

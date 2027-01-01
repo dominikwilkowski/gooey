@@ -143,6 +143,7 @@ impl Samples {
 			Failure::Jj(_) => [Failure::Jj(BinaryError::NoVersion(Tool::Jj))],
 			Failure::NotColocated(_) => [Failure::NotColocated(Self::path("/Users/somebody/project"))],
 			Failure::NamesPrograms(_) => [Failure::NamesPrograms(Self::allowed())],
+			Failure::OnlyInGit => [Failure::OnlyInGit],
 			Failure::Invocation(_) => [Failure::Invocation(InvocationError::OperandLooksLikeOption)],
 			Failure::Journal(_) => [
 				Failure::Journal(JournalError::Damaged),
@@ -664,7 +665,7 @@ impl Samples {
 mod tests {
 	use {
 		super::Samples,
-		crate::git::Action,
+		crate::{git::Action, sandbox::Sandbox, ui::session::Opened},
 		std::{collections::BTreeSet, fmt::Debug},
 	};
 
@@ -705,6 +706,13 @@ mod tests {
 			assert!(!title.contains('\n') && title.chars().count() < 140, "{title}");
 			assert!(title.split_once(": ").is_some_and(|(name, _)| !name.is_empty()), "{title}");
 		}
+	}
+
+	#[test]
+	fn actions_test_none_of_them_runs_in_a_repository_of_jj() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("all");
+		Opened::with(sandbox.open_jj(&folder)).refuses(&sandbox, Samples::actions());
 	}
 
 	#[test]

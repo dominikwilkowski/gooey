@@ -166,6 +166,8 @@ enum Tab {
 /// the message of the next commit with the buttons that belong to it, which opens up when it is clicked
 pub struct CommitArea {
 	session: Entity<Session>,
+	/// the one of the session
+	repository: Repository,
 	subject: Entity<InputState>,
 	description: Entity<TextareaState>,
 	highlight: Entity<MessageHighlight>,
@@ -203,15 +205,20 @@ impl CommitArea {
 	/// for how long nothing is typed before the draft is written down
 	const TYPED: Duration = Duration::from_millis(500);
 
-	pub fn new(session: Entity<Session>, afterwards: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+	pub fn new(
+		session: Entity<Session>,
+		repository: Repository,
+		afterwards: FocusHandle,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) -> Self {
 		let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Commit Subject"));
 		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder("Commit Body"));
 		let (title, body) = (subject.clone(), description.clone());
 		let highlight = cx.new(|cx| MessageHighlight::new(title, body, cx));
 		let focus = cx.focus_handle();
-		let repository = session.read(cx).repository.git().clone();
 		let (found, restored) = channel::bounded(1);
-		let from = repository.clone();
+		let (from, asked) = (repository.clone(), repository.clone());
 		let writing = cx.background_spawn(async move {
 			let draft = from.draft();
 			found.try_send(draft.clone()).ok();
@@ -227,7 +234,7 @@ impl CommitArea {
 			};
 			// the app can have died between a commit and the end of its draft
 			let is_made = draft != Default::default() && {
-				let last = async move { repository.last_commit().await };
+				let last = async move { asked.last_commit().await };
 				let last = cx.background_spawn(last).await;
 				matches!(last, Ok(Some(last)) if Self::fields(&last.message) == draft)
 			};
@@ -269,6 +276,7 @@ impl CommitArea {
 				}),
 			],
 			session,
+			repository,
 			subject,
 			description,
 			highlight,
@@ -417,7 +425,7 @@ impl CommitArea {
 	/// a disk that refuses it changes nothing for the fields, which still hold it, and the next write tries again
 	fn keep(&mut self, cx: &App) {
 		let (now, is_restored) = (self.draft(cx), self.is_restored);
-		let repository = self.session.read(cx).repository.git().clone();
+		let repository = self.repository.clone();
 		let before = mem::replace(&mut self.writing, Task::ready(Default::default()));
 		self.writing = cx.background_spawn(async move {
 			// in turn, or a message that is in a commit by now could be written after it was removed
@@ -438,7 +446,7 @@ impl CommitArea {
 	fn keep_the_last(&mut self, cx: &App) -> Task<(String, String)> {
 		self.keep(cx);
 		let last = mem::replace(&mut self.writing, Task::ready(Default::default()));
-		let repository = self.session.read(cx).repository.git().clone();
+		let repository = self.repository.clone();
 		let mine = (repository.folder().to_path_buf(), self.draft(cx));
 		let committed = cx.try_global::<Committed>();
 		if committed.is_some_and(|committed| committed.0.contains(&mine)) {
@@ -468,14 +476,14 @@ impl CommitArea {
 			return last.detach();
 		};
 		let is_draft = sent.message == self.draft(cx);
-		let mut last = Some(last);
+		let (mut last, repository) = (Some(last), self.repository.clone());
 		let hear = move |session: Entity<Session>, finished: &Finished, cx: &mut App| {
 			let ends = finished.ticket == sent.ticket;
 			let Some(last) = last.take_if(|_| ends) else {
 				return;
 			};
 			let is_over = Committed::hear(&sent, &session, finished, cx) && is_draft;
-			let repository = session.read(cx).repository.git().clone();
+			let repository = repository.clone();
 			let write = async move {
 				let kept = last.await;
 				if is_over {
@@ -708,7 +716,7 @@ impl CommitArea {
 
 	/// asks git for the last commit, away from the window
 	fn read_last(&self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-		let repository = self.session.read(cx).repository.git().clone();
+		let repository = self.repository.clone();
 		cx.spawn_in(window, async move |this, cx| {
 			let read = async move { repository.last_commit().await };
 			let last = cx.background_spawn(read).await;
@@ -924,9 +932,9 @@ mod tests {
 			let repository = sandbox.open(&folder);
 			let mut area = None;
 			let (_, cx) = app.add_window_view(|window, cx| {
-				let session = cx.new(|cx| Session::new(repository, cx));
+				let session = cx.new(|cx| Session::new(repository.clone(), cx));
 				let afterwards = cx.focus_handle();
-				let shown = cx.new(|cx| CommitArea::new(session, afterwards, window, cx));
+				let shown = cx.new(|cx| CommitArea::new(session, repository, afterwards, window, cx));
 				area = Some(shown.clone());
 				// which is what leads the tab key through the window
 				Root::new(cx.new(|_| Self(shown)), window, cx)
@@ -968,9 +976,9 @@ mod tests {
 		/// the area of the same or another repository, as a restart of the app shows it
 		fn another(repository: Repository, cx: &mut VisualTestContext) -> Entity<CommitArea> {
 			let area = cx.update(|window, cx| {
-				let session = cx.new(|cx| Session::new(repository, cx));
+				let session = cx.new(|cx| Session::new(repository.clone(), cx));
 				let afterwards = cx.focus_handle();
-				cx.new(|cx| CommitArea::new(session, afterwards, window, cx))
+				cx.new(|cx| CommitArea::new(session, repository, afterwards, window, cx))
 			});
 			Self::settled(&area, cx);
 			area
@@ -1652,7 +1660,7 @@ mod tests {
 				let next = cx.update(|window, cx| {
 					let session = cx.new(|cx| Session::new(repository.clone(), cx));
 					let afterwards = cx.focus_handle();
-					let next = cx.new(|cx| CommitArea::new(session, afterwards, window, cx));
+					let next = cx.new(|cx| CommitArea::new(session, repository.clone(), afterwards, window, cx));
 					next.update(cx, |next, cx| next.fill(&typed, window, cx));
 					next
 				});
@@ -1689,7 +1697,7 @@ mod tests {
 				let [first, next] = [(); 2].map(|()| {
 					let session = cx.new(|cx| Session::new(repository.clone(), cx));
 					let afterwards = cx.focus_handle();
-					cx.new(|cx| CommitArea::new(session, afterwards, window, cx))
+					cx.new(|cx| CommitArea::new(session, repository.clone(), afterwards, window, cx))
 				});
 				first.update(cx, |first, cx| first.fill(&Amend::text(typed, ""), window, cx));
 				let unsent = first.read(cx).unsent(cx);
@@ -1848,9 +1856,9 @@ mod tests {
 			let repository = sandbox.open(&moved);
 			let next = cx.update(|window, cx| {
 				let unsent = area.read(cx).unsent(cx);
-				let session = cx.new(|cx| Session::new(repository, cx));
+				let session = cx.new(|cx| Session::new(repository.clone(), cx));
 				let afterwards = cx.focus_handle();
-				let next = cx.new(|cx| CommitArea::new(session, afterwards, window, cx));
+				let next = cx.new(|cx| CommitArea::new(session, repository, afterwards, window, cx));
 				next.update(cx, |next, cx| next.take_over(unsent, window, cx));
 				next
 			});

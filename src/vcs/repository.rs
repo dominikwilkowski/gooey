@@ -1,9 +1,14 @@
 use {
 	super::{
-		Blame, Commit, Content, Details, Failure, FileDiff, Search, Signature, SignedBy, Tool, Version, VersionContent,
-		Waiting,
+		Blame, Commit, Content, Details, Failure, FileDiff, FileStatus, Search, Signature, SignedBy, Tool, Version,
+		VersionContent, Waiting,
 	},
-	crate::{command::Runner, git, query::Query},
+	crate::{
+		command::Runner,
+		git::{self, Allowed, NamedProgram, Side},
+		jj,
+		query::Query,
+	},
 	smol::channel::Sender,
 	std::{
 		collections::HashMap,
@@ -19,6 +24,7 @@ use {
 #[derive(Clone, Debug)]
 pub enum Repository {
 	Git(git::Repository),
+	Jj(jj::Repository),
 }
 
 impl From<git::Repository> for Repository {
@@ -27,37 +33,66 @@ impl From<git::Repository> for Repository {
 	}
 }
 
+impl From<jj::Repository> for Repository {
+	fn from(repository: jj::Repository) -> Self {
+		Self::Jj(repository)
+	}
+}
+
 impl Repository {
 	pub fn tool(&self) -> Tool {
 		match self {
 			Self::Git(_) => Tool::Git,
+			Self::Jj(_) => Tool::Jj,
 		}
 	}
 
-	/// for what only git can answer
-	pub fn git(&self) -> &git::Repository {
+	/// for what only a repository of git has, such as what is staged, and nothing in one of jj
+	pub fn git(&self) -> Option<&git::Repository> {
+		match self {
+			Self::Git(repository) => Some(repository),
+			Self::Jj(_) => None,
+		}
+	}
+
+	/// the git that keeps the commits, for what holds whatever they are made with
+	fn kept_by(&self) -> &git::Repository {
 		match self {
 			Self::Git(repository) => repository,
+			Self::Jj(repository) => repository.git(),
 		}
 	}
 
 	pub fn folder(&self) -> &Path {
-		match self {
-			Self::Git(repository) => repository.folder(),
-		}
+		self.kept_by().folder()
 	}
 
 	/// what runs the commands of this repository, for a question that goes to another program than its tool
 	pub fn runner(&self) -> &Arc<Runner> {
-		match self {
-			Self::Git(repository) => repository.runner(),
-		}
+		self.kept_by().runner()
+	}
+
+	/// whether the commits are kept somewhere in a folder, which for a linked worktree and for another workspace is the
+	/// folder of the first one
+	pub fn is_kept_in(&self, folder: &Path) -> bool {
+		self.kept_by().git_directory().starts_with(folder)
+	}
+
+	/// the programs that may run here, although the config of the repository names them
+	pub fn allowed_here(&self) -> Vec<NamedProgram> {
+		self.kept_by().allowed_here()
+	}
+
+	/// takes over what i allowed or took back since this repository was opened
+	pub fn allow(&self, allowed: Vec<Allowed>) {
+		self.kept_by().allow(allowed);
 	}
 
 	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from
 	pub(crate) fn for_details(&self) -> Self {
 		match self {
 			Self::Git(repository) => Self::Git(repository.for_details()),
+			Self::Jj(repository) => Self::Jj(repository.for_details()),
 		}
 	}
 
@@ -65,6 +100,7 @@ impl Repository {
 	pub async fn watch(self, changed: Sender<()>) -> Option<()> {
 		match self {
 			Self::Git(repository) => repository.watch(changed).await,
+			Self::Jj(repository) => repository.watch(changed).await,
 		}
 	}
 
@@ -72,6 +108,7 @@ impl Repository {
 	pub async fn history(&self, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Git(repository) => repository.history(skip, count).await,
+			Self::Jj(repository) => repository.history(skip, count).await,
 		}
 	}
 
@@ -79,6 +116,7 @@ impl Repository {
 	pub async fn history_of(&self, names: &[&OsStr], skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Git(repository) => repository.history_of(names, skip, count).await,
+			Self::Jj(repository) => repository.history_of(names, skip, count).await,
 		}
 	}
 
@@ -86,6 +124,7 @@ impl Repository {
 	pub async fn beginning_with(&self, digits: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Git(repository) => repository.beginning_with(digits, skip, count).await,
+			Self::Jj(repository) => repository.beginning_with(digits, skip, count).await,
 		}
 	}
 
@@ -93,6 +132,7 @@ impl Repository {
 	pub async fn search(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Git(repository) => repository.search(search, skip, count).await,
+			Self::Jj(repository) => repository.search(search, skip, count).await,
 		}
 	}
 
@@ -100,6 +140,7 @@ impl Repository {
 	pub async fn similar(&self, search: &Search, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		match self {
 			Self::Git(repository) => repository.similar(search, skip, count).await,
+			Self::Jj(repository) => repository.similar(search, skip, count).await,
 		}
 	}
 
@@ -107,12 +148,14 @@ impl Repository {
 	pub async fn waiting(&self) -> Result<HashMap<String, Waiting>, Failure> {
 		match self {
 			Self::Git(repository) => repository.waiting().await,
+			Self::Jj(repository) => repository.waiting().await,
 		}
 	}
 
 	pub async fn details(&self, commit: &OsStr) -> Result<Details, Failure> {
 		match self {
 			Self::Git(repository) => repository.details(commit).await,
+			Self::Jj(repository) => repository.details(commit).await,
 		}
 	}
 
@@ -120,6 +163,15 @@ impl Repository {
 	pub async fn changes_of(&self, commit: &OsStr, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
 		match self {
 			Self::Git(repository) => repository.changes_of(commit, paths).await,
+			Self::Jj(repository) => repository.changes_of(commit, paths).await,
+		}
+	}
+
+	/// what changed in one file of the status, where only git knows two sides of it
+	pub async fn changes_in(&self, file: &FileStatus, side: Side) -> Result<Vec<FileDiff>, Failure> {
+		match self {
+			Self::Git(repository) => repository.changes_in(file, side).await,
+			Self::Jj(repository) => repository.changes_in(file).await,
 		}
 	}
 
@@ -127,6 +179,7 @@ impl Repository {
 	pub async fn signatures(&self, commits: &[String]) -> Result<Vec<(String, Signature)>, Failure> {
 		match self {
 			Self::Git(repository) => repository.signatures(commits).await,
+			Self::Jj(repository) => repository.signatures(commits).await,
 		}
 	}
 
@@ -134,6 +187,7 @@ impl Repository {
 	pub async fn signed_by(&self, commit: &str) -> Result<SignedBy, Failure> {
 		match self {
 			Self::Git(repository) => repository.signed_by(commit).await,
+			Self::Jj(repository) => repository.signed_by(commit).await,
 		}
 	}
 
@@ -141,6 +195,7 @@ impl Repository {
 	pub async fn files_of(&self, commit: Option<&str>) -> Result<Vec<PathBuf>, Failure> {
 		match self {
 			Self::Git(repository) => repository.files_of(commit).await,
+			Self::Jj(repository) => repository.files_of(commit).await,
 		}
 	}
 
@@ -148,6 +203,7 @@ impl Repository {
 	pub async fn files_holding(&self, words: &Query, commit: Option<&str>) -> Result<Vec<PathBuf>, Failure> {
 		match self {
 			Self::Git(repository) => repository.files_holding(words, commit).await,
+			Self::Jj(repository) => repository.files_holding(words, commit).await,
 		}
 	}
 
@@ -155,6 +211,7 @@ impl Repository {
 	pub async fn file_content(&self, path: &Path, commit: Option<&str>) -> Result<Content, Failure> {
 		match self {
 			Self::Git(repository) => repository.file_content(path, commit).await,
+			Self::Jj(repository) => repository.file_content(path, commit).await,
 		}
 	}
 
@@ -162,34 +219,49 @@ impl Repository {
 	pub async fn converted(&self, path: &Path) -> Result<Vec<u8>, Failure> {
 		match self {
 			Self::Git(repository) => repository.converted(path).await,
+			Self::Jj(repository) => repository.converted(path).await,
 		}
 	}
 
 	/// one version of a file, byte for byte
 	pub async fn content(&self, version: &Version) -> Result<VersionContent, Failure> {
-		match self {
-			Self::Git(repository) => repository.content(version).await,
-		}
+		self.kept_by().content(version).await
 	}
 
 	/// the same, where a larger one is only measured
 	pub async fn content_up_to(&self, version: &Version, limit: usize) -> Result<VersionContent, Failure> {
-		match self {
-			Self::Git(repository) => repository.content_up_to(version, limit).await,
-		}
+		self.kept_by().content_up_to(version, limit).await
 	}
 
 	/// who last changed each line of a file, as it is in the working copy or as it was in a commit
 	pub async fn blame(&self, path: &Path, commit: Option<&OsStr>) -> Result<Blame, Failure> {
 		match self {
 			Self::Git(repository) => repository.blame(path, commit).await,
+			Self::Jj(repository) => repository.blame(path, commit).await,
 		}
 	}
 
 	/// opens files in the default text editor
 	pub async fn open_in_editor(&self, files: Vec<PathBuf>) -> Result<(), Failure> {
-		match self {
-			Self::Git(repository) => repository.open_in_editor(files).await,
+		self.kept_by().open_in_editor(files).await
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use {super::Repository, crate::sandbox::Sandbox};
+
+	#[test]
+	fn is_kept_in_test_workspace_that_was_added_is_kept_where_the_first_one_is() {
+		let sandbox = Sandbox::new();
+		let first = sandbox.jj_repository("first");
+		sandbox.jj(&first, &["workspace", "add", "../second"]);
+		let second = sandbox.root().join("second");
+		let [first, second] = [first, second].map(|folder| folder.canonicalize().expect("a folder"));
+		for folder in [&first, &second] {
+			let repository = Repository::from(sandbox.open_jj(folder));
+			assert_eq!(repository.folder(), folder);
+			assert_eq!((repository.is_kept_in(&first), repository.is_kept_in(&second)), (true, false));
 		}
 	}
 }

@@ -284,6 +284,18 @@ impl Repository {
 		self.read_diff(invocation, paths).await
 	}
 
+	/// what changed in one file of the status on one side
+	pub async fn changes_in(&self, file: &FileStatus, side: Side) -> Result<Vec<FileDiff>, Failure> {
+		match (file.state, side) {
+			(FileState::Untracked, _) => self.untracked_diff(&file.path).await.map(|file| vec![file]),
+			(_, Side::Staged) => {
+				let names = file.staged_names().map(PathBuf::as_path).collect::<Vec<_>>();
+				self.diff(Side::Staged, &names).await
+			}
+			(_, Side::Unstaged) => self.diff(Side::Unstaged, &[&file.path]).await,
+		}
+	}
+
 	/// runs a command that prints a diff and reads the files in it, where only the asked paths count
 	async fn read_diff(&self, invocation: Invocation, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
 		let output = Self::read(&self.runner, invocation, Warnings::AreBesideThePoint).await?;

@@ -570,8 +570,10 @@ impl MainWindow {
 						let draft = this.drafts.remove(&folder);
 						let working_copy = cx.new(|cx| WorkingCopy::new(session.clone(), view, closed, lines_unasked, window, cx));
 						if let Some(draft) = draft {
-							let commit_area = working_copy.read(cx).commit_area().clone();
-							commit_area.update(cx, |area, cx| area.take_over(draft, window, cx));
+							let commit_area = working_copy.read(cx).commit_area().cloned();
+							if let Some(commit_area) = commit_area {
+								commit_area.update(cx, |area, cx| area.take_over(draft, window, cx));
+							}
 						}
 						cx.subscribe(&working_copy, move |this, _, remember: &Remember, cx| this.remember(&folder, remember, cx))
 							.detach();
@@ -638,7 +640,7 @@ impl MainWindow {
 		for open in mem::take(&mut self.kept) {
 			// git can still be looking into one that goes, which hears of no change anymore once it is gone
 			let repository = &open.session.read(cx).repository;
-			repository.git().allow(self.settings.allowed.clone());
+			repository.allow(self.settings.allowed.clone());
 			match open.folder(cx) == folder {
 				true => self.keep_draft(&open, folder.clone(), cx),
 				false => self.kept.push(open),
@@ -649,8 +651,9 @@ impl MainWindow {
 
 	/// remembers what was typed for a commit until the repository is opened anew
 	fn keep_draft(&mut self, open: &Open, folder: PathBuf, cx: &App) {
-		let commit_area = open.working_copy.read(cx).commit_area().read(cx);
-		self.drafts.insert(folder, commit_area.unsent(cx));
+		if let Some(commit_area) = open.working_copy.read(cx).commit_area() {
+			self.drafts.insert(folder, commit_area.read(cx).unsent(cx));
+		}
 	}
 
 	/// brings a view of the repository on screen and gives it the keyboard
@@ -827,7 +830,7 @@ impl MainWindow {
 		let reopens = |open: &Open, cx: &App| {
 			let folder = open.folder(cx);
 			let repository = &open.session.read(cx).repository;
-			let is_linked = repository.git().git_directory().starts_with(from);
+			let is_linked = repository.is_kept_in(from);
 			arrived(&folder).or(is_linked.then_some(folder))
 		};
 		let open = self.ready();
@@ -983,8 +986,8 @@ impl MainWindow {
 	fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready()
 			&& self.section == Section::WorkingCopy
+			&& let Some(commit_area) = open.working_copy.read(cx).commit_area().cloned()
 		{
-			let commit_area = open.working_copy.read(cx).commit_area().clone();
 			commit_area.update(cx, |commit_area, cx| commit_area.commit(window, cx));
 		}
 	}
@@ -1018,8 +1021,9 @@ impl MainWindow {
 	}
 
 	fn focus_commit(&mut self, _: &FocusCommit, window: &mut Window, cx: &mut Context<Self>) {
-		if let Some(open) = self.ready() {
-			let commit_area = open.working_copy.read(cx).commit_area().clone();
+		if let Some(open) = self.ready()
+			&& let Some(commit_area) = open.working_copy.read(cx).commit_area().cloned()
+		{
 			self.show(Section::WorkingCopy, window, cx);
 			commit_area.update(cx, |commit_area, cx| commit_area.focus(window, cx));
 		}
@@ -1172,7 +1176,7 @@ impl MainWindow {
 			(Some(Loaded::Ready(open)), _) => open.session.update(cx, |session, cx| {
 				// the list of allowed signers can have been changed in a terminal
 				session.signatures.update(cx, Signatures::forget);
-				session.refresh(cx);
+				session.refresh_as_asked(cx);
 				session.ask_for_defaults(cx)
 			}),
 			(None, Some(repositories)) => repositories.update(cx, RepositoriesView::reload),
@@ -1380,7 +1384,7 @@ impl MainWindow {
 		let open = self.ready();
 		let is_typing = open.is_some_and(|open| {
 			let commit_area = open.working_copy.read(cx).commit_area();
-			commit_area.read(cx).has_focus(window, cx)
+			commit_area.is_some_and(|area| area.read(cx).has_focus(window, cx))
 		});
 		let undoable = self.undoable(cx).filter(|_| !is_typing);
 		let undo = format!("Undo {}", undoable.unwrap_or_default());
@@ -4708,7 +4712,7 @@ mod tests {
 
 		fn commit_area(&self, cx: &App) -> Entity<CommitArea> {
 			let open = self.open.as_ref().and_then(Loaded::ready).expect("open");
-			open.working_copy.read(cx).commit_area().clone()
+			open.working_copy.read(cx).commit_area().expect("an area").clone()
 		}
 
 		pub fn write(this: &Entity<Self>, message: &(String, String), cx: &mut VisualTestContext) {
@@ -5116,7 +5120,7 @@ mod tests {
 			MainWindow::carry_out(&view, &old, &new, cx);
 			let knows_the_new_place = |this: &MainWindow, cx: &App| {
 				let session = this.session().map(|session| session.read(cx));
-				session.is_some_and(|session| session.repository.git().git_directory().starts_with(&new))
+				session.is_some_and(|session| session.repository.is_kept_in(&new))
 			};
 			if !in_sight {
 				MainWindow::until(&view, cx, |this, _| this.kept.is_empty());
@@ -6006,7 +6010,7 @@ mod tests {
 		cx.simulate_input("x");
 		let subject = view.read_with(cx, |view, cx| {
 			let open = view.ready().expect("an open one");
-			let commit_area = open.working_copy.read(cx).commit_area().clone();
+			let commit_area = open.working_copy.read(cx).commit_area().expect("an area").clone();
 			commit_area.read(cx).typed(cx).0
 		});
 		assert_eq!(subject, "x");

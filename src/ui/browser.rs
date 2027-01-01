@@ -164,7 +164,7 @@ impl Render for BlameWindow {
 			.bg(theme.background)
 			.text_color(theme.foreground)
 			.on_action(|_: &CloseWindow, window, _| window.remove_window())
-			.on_action(cx.listener(|this, _: &Refresh, _, cx| this.session.update(cx, |session, cx| session.refresh(cx))))
+			.on_action(cx.listener(|this, _: &Refresh, _, cx| this.session.update(cx, Session::refresh_as_asked)))
 			.child(self.browser.clone())
 	}
 }

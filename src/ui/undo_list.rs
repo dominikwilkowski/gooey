@@ -185,12 +185,17 @@ impl UndoWindow {
 			self._reading = Task::ready(());
 			return;
 		};
+		// what is written down here are the actions of git alone
+		if self.tool(cx) != Tool::Git {
+			(self.past, self._reading) = (Some(Ok(Vec::new())), Task::ready(()));
+			return;
+		}
 		self._reading = cx.spawn(async move |this, cx| {
 			let mut known = None::<Option<SystemTime>>;
 			loop {
 				let repository = session.read_with(cx, |session, _| {
 					// what is running is written down already, and is no action to take back yet
-					(!session.is_busy() || known.is_none()).then(|| session.repository.git().clone())
+					(!session.is_busy() || known.is_none()).then(|| session.repository.git().cloned()).flatten()
 				});
 				let Ok(repository) = repository else {
 					// its window was closed
