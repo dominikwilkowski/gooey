@@ -1,5 +1,5 @@
 use {
-	super::{Commit, Failure, Field, Repository, Search, Unreadable, Waiting, Warnings},
+	super::{Commit, Edge, Failure, Field, Repository, Search, Unreadable, Waiting, Warnings},
 	crate::{
 		command::{Effect, Invocation},
 		query::Query,
@@ -60,11 +60,12 @@ impl Commit {
 		let parents = parents.split(|byte| *byte == b' ').filter(|parent| !parent.is_empty());
 		Some(Self {
 			hash: Field::hash(hash)?,
-			parents: parents.map(Field::hash).collect::<Option<_>>()?,
+			edges: parents.map(|parent| Field::hash(parent).map(Edge::Direct)).collect::<Option<_>>()?,
 			author: OsString::from_vec(author.to_vec()),
 			email: OsString::from_vec(email.to_vec()),
 			subject: OsString::from_vec(subject.to_vec()),
 			authored: Field::seconds(authored),
+			revision: None,
 		})
 	}
 }
@@ -325,11 +326,11 @@ impl Repository {
 			};
 			let ended = listed.len() < asked;
 			// more than two sides can't be merged again, and git lists every such merge instead
-			if changed.is_none() && listed.iter().any(|commit| commit.parents.len() > 2) {
+			if changed.is_none() && listed.iter().any(|commit| commit.edges.len() > 2) {
 				changed = Some(self.changed_by_merges(path, &checked_out).await?);
 			}
 			if let Some(changed) = &changed {
-				listed.retain(|commit| commit.parents.len() <= 2 || changed.contains(&commit.hash));
+				listed.retain(|commit| commit.edges.len() <= 2 || changed.contains(&commit.hash));
 			}
 			if ended || listed.len() >= wanted {
 				break listed;
@@ -1089,12 +1090,13 @@ mod tests {
 		let whole = smol::block_on(repository.history(0, 100)).expect("a history");
 		assert_eq!(whole.len(), 6);
 		for (position, commit) in whole.iter().enumerate() {
-			for parent in &commit.parents {
-				let of_parent = whole.iter().position(|other| other.hash == *parent).expect("the parent is listed");
+			for parent in &commit.edges {
+				let of_parent =
+					whole.iter().position(|other| parent.target() == Some(&other.hash)).expect("the parent is listed");
 				assert!(of_parent > position, "{:?} comes after its parent", commit.subject);
 			}
 		}
-		assert_eq!(whole.iter().filter(|commit| commit.parents.len() == 2).count(), 1);
+		assert_eq!(whole.iter().filter(|commit| commit.edges.len() == 2).count(), 1);
 		// read in parts, the list is the same and the graph goes on where it stopped
 		let parts = [(0, 2), (2, 3), (5, 100)]
 			.map(|(skip, count)| smol::block_on(repository.history(skip, count)).expect("a history"));
@@ -1118,11 +1120,12 @@ mod tests {
 		let commits = smol::block_on(sandbox.open(&folder).history(0, 10)).expect("a history");
 		let expected = Commit {
 			hash: sandbox.text(&folder, &["rev-parse", "HEAD"]),
-			parents: Vec::new(),
+			edges: Vec::new(),
 			author: OsString::from("Caf\u{e9} \u{1F980}"),
 			email: OsString::from("odd+name@example.invalid"),
 			subject: OsString::from(subject),
 			authored: Some(4_102_444_799),
+			revision: None,
 		};
 		assert_eq!(commits, [expected]);
 	}
@@ -1494,7 +1497,7 @@ mod tests {
 		sandbox.git(&folder, &["merge", "--quiet", "--no-edit", "first", "second"]);
 		sandbox.committed_as(&folder, "after");
 		let whole = smol::block_on(sandbox.open(&folder).history(0, 10)).expect("a history");
-		assert!(whole.iter().any(|commit| commit.parents.len() == 3));
+		assert!(whole.iter().any(|commit| commit.edges.len() == 3));
 		assert_eq!(sandbox.found(&folder, Search::File(PathBuf::from("file"))), ["first", "start"]);
 	}
 
@@ -1640,7 +1643,7 @@ mod tests {
 		let commits = smol::block_on(sandbox.open(&shallow).history(0, 10)).expect("a history");
 		assert_eq!(commits.len(), 2);
 		assert_eq!(commits[1].subject.len(), long.trim_end().len());
-		assert_eq!(commits[1].parents, [""; 0]);
+		assert_eq!(commits[1].edges, []);
 		assert_eq!(sandbox.found(&shallow, Search::File(PathBuf::from("file"))).len(), 1);
 	}
 
@@ -1712,7 +1715,7 @@ mod tests {
 	#[test]
 	fn parse_test_malformed_and_random_output_never_panics() {
 		let good = b"abc123\0def456 789abc\0Name\0mail@example.invalid\0subject\x001700000000\n";
-		assert_eq!(Commit::parse(good).map(|commits| commits[0].parents.len()), Some(2));
+		assert_eq!(Commit::parse(good).map(|commits| commits[0].edges.len()), Some(2));
 		let damaged: [&[u8]; 4] = [
 			b"abc123\0\0Name\0mail\x001700000000\n",
 			b"nothex\0\0Name\0mail\0subject\x001700000000\n",

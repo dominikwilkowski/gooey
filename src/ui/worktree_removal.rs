@@ -204,11 +204,12 @@ mod tests {
 			],
 			commits: vec![Commit {
 				hash: String::from("0123456789abcdef"),
-				parents: Vec::new(),
+				edges: Vec::new(),
 				author: OsString::new(),
 				email: OsString::new(),
 				subject: OsString::from("only here"),
 				authored: None,
+				revision: None,
 			}],
 			ignored: vec![PathBuf::from("target/")],
 			repositories: vec![PathBuf::from("vendor/lib/")],

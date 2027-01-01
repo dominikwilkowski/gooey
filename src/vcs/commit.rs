@@ -1,6 +1,9 @@
-use std::{
-	ffi::{OsStr, OsString},
-	path::PathBuf,
+use {
+	super::Revision,
+	std::{
+		ffi::{OsStr, OsString},
+		path::PathBuf,
+	},
 };
 
 /// what a search of the history looks for
@@ -30,17 +33,42 @@ impl Search {
 	}
 }
 
+/// where a line of the graph leads from a commit, in the words of the graph that jj draws
+/// git lists every parent, so there each one is direct
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edge {
+	/// to a parent that is in the list
+	Direct(String),
+	/// over commits that the list leaves out, to the next one that is in it
+	Indirect(String),
+	/// to commits that the list leaves out, with nothing in it that no other line leads to
+	Missing,
+}
+
+impl Edge {
+	/// the commit of the list that the line ends at
+	pub fn target(&self) -> Option<&str> {
+		match self {
+			Self::Direct(hash) | Self::Indirect(hash) => Some(hash),
+			Self::Missing => None,
+		}
+	}
+}
+
 /// one commit as the history list shows it
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Commit {
 	pub hash: String,
-	pub parents: Vec<String>,
+	/// one for each parent, and none where the list is the answer to a search of jj, which has no graph
+	pub edges: Vec<Edge>,
 	pub author: OsString,
 	pub email: OsString,
 	/// the first line of the message
 	pub subject: OsString,
 	/// when the author made the change, in seconds since 1970, and nothing when the commit holds no readable date
 	pub authored: Option<i64>,
+	/// boxed, because git has none and a list can hold many commits
+	pub revision: Option<Box<Revision>>,
 }
 
 impl Commit {

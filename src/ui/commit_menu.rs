@@ -147,11 +147,12 @@ mod tests {
 		fn odd() -> Commit {
 			Commit {
 				hash: "0123456789abcdef".repeat(4),
-				parents: Vec::new(),
+				edges: Vec::new(),
 				author: OsString::from("--author main"),
 				email: OsString::from("a b@example.org"),
 				subject: OsString::from("-rf HEAD~1 \u{201c}quoted\u{201d}"),
 				authored: Some(0),
+				revision: None,
 			}
 		}
 	}
@@ -299,7 +300,7 @@ mod tests {
 		let folder = sandbox.with_other_branch("merge");
 		sandbox.git(&folder, &["merge", "--quiet", "--no-ff", "--message=merge", "other"]);
 		let listed = smol::block_on(sandbox.open(&folder).history(0, 1)).expect("a list");
-		assert_eq!(listed[0].parents.len(), 2);
+		assert_eq!(listed[0].edges.len(), 2);
 		let start = sandbox.snapshot(&folder);
 		let ways = [CommitMenu::Revert, CommitMenu::CherryPick];
 		for (entry, commits) in ways.into_iter().flat_map(|way| [(way, true), (way, false)]) {

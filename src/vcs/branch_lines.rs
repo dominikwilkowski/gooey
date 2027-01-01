@@ -1,5 +1,5 @@
 use {
-	super::{Branch, Commit, Graph, GraphRow, Head, References, Segment},
+	super::{Branch, Commit, Graph, GraphRow, Head, References, Segment, Stroke},
 	std::{
 		cmp::Reverse,
 		collections::HashMap,
@@ -151,11 +151,11 @@ impl NamedGraph {
 		let subject = commit.subject.to_string_lossy();
 		let merged = Self::merged_names(&subject);
 		// a message that names more or fewer branches than were merged can't say which one is which
-		let merged = if merged.len() + 1 == commit.parents.len() { merged } else { Vec::new() };
+		let merged = if merged.len() + 1 == commit.edges.len() { merged } else { Vec::new() };
 		let (mut arriving, mut is_tip) = (Vec::new(), true);
 		let (mut names, mut parents) = (Vec::with_capacity(row.segments.len()), 0);
 		// the lines that arrive come before those that leave, and those stand in the order of the parents
-		for segment in &row.segments {
+		for (segment, stroke) in row.segments.iter().zip(&row.strokes) {
 			names.push(match *segment {
 				Segment::Through(lane) => self.lanes.get(lane).cloned().flatten(),
 				Segment::Into(lane) => {
@@ -170,12 +170,15 @@ impl NamedGraph {
 						parent => merged.get(parent - 1).map(|name| self.known.merged(name)),
 					};
 					parents += 1;
-					if self.lanes.len() <= lane {
-						self.lanes.resize(lane + 1, None);
+					// one that ends in this row leaves its lane to the next line
+					if *stroke != Stroke::Fading {
+						if self.lanes.len() <= lane {
+							self.lanes.resize(lane + 1, None);
+						}
+						// a line that is there already keeps the name that it has
+						let in_lane = &mut self.lanes[lane];
+						*in_lane = in_lane.take().or_else(|| name.clone());
 					}
-					// a line that is there already keeps the name that it has
-					let in_lane = &mut self.lanes[lane];
-					*in_lane = in_lane.take().or_else(|| name.clone());
 					name
 				}
 			});
@@ -216,7 +219,7 @@ impl NamedGraph {
 mod tests {
 	use {
 		super::NamedGraph,
-		crate::vcs::{Branch, Commit, Head, References, RemoteBranch, Segment, Tag, Upstream},
+		crate::vcs::{Branch, Commit, Edge, Head, References, RemoteBranch, Segment, Tag, Upstream},
 		std::ffi::OsString,
 	};
 
@@ -226,7 +229,7 @@ mod tests {
 			let rows = commits.iter().map(|(hash, parents, subject)| {
 				let commit = Commit {
 					hash: String::from(*hash),
-					parents: parents.iter().map(|parent| String::from(*parent)).collect(),
+					edges: parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
 					subject: OsString::from(subject),
 					..Commit::default()
 				};
@@ -279,6 +282,22 @@ mod tests {
 		// without a remote nobody says which one is the default, but it still is the main one
 		let references = References::standing(&[("topic", "t"), ("main", "m")]);
 		assert_eq!(NamedGraph::of(Some(&references), None).below(commits), ["topic", "main", "main", "main"]);
+	}
+
+	#[test]
+	fn row_test_gap_is_no_end_of_a_branch_and_a_line_out_of_the_list_leaves_no_name_behind() {
+		let references = References::standing(&[("main", "m"), ("side", "s")]);
+		let mut graph = NamedGraph::of(Some(&references), None);
+		let to = |hash: &str| Edge::Indirect(String::from(hash));
+		let mut names = |hash: &str, edges: Vec<Edge>| {
+			let named = graph.row(&Commit { hash: String::from(hash), edges, ..Commit::default() });
+			let names = named.names.iter().map(|name| name.as_ref().map_or(String::from("?"), |name| name.to_string()));
+			names.collect::<Vec<_>>()
+		};
+		assert_eq!(names("m", vec![to("a")]), ["main"]);
+		assert_eq!(names("s", vec![Edge::Missing]), ["main", "side"]);
+		assert_eq!(names("other", vec![to("a")]), ["main", "?"]);
+		assert_eq!(names("a", vec![Edge::Missing]), ["main", "?", "main"]);
 	}
 
 	#[test]

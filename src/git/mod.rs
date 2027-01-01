@@ -89,10 +89,10 @@ use {
 	crate::{
 		command::{Effect, Invocation, Redacted, Runner},
 		vcs::{
-			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, Failure,
-			Field, FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, PartialError, Person, Place, References,
-			RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take, Unreadable, Upstream, Version, VersionContent,
-			Waiting,
+			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, Edge,
+			Failure, Field, FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, PartialError, Person, Place,
+			References, RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take, Unreadable, Upstream, Version,
+			VersionContent, Waiting,
 		},
 	},
 	history::Starts,

@@ -6,6 +6,7 @@ mod activities;
 pub mod command;
 pub mod git;
 pub mod github;
+pub mod jj;
 pub mod query;
 pub mod repository;
 #[cfg(test)]

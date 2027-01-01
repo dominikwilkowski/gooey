@@ -609,7 +609,7 @@ mod tests {
 		super::{FetchFrom, Overwrite, Place, PullFrom, PushTo},
 		crate::{
 			command::{Effect, Invocation, InvocationError},
-			git::{Action, Done, Failure, FileState, Hooks, NewBranch, Repository, Upstream},
+			git::{Action, Done, Edge, Failure, FileState, Hooks, NewBranch, Repository, Upstream},
 			sandbox::Sandbox,
 		},
 		smol::{Timer, future},
@@ -2922,8 +2922,8 @@ mod tests {
 		let shown = sandbox.to_confirm(&folder);
 		let replaced = shown.replaces.into_iter();
 		assert_eq!(
-			replaced.map(|commit| (commit.hash, commit.parents)).collect::<Vec<_>>(),
-			[(newer, vec![older.clone()]), (older, vec![first])]
+			replaced.map(|commit| (commit.hash, commit.edges)).collect::<Vec<_>>(),
+			[(newer, vec![Edge::Direct(older.clone())]), (older, vec![Edge::Direct(first)])]
 		);
 	}
 

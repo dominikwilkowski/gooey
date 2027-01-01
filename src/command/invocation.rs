@@ -452,19 +452,24 @@ impl Invocation {
 		self
 	}
 
-	/// a path from the top of the repository in the language that jj reads its paths in, where a bare name with a
-	/// bracket or a bar in it would stand for other files
+	/// a text as jj reads it in its languages for paths, for revisions and for templates, where a bare one with a
+	/// bracket or a bar in it would mean something else
+	pub(crate) fn quoted(text: &str) -> String {
+		let mut quoted = String::from("\"");
+		for sign in text.chars() {
+			if matches!(sign, '"' | '\\') {
+				quoted.push('\\');
+			}
+			quoted.push(sign);
+		}
+		quoted.push('"');
+		quoted
+	}
+
+	/// a path from the top of the repository, whatever it is named
 	/// a name that is no text is in no repository of jj, so it is none that this has to find
 	fn fileset(path: &OsStr) -> String {
-		let mut fileset = String::from("root:\"");
-		for sign in path.to_string_lossy().chars() {
-			match sign {
-				'"' | '\\' => fileset.extend(['\\', sign]),
-				sign => fileset.push(sign),
-			}
-		}
-		fileset.push('"');
-		fileset
+		format!("root:{}", Self::quoted(&path.to_string_lossy()))
 	}
 
 	pub fn input(mut self, input: Vec<u8>) -> Self {

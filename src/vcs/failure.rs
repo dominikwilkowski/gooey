@@ -21,6 +21,8 @@ pub enum Unreadable {
 	Config,
 	Index,
 	History,
+	/// the commits that jj lists
+	Log,
 	Commit,
 	Blame,
 	Files,
@@ -52,6 +54,12 @@ pub enum Failure {
 	FileUnreadable(ErrorKind),
 	/// the repository of this folder keeps its files in another place, so names on screen would belong to other files
 	WorkingTreeElsewhere,
+	/// this folder is in a repository of jj, and no jj was found
+	NoJj(PathBuf),
+	/// the jj that was found or chosen is none that the app can use
+	Jj(BinaryError),
+	/// the repository of jj with this folder has no `.git` in it, so git can't be asked about its commits
+	NotColocated(PathBuf),
 	/// the repository's own config names programs for git to run, and nobody has allowed them yet
 	NamesPrograms(Allowed),
 	/// a name that git would have taken for an option
@@ -542,6 +550,9 @@ impl Display for Failure {
 			Self::Unreadable(Unreadable::History) => {
 				formatter.write_str("Couldn't read Git's list of commits")
 			}
+			Self::Unreadable(Unreadable::Log) => {
+				formatter.write_str("Couldn't read jj's list of commits")
+			}
 			Self::Unreadable(Unreadable::Index) => {
 				formatter.write_str("Couldn't read Git's list of staged files")
 			}
@@ -919,6 +930,13 @@ impl Display for Failure {
 			),
 			Self::WorkingTreeElsewhere => formatter.write_str(
 				"This repository is set up to keep its files in a different folder, which Gooey doesn't open",
+			),
+			Self::NoJj(_) => formatter.write_str(
+				"This repository uses jj, and jj isn't installed. Install it with brew install jj, or choose one in Preferences",
+			),
+			Self::Jj(error) => error.fmt(formatter),
+			Self::NotColocated(_) => formatter.write_str(
+				"This jj repository isn't colocated with Git, which Gooey needs. Run jj git colocation enable in it to change that",
 			),
 			Self::NamesPrograms(_) => formatter.write_str(
 				"This repository's Git settings name programs for Git to run, and you haven't allowed them yet",

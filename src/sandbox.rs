@@ -173,6 +173,21 @@ impl Sandbox {
 		folder
 	}
 
+	/// writes a file named like a commit of jj and makes that commit
+	pub fn jj_commit(&self, folder: &Path, message: &str) {
+		fs::write(folder.join(format!("{message}.txt")), message).expect("the file is written");
+		let commit = Invocation::jj(Effect::Writes, folder, &["commit"]).option("--message", message);
+		assert!(self.run(commit).succeeded());
+	}
+
+	/// the one commit that a revset stands for
+	pub fn jj_id(&self, folder: &Path, revset: &str) -> String {
+		let asked = Invocation::jj(Effect::Reads, folder, &["log", "--no-graph", "--template=commit_id"]);
+		let id = String::from_utf8(self.run(asked.option("--revisions", revset)).output).expect("an id");
+		assert_eq!(id.len(), 40, "{revset}");
+		id
+	}
+
 	/// writes a file and commits everything, for tests that need history
 	pub fn commit(&self, folder: &Path, file: &str, content: &str) {
 		fs::write(folder.join(file), content).expect("the file is written");

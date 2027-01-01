@@ -184,7 +184,7 @@ mod tests {
 
 	impl Sandbox {
 		/// a program in a folder of its own, which is made if it is not there
-		fn program_at(&self, place: &str, script: &str) -> PathBuf {
+		pub(crate) fn program_at(&self, place: &str, script: &str) -> PathBuf {
 			let program = self.root().join(place);
 			fs::create_dir_all(program.parent().expect("a folder")).expect("folders");
 			fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("written");
@@ -196,7 +196,7 @@ mod tests {
 			smol::block_on(self.runner().release_of(Tool::Git, program))
 		}
 
-		fn runner_with_search_path(&self, path: &str) -> Runner {
+		pub(crate) fn runner_with_search_path(&self, path: &str) -> Runner {
 			let log = ActivityLog::open(&self.root().join("log")).expect("the log opens");
 			Runner::confined(PathBuf::from("git"), log, self.root(), OsString::from(path))
 		}

@@ -10,6 +10,7 @@ mod graph;
 mod partial;
 mod references;
 mod repository;
+mod revision;
 mod signature;
 mod status;
 mod tool;
@@ -18,15 +19,16 @@ pub(crate) use field::Field;
 pub use {
 	blame::{Blame, BlamedCommit, BlamedLine},
 	branch_lines::{BranchLine, NamedGraph, NamedRow},
-	commit::{Commit, Search, Waiting},
+	commit::{Commit, Edge, Search, Waiting},
 	content::{Content, Version, VersionContent, Versions},
 	details::{Details, Person},
 	diff::{Body, FileDiff, Hunk, Line, LineKind},
 	failure::{Failure, Unreadable},
-	graph::{Graph, GraphRow, Segment},
+	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},
 	references::{Branch, Mapping, Place, References, RemoteBranch, Tag},
 	repository::Repository,
+	revision::Revision,
 	signature::{Signature, SignedBy},
 	status::{Change, Conflict, FileState, FileStatus, Head, Status, Upstream},
 	tool::Tool,

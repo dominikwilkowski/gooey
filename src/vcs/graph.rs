@@ -1,4 +1,4 @@
-use super::Commit;
+use super::{Commit, Edge};
 
 /// one piece of line in a row of the commit graph, where lanes are counted from the left
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,39 +11,64 @@ pub enum Segment {
 	Out(usize),
 }
 
+/// how a piece of line is drawn
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stroke {
+	Whole,
+	/// it leads over commits that the list leaves out
+	Dashed,
+	/// it leads out of the list and ends in this row
+	Fading,
+}
+
+impl From<&Edge> for Stroke {
+	fn from(edge: &Edge) -> Self {
+		match edge {
+			Edge::Direct(_) => Self::Whole,
+			Edge::Indirect(_) => Self::Dashed,
+			Edge::Missing => Self::Fading,
+		}
+	}
+}
+
 /// what is drawn next to one commit of the list
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphRow {
 	/// the lane the dot of the commit sits in
 	pub lane: usize,
 	pub segments: Vec<Segment>,
+	/// one for each segment
+	pub strokes: Vec<Stroke>,
 }
 
 /// the lanes of a commit graph while it is drawn from the newest commit down, one row per commit
 /// it takes the commits as git lists them, children before parents, and can go on where a page of the list ended
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
-	/// for every lane the commit its line is on the way to, and nothing where the lane is free
-	lanes: Vec<Option<String>>,
+	/// for every lane the line in it, which is on the way to a commit, and nothing where the lane is free
+	lanes: Vec<Option<Edge>>,
 }
 
 impl Graph {
 	pub fn row(&mut self, commit: &Commit) -> GraphRow {
 		// a commit sits where the first line arrives that leads to it, or in the first free lane when it is a tip
 		let lane = self.lane_to(&commit.hash).unwrap_or_else(|| self.free_lane());
-		let mut segments = Vec::new();
-		for (index, waits_for) in self.lanes.iter_mut().enumerate() {
-			match waits_for {
-				Some(hash) if *hash == commit.hash => {
-					segments.push(Segment::Into(index));
-					*waits_for = None;
-				}
-				Some(_) => segments.push(Segment::Through(index)),
-				None => {}
+		let (mut segments, mut strokes) = (Vec::new(), Vec::new());
+		for (index, line) in self.lanes.iter_mut().enumerate() {
+			let Some(edge) = line else {
+				continue;
+			};
+			strokes.push(Stroke::from(&*edge));
+			if edge.target() == Some(&commit.hash) {
+				segments.push(Segment::Into(index));
+				*line = None;
+			} else {
+				segments.push(Segment::Through(index));
 			}
 		}
-		for (number, parent) in commit.parents.iter().enumerate() {
-			let to = match (number, self.lane_to(parent)) {
+		for (number, edge) in commit.edges.iter().enumerate() {
+			let known = edge.target().and_then(|parent| self.lane_to(parent));
+			let to = match (number, known) {
 				// the first parent goes straight down, which keeps a branch in its lane, also when another line
 				// already leads to that parent: the two meet where the parent sits
 				(0, _) => lane,
@@ -51,18 +76,27 @@ impl Graph {
 				(_, Some(known)) => known,
 				(_, None) => self.free_lane(),
 			};
-			self.lanes[to] = Some(parent.clone());
+			let line = &mut self.lanes[to];
+			// of two that share a line one can leave commits out, and the line is whole for the other one
+			if !matches!(line, Some(Edge::Direct(_))) {
+				*line = Some(edge.clone());
+			}
 			segments.push(Segment::Out(to));
+			strokes.push(Stroke::from(edge));
+		}
+		// what leads out of the list takes a lane in this row only
+		for line in &mut self.lanes {
+			line.take_if(|edge| edge.target().is_none());
 		}
 		while self.lanes.last().is_some_and(Option::is_none) {
 			self.lanes.pop();
 		}
-		GraphRow { lane, segments }
+		GraphRow { lane, segments, strokes }
 	}
 
 	/// the leftmost lane whose line leads to a commit
 	fn lane_to(&self, hash: &str) -> Option<usize> {
-		self.lanes.iter().position(|lane| lane.as_deref() == Some(hash))
+		self.lanes.iter().position(|lane| lane.as_ref().and_then(Edge::target) == Some(hash))
 	}
 
 	/// the leftmost lane that no line is in, which is a new one when all are taken
@@ -78,8 +112,11 @@ impl Graph {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Graph, GraphRow, Segment},
-		crate::{sandbox::Random, vcs::Commit},
+		super::{Graph, GraphRow, Segment, Stroke},
+		crate::{
+			sandbox::Random,
+			vcs::{Commit, Edge},
+		},
 		std::collections::BTreeSet,
 	};
 
@@ -87,7 +124,7 @@ mod tests {
 		fn linked(hash: &str, parents: &[&str]) -> Self {
 			Self {
 				hash: String::from(hash),
-				parents: parents.iter().map(|parent| String::from(*parent)).collect(),
+				edges: parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
 				..Self::default()
 			}
 		}
@@ -98,9 +135,26 @@ mod tests {
 			let mut graph = Self::default();
 			commits.iter().map(|commit| graph.row(commit)).collect()
 		}
+
+		fn with_gaps(commits: &[(&str, &[Edge])]) -> Vec<GraphRow> {
+			let commits = commits.iter().map(|(hash, edges)| Commit {
+				hash: String::from(*hash),
+				edges: edges.to_vec(),
+				..Commit::default()
+			});
+			let mut graph = Graph::default();
+			let rows = commits.map(|commit| graph.row(&commit)).collect();
+			assert_eq!(graph, Graph::default(), "a line runs out of the end");
+			rows
+		}
 	}
 
 	impl GraphRow {
+		/// a row without a gap, which is every one of git
+		fn whole(lane: usize, segments: &[Segment]) -> Self {
+			Self { lane, segments: segments.to_vec(), strokes: vec![Stroke::Whole; segments.len()] }
+		}
+
 		/// the lanes that have a line at the top edge of the row, and those that have one at its bottom edge
 		fn edges(&self) -> (BTreeSet<usize>, BTreeSet<usize>) {
 			let (mut top, mut bottom) = (BTreeSet::new(), BTreeSet::new());
@@ -122,9 +176,9 @@ mod tests {
 	fn row_test_straight_history_stays_in_one_lane() {
 		let commits = [Commit::linked("c", &["b"]), Commit::linked("b", &["a"]), Commit::linked("a", &[])];
 		let rows = Graph::rows(&commits);
-		assert_eq!(rows[0], GraphRow { lane: 0, segments: vec![Segment::Out(0)] });
-		assert_eq!(rows[1], GraphRow { lane: 0, segments: vec![Segment::Into(0), Segment::Out(0)] });
-		assert_eq!(rows[2], GraphRow { lane: 0, segments: vec![Segment::Into(0)] });
+		assert_eq!(rows[0], GraphRow::whole(0, &[Segment::Out(0)]));
+		assert_eq!(rows[1], GraphRow::whole(0, &[Segment::Into(0), Segment::Out(0)]));
+		assert_eq!(rows[2], GraphRow::whole(0, &[Segment::Into(0)]));
 	}
 
 	#[test]
@@ -137,11 +191,11 @@ mod tests {
 			Commit::linked("f", &[]),
 		];
 		let rows = Graph::rows(&commits);
-		assert_eq!(rows[0], GraphRow { lane: 0, segments: vec![Segment::Out(0), Segment::Out(1)] });
+		assert_eq!(rows[0], GraphRow::whole(0, &[Segment::Out(0), Segment::Out(1)]));
 		// the side commit sits in the second lane while the main line passes it by
-		assert_eq!(rows[1], GraphRow { lane: 1, segments: vec![Segment::Through(0), Segment::Into(1), Segment::Out(1)] });
-		assert_eq!(rows[2], GraphRow { lane: 0, segments: vec![Segment::Into(0), Segment::Through(1), Segment::Out(0)] });
-		assert_eq!(rows[3], GraphRow { lane: 0, segments: vec![Segment::Into(0), Segment::Into(1)] });
+		assert_eq!(rows[1], GraphRow::whole(1, &[Segment::Through(0), Segment::Into(1), Segment::Out(1)]));
+		assert_eq!(rows[2], GraphRow::whole(0, &[Segment::Into(0), Segment::Through(1), Segment::Out(0)]));
+		assert_eq!(rows[3], GraphRow::whole(0, &[Segment::Into(0), Segment::Into(1)]));
 	}
 
 	#[test]
@@ -150,8 +204,64 @@ mod tests {
 		let commits =
 			[Commit::linked("tip", &["shared"]), Commit::linked("other", &["missing"]), Commit::linked("shared", &[])];
 		let rows = Graph::rows(&commits);
-		assert_eq!(rows[1], GraphRow { lane: 1, segments: vec![Segment::Through(0), Segment::Out(1)] });
-		assert_eq!(rows[2], GraphRow { lane: 0, segments: vec![Segment::Into(0), Segment::Through(1)] });
+		assert_eq!(rows[1], GraphRow::whole(1, &[Segment::Through(0), Segment::Out(1)]));
+		assert_eq!(rows[2], GraphRow::whole(0, &[Segment::Into(0), Segment::Through(1)]));
+	}
+
+	#[test]
+	fn row_test_line_over_elided_commits_goes_on_to_the_next_listed_one() {
+		let to = |hash: &str| Edge::Indirect(String::from(hash));
+		let rows = Graph::with_gaps(&[("top", &[to("end")]), ("beside", &[to("end")]), ("end", &[])]);
+		let dashed = |lane: usize, segments: &[Segment]| GraphRow {
+			strokes: vec![Stroke::Dashed; segments.len()],
+			..GraphRow::whole(lane, segments)
+		};
+		assert_eq!(rows[0], dashed(0, &[Segment::Out(0)]));
+		assert_eq!(rows[1], dashed(1, &[Segment::Through(0), Segment::Out(1)]));
+		// two lines over the same gap meet at its end
+		assert_eq!(rows[2], dashed(0, &[Segment::Into(0), Segment::Into(1)]));
+	}
+
+	#[test]
+	fn row_test_line_to_nothing_listed_ends_and_frees_its_lane() {
+		let direct = |hash: &str| Edge::Direct(String::from(hash));
+		let rows = Graph::with_gaps(&[
+			("merge", &[direct("a"), Edge::Missing, direct("b")]),
+			("other", &[Edge::Missing]),
+			("b", &[Edge::Missing]),
+			("a", &[]),
+		]);
+		// the lane is taken in its own row, or the next parent would be drawn into it
+		assert_eq!(rows[0].segments, [Segment::Out(0), Segment::Out(1), Segment::Out(2)]);
+		assert_eq!(rows[0].strokes, [Stroke::Whole, Stroke::Fading, Stroke::Whole]);
+		assert_eq!(rows[1].lane, 1);
+		assert_eq!(rows[1].segments, [Segment::Through(0), Segment::Through(2), Segment::Out(1)]);
+		assert_eq!(rows[2].strokes, [Stroke::Whole, Stroke::Whole, Stroke::Fading]);
+		assert_eq!(rows[3], GraphRow::whole(0, &[Segment::Into(0)]));
+	}
+
+	#[test]
+	fn row_test_line_that_is_whole_for_one_of_two_is_drawn_whole() {
+		let (direct, indirect) = (Edge::Direct(String::from("s")), Edge::Indirect(String::from("s")));
+		let main = Edge::Direct(String::from("m"));
+		for (first, second) in [(&direct, &indirect), (&indirect, &direct)] {
+			let rows = Graph::with_gaps(&[
+				("top", &[main.clone(), first.clone()]),
+				("m", &[main.clone(), second.clone()][1..]),
+				("s", &[]),
+			]);
+			assert_eq!(rows[0].strokes, [Stroke::Whole, Stroke::from(first)]);
+			assert_eq!(rows[2].strokes.len(), 2);
+			let merged = Graph::with_gaps(&[
+				("top", &[main.clone(), first.clone()]),
+				("beside", &[main.clone(), second.clone()]),
+				("m", &[]),
+				("s", &[]),
+			]);
+			// the one of the second commit joins the line of the first one
+			assert_eq!(merged[1].segments[2..], [Segment::Out(2), Segment::Out(1)]);
+			assert_eq!(merged[3], GraphRow::whole(1, &[Segment::Into(1)]));
+		}
 	}
 
 	#[test]
@@ -165,8 +275,8 @@ mod tests {
 				let wanted = if older == 0 { 0 } else { random.next() as usize % 4 };
 				let parents = (0..wanted).map(|_| number + 1 + random.next() as usize % older);
 				let parents = parents.collect::<BTreeSet<_>>();
-				let parents = parents.iter().map(|parent| parent.to_string()).collect::<Vec<_>>();
-				Commit { hash: number.to_string(), parents, ..Commit::default() }
+				let edges = parents.iter().map(|parent| Edge::Direct(parent.to_string())).collect();
+				Commit { hash: number.to_string(), edges, ..Commit::default() }
 			});
 			let commits = commits.collect::<Vec<_>>();
 			let rows = Graph::rows(&commits);
@@ -177,7 +287,7 @@ mod tests {
 				assert_eq!(top, above, "{commits:?}");
 				let out = row.segments.iter().filter(|segment| matches!(segment, Segment::Out(_))).count();
 				// several parents can never share a line, or one of them would be lost
-				assert_eq!(out, commit.parents.len(), "{commits:?}");
+				assert_eq!(out, commit.edges.len(), "{commits:?}");
 				above = bottom;
 			}
 			assert_eq!(above, BTreeSet::new(), "a line runs out of the end of a complete history: {commits:?}");

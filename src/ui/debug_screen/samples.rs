@@ -139,6 +139,9 @@ impl Samples {
 			Failure::TooLargeToShow => [Failure::TooLargeToShow],
 			Failure::FileUnreadable(_) => [Failure::FileUnreadable(ErrorKind::PermissionDenied)],
 			Failure::WorkingTreeElsewhere => [Failure::WorkingTreeElsewhere],
+			Failure::NoJj(_) => [Failure::NoJj(Self::path("/Users/somebody/project"))],
+			Failure::Jj(_) => [Failure::Jj(BinaryError::NoVersion(Tool::Jj))],
+			Failure::NotColocated(_) => [Failure::NotColocated(Self::path("/Users/somebody/project"))],
 			Failure::NamesPrograms(_) => [Failure::NamesPrograms(Self::allowed())],
 			Failure::Invocation(_) => [Failure::Invocation(InvocationError::OperandLooksLikeOption)],
 			Failure::Journal(_) => [

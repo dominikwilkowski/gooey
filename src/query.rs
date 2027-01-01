@@ -53,7 +53,8 @@ impl Word {
 		let mut pattern = String::new();
 		for sign in text {
 			// a sign that is no letter means only itself behind a backslash, whichever it is
-			if sign.is_ascii() && !sign.is_ascii_alphanumeric() {
+			// but jj takes these two for the ends of a word there, and nobody takes them for anything without one
+			if sign.is_ascii() && !sign.is_ascii_alphanumeric() && !matches!(sign, '<' | '>') {
 				pattern.push('\\');
 			}
 			pattern.push(sign);
@@ -297,25 +298,25 @@ impl Query {
 		(found.collect(), is_similar)
 	}
 
-	/// the words as git looks for them, and the option that says how: as they are where each one has only one spelling,
-	/// none may have a typo and git would not misread it, and else as patterns, which never see a sign of a word as
-	/// anything but itself
-	pub fn for_git(&self, forgives: bool) -> (&'static str, Vec<String>) {
+	/// the words as git and jj look for them, and whether they are patterns: they are as they were typed where each one
+	/// has only one spelling, none may have a typo and git would not misread it, and a pattern never sees a sign of a
+	/// word as anything but itself
+	pub fn texts(&self, forgives: bool) -> (Vec<String>, bool) {
 		let is_plain = self.words.iter().all(|word| {
 			let [composed, decomposed] = word.spellings();
 			// git takes two dashes for the end of its options, and quotes a plain text up to a `\E` in it
 			composed == decomposed && word.typed != "--" && !word.typed.contains("\\E")
 		});
 		match self.is_secret || is_plain && !forgives {
-			true => {
-				let words = self.words().map(String::from);
-				("--fixed-strings", words.collect())
-			}
-			false => {
-				let patterns = self.words.iter().map(|word| word.pattern(forgives));
-				("--perl-regexp", patterns.collect())
-			}
+			true => (self.words().map(String::from).collect(), false),
+			false => (self.words.iter().map(|word| word.pattern(forgives)).collect(), true),
 		}
+	}
+
+	/// the same with the option that tells git how to read them
+	pub fn for_git(&self, forgives: bool) -> (&'static str, Vec<String>) {
+		let (texts, are_patterns) = self.texts(forgives);
+		(if are_patterns { "--perl-regexp" } else { "--fixed-strings" }, texts)
 	}
 
 	/// one pattern for a line that has all of the words

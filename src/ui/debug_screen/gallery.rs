@@ -22,7 +22,7 @@ use {
 			sideways::Sideways,
 			sticky::StickyHeading,
 		},
-		vcs::{Branch, Change, Commit, Conflict, FileState, NamedGraph, References, Waiting},
+		vcs::{Branch, Change, Commit, Conflict, Edge, FileState, NamedGraph, References, Waiting},
 	},
 	gpui::{
 		App, AppContext, AssetSource, Context, Div, Entity, Hsla, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -421,7 +421,8 @@ impl Render for Drawings {
 			("c", &["d"], ""),
 			("g", &["d"], ""),
 			("d", &["h"], ""),
-			("h", &[], ""),
+			("h", &["i"], ""),
+			("i", &[], ""),
 		];
 		let main = Branch { name: "main".into(), commit: "a".into(), upstream: None, follows: None, is_head: true };
 		let references = References { branches: vec![main], ..References::default() };
@@ -429,7 +430,11 @@ impl Render for Drawings {
 		let graph = commits.map(|(hash, parents, subject)| {
 			let commit = Commit {
 				hash: String::from(hash),
-				parents: parents.iter().copied().map(String::from).collect(),
+				edges: match hash {
+					"h" => vec![Edge::Indirect(String::from("i"))],
+					"i" => vec![Edge::Missing],
+					_ => parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
+				},
 				subject: subject.into(),
 				..Default::default()
 			};
@@ -443,7 +448,7 @@ impl Render for Drawings {
 				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
 			)
 			.child(
-				DebugWindow::section("The Graph", "Hold the pointer over a line for the name of its branch.", cx)
+				DebugWindow::section("The Graph", "Hold the pointer over a line for the name of its branch. The list leaves commits out where a line is dashed or ends.", cx)
 					.child(v_flex().children(graph)),
 			)
 			.child(
