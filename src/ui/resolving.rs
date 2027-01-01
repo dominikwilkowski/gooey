@@ -9,7 +9,7 @@ use {
 	},
 	crate::{
 		git::{Action, Conflicted, GitError, Half, NoLines, Repository, Sides, Solution},
-		vcs::{FileState, VersionContent},
+		vcs::{self, FileState, VersionContent},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, ImageFormat, IntoElement, ParentElement, Pixels, Render, RenderImage, Styled,
@@ -108,7 +108,7 @@ impl Resolving {
 	}
 
 	fn read(&self, path: PathBuf, cx: &mut Context<Self>) -> Task<()> {
-		let read = Found::read(self.session.read(cx).repository.clone(), path.clone());
+		let read = Found::read(self.session.read(cx).repository.git().clone(), path.clone());
 		cx.spawn(async move |this, cx| {
 			let found = cx.background_spawn(read).await;
 			// the window may have closed while git was asked
@@ -151,7 +151,7 @@ impl Resolving {
 
 	/// shows the lines first, because who wrote them takes git longer
 	fn lines(&self, file: Conflicted, view: ConflictView, cx: &mut Context<Self>) -> Shown {
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).repository.git().clone();
 		let view = cx.new(|_| view);
 		let resolves = cx.subscribe(&view, |this, _, solution: &Solution, cx| {
 			this.begin(Action::Resolve(Box::new(solution.clone())), cx);
@@ -196,7 +196,7 @@ impl Resolving {
 
 	/// the file of a side, where it is an image, which only the name says of an svg
 	async fn picture(
-		repository: &Repository,
+		repository: &vcs::Repository,
 		file: &Sides,
 		half: Half,
 		is_named: bool,
@@ -409,9 +409,10 @@ mod tests {
 			let repository = sandbox.open(&folder);
 			let sides = smol::block_on(repository.sides(Path::new("logo")));
 			let sides = sides.expect("an answer").expect("both sides");
+			let pictured = repository.into();
 			for (half, expected) in [(Half::Here, (height, width)), (Half::There, (width, height))] {
 				let renderer = SvgRenderer::new(Arc::new(()));
-				let picture = Resolving::picture(&repository, &sides, half, false, renderer);
+				let picture = Resolving::picture(&pictured, &sides, half, false, renderer);
 				let size = smol::block_on(picture).expect(kind).size(0);
 				let size = (size.width.0.to_string(), size.height.0.to_string());
 				let expected = (String::from(expected.0), String::from(expected.1));

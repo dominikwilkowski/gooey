@@ -2,11 +2,12 @@ use {
 	super::OpenPicked,
 	crate::{
 		command::Runner,
-		git::Repository,
+		git,
 		github::{Account, Found, GitHub, HostedOrder, HostedRepository, Kept, Owner, Read, Unanswered},
 		query::Query,
 		settings::SettingsFile,
 		ui::{avatars::Avatars, gh_warning::GhWarning, history::History},
+		vcs::Repository,
 	},
 	gpui::{
 		AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollStrategy, Subscription, Task,
@@ -203,7 +204,7 @@ impl Hosted {
 		Self {
 			// what is asked shows in the list itself, or as a line of its own where the list is there already
 			github: GitHub::new(Arc::new(runner.told_elsewhere())),
-			pictures: Repository::new(folder.to_path_buf(), runner),
+			pictures: git::Repository::new(folder.to_path_buf(), runner).into(),
 			file,
 			order: settings.newest().hosted_order,
 			settings,

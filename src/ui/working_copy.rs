@@ -376,7 +376,7 @@ impl WorkingCopy {
 			(self.tracked, self._listing) = (Vec::new(), None);
 			return;
 		}
-		let repository = session.repository.clone();
+		let repository = session.repository.git().clone();
 		self._listing = Some(cx.spawn(async move |this, cx| {
 			let read = async move {
 				let mut tracked = repository.tracked().await?;
@@ -449,9 +449,9 @@ impl WorkingCopy {
 			(true, true) => wanted_side,
 			(false, _) => Side::Unstaged,
 		};
-		let repository = self.session.read(cx).repository.clone();
-		let (images_from, renderer) = (repository.clone(), cx.svg_renderer());
-		let colors_from = repository.clone();
+		let images_from = self.session.read(cx).repository.clone();
+		let (repository, renderer) = (images_from.git().clone(), cx.svg_renderer());
+		let colors_from = images_from.clone();
 		let shown = Shown::of(&file);
 		let untracked = shown.untracked;
 		let on_disk = (side == Side::Unstaged).then(|| file.path.clone());

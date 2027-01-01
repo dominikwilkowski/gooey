@@ -11,9 +11,9 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::{GitError, Repository},
+		git::GitError,
 		query::Query,
-		vcs::{Commit, Head, NamedGraph, NamedRow, References, Search, Waiting},
+		vcs::{Commit, Head, NamedGraph, NamedRow, References, Repository, Search, Waiting},
 	},
 	gpui::{
 		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
@@ -1115,7 +1115,7 @@ mod tests {
 	impl Scope {
 		/// the first part of what a scope lists in a repository of a sandbox
 		fn first(&self, sandbox: &Sandbox, folder: &Path) -> Vec<Commit> {
-			smol::block_on(self.part(&sandbox.open(folder), 0, Pages::SIZE)).expect("the list is readable")
+			smol::block_on(self.part(&sandbox.open(folder).into(), 0, Pages::SIZE)).expect("the list is readable")
 		}
 	}
 
@@ -1842,7 +1842,7 @@ mod tests {
 		let capitals = newest.hash[..10].to_ascii_uppercase();
 		assert_eq!(Scope::of(Kind::Hash, &capitals).first(&sandbox, &folder), slice::from_ref(newest));
 		// there is no second part
-		let again = smol::block_on(Scope::Commit(newest.hash.clone()).part(&sandbox.open(&folder), 1, Pages::SIZE));
+		let again = smol::block_on(Scope::Commit(newest.hash.clone()).part(&sandbox.open(&folder).into(), 1, Pages::SIZE));
 		assert_eq!(again.expect("readable"), []);
 		// a branch that is named like digits of the other commit is not that commit
 		let digits = String::from(&oldest.hash[..6]);
@@ -1955,7 +1955,7 @@ mod tests {
 		for content in ["1\n", "2\n", "3\n", "4\n"] {
 			sandbox.commit(&folder, "file", content);
 		}
-		let repository = sandbox.open(&folder);
+		let repository = sandbox.open(&folder).into();
 		let part = |skip: usize| {
 			let part = smol::block_on(Scope::Everything.part(&repository, skip, 2));
 			let commits = part.expect("readable").into_iter();

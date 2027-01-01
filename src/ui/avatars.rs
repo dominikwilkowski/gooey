@@ -1,6 +1,6 @@
 use {
 	super::{message_images::MessageImages, session::Session},
-	crate::git::Repository,
+	crate::vcs::Repository,
 	gpui::{
 		App, Entity, Global, IntoElement, ParentElement, Pixels, RenderImage, Styled, div, img, prelude::*, relative,
 	},
@@ -77,8 +77,8 @@ impl Avatars {
 		}
 		let (asking, renderer) = (repository.clone(), cx.svg_renderer());
 		let asked = address.clone();
-		let image = cx.background_spawn(repository.until_stopped(async move {
-			let bytes = asking.avatar(&asked).await?;
+		let image = cx.background_spawn(repository.runner().until_stopped(async move {
+			let bytes = asking.runner().avatar(asking.folder(), &asked).await?;
 			let left = AtomicU64::new(Self::PIXELS);
 			let format = MessageImages::format(&bytes)?;
 			MessageImages::decode(&asking, format, bytes, renderer, &left).await

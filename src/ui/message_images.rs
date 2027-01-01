@@ -1,6 +1,6 @@
 use {
 	super::{image_heading::ImageHeading, message_view::MessageView, off::Off},
-	crate::git::Repository,
+	crate::vcs::Repository,
 	gpui::{
 		App, Context, Entity, Image, ImageCacheError, ImageFormat, ImageSource, IntoElement, ParentElement, Pixels, Render,
 		RenderImage, SharedString, SharedUri, SvgRenderer, Task, WeakEntity, Window, div, prelude::*, px,
@@ -251,9 +251,9 @@ impl MessageImages {
 			let (repository, address) = (self.repository.clone(), address.clone());
 			let (renderer, slots) = (cx.svg_renderer(), Arc::clone(&slots));
 			let left = Arc::clone(&left);
-			let image = cx.background_spawn(self.repository.until_stopped(async move {
+			let image = cx.background_spawn(self.repository.runner().until_stopped(async move {
 				let _slot = slots.acquire().await;
-				let bytes = repository.download(&address).await.ok()?;
+				let bytes = repository.runner().download(repository.folder(), &address).await.ok()?;
 				let format = Self::format(&bytes)?;
 				Self::decode(&repository, format, bytes, renderer, &left).await
 			}));
@@ -329,7 +329,7 @@ impl MessageImages {
 	) -> Result<(Arc<Image>, Arc<RenderImage>), Undrawn> {
 		let image = match image.format() {
 			ImageFormat::Svg => {
-				let png = repository.draw(image.bytes()).await;
+				let png = repository.runner().draw(repository.folder(), image.bytes()).await;
 				Image::from_bytes(ImageFormat::Png, png.ok_or(Undrawn::Damaged)?)
 			}
 			_ => image,
@@ -631,7 +631,7 @@ exit $result"#,
 			app: &mut TestAppContext,
 		) -> (Entity<MessageImages>, VisualTestContext) {
 			app.update(gpui_component::init);
-			let repository = sandbox.open(sandbox.root());
+			let repository = sandbox.open(sandbox.root()).into();
 			let message = SharedString::from(MessageView::with_its_lines(message));
 			let (pane, cx) =
 				app.add_window_view(|_, cx| Self { images: cx.new(|_| MessageImages::new(repository)), message, width });
@@ -691,7 +691,7 @@ exit $result"#,
 		}
 
 		fn drawn(sandbox: &Sandbox, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-			let repository = sandbox.open(sandbox.root());
+			let repository = sandbox.open(sandbox.root()).into();
 			let format = Self::format(&bytes)?;
 			let renderer = SvgRenderer::new(Arc::new(()));
 			let left = AtomicU64::new(Self::MOST_PIXELS);

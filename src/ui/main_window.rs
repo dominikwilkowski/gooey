@@ -638,7 +638,7 @@ impl MainWindow {
 		for open in mem::take(&mut self.kept) {
 			// git can still be looking into one that goes, which hears of no change anymore once it is gone
 			let repository = &open.session.read(cx).repository;
-			repository.allow(self.settings.allowed.clone());
+			repository.git().allow(self.settings.allowed.clone());
 			match open.folder(cx) == folder {
 				true => self.keep_draft(&open, folder.clone(), cx),
 				false => self.kept.push(open),
@@ -827,7 +827,7 @@ impl MainWindow {
 		let reopens = |open: &Open, cx: &App| {
 			let folder = open.folder(cx);
 			let repository = &open.session.read(cx).repository;
-			let is_linked = repository.git_directory().starts_with(from);
+			let is_linked = repository.git().git_directory().starts_with(from);
 			arrived(&folder).or(is_linked.then_some(folder))
 		};
 		let open = self.ready();
@@ -5112,7 +5112,7 @@ mod tests {
 			MainWindow::carry_out(&view, &old, &new, cx);
 			let knows_the_new_place = |this: &MainWindow, cx: &App| {
 				let session = this.session().map(|session| session.read(cx));
-				session.is_some_and(|session| session.repository.git_directory().starts_with(&new))
+				session.is_some_and(|session| session.repository.git().git_directory().starts_with(&new))
 			};
 			if !in_sight {
 				MainWindow::until(&view, cx, |this, _| this.kept.is_empty());

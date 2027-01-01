@@ -17,7 +17,7 @@ use {
 			Repository, Resolved, Stopped, Undoable,
 		},
 		settings::{Settings, SettingsFile},
-		vcs::{FileStatus, References, Status},
+		vcs::{self, FileStatus, References, Status},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -237,9 +237,9 @@ struct Running {
 
 /// one open repository and what git last said about it, shared by every view of that repository
 pub struct Session {
-	pub repository: Repository,
+	pub repository: vcs::Repository,
 	/// the same one, for what shows of a commit
-	pub details: Repository,
+	pub details: vcs::Repository,
 	pub status: Loaded<Status>,
 	pub references: Loaded<References>,
 	/// under which name the next commit is made
@@ -340,11 +340,12 @@ impl Session {
 	/// a check out that runs for longer than this covers the content
 	const COVERS: Duration = Duration::from_millis(500);
 
-	pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
+	pub fn new(repository: impl Into<vcs::Repository>, cx: &mut Context<Self>) -> Self {
+		let repository = repository.into();
 		let (waiting, asked) = channel::unbounded();
 		let (stop, stopped) = channel::bounded(1);
 		// each change has its own line
-		Self::work(repository.told_elsewhere(), asked, stopped, cx);
+		Self::work(repository.git().told_elsewhere(), asked, stopped, cx);
 		let details = repository.for_details();
 		let mut session = Self {
 			signatures: Signatures::new(details.clone(), cx),
@@ -385,7 +386,7 @@ impl Session {
 	}
 
 	fn take_permissions(&mut self, cx: &mut Context<Self>) {
-		self.repository.allow(Settings::current(cx).allowed);
+		self.repository.git().allow(Settings::current(cx).allowed);
 	}
 
 	/// runs the changes one after the other, in the order they were asked for, away from the window
@@ -571,7 +572,7 @@ impl Session {
 		let (Some(remotes), None) = (remotes, &self.asking) else {
 			return;
 		};
-		let repository = self.repository.told_elsewhere();
+		let repository = self.repository.git().told_elsewhere();
 		let asking = cx.spawn(async move |this, cx| {
 			// it gives way to a change of mine, which must not depend on how busy the window is
 			let asking = smol::spawn(async move { repository.ask_for_defaults(&remotes).await });
@@ -727,7 +728,7 @@ impl Session {
 		Looking: Future<Output = Result<Found, GitError>> + Send + 'static,
 	{
 		// the repository can have been closed behind a menu or a dialog, and then nothing is left to act on
-		let Ok(repository) = this.read_with(cx, |session, _| session.repository.clone()) else {
+		let Ok(repository) = this.read_with(cx, |session, _| session.repository.git().clone()) else {
 			return Task::ready(Ok(()));
 		};
 		let this = this.clone();
@@ -1150,7 +1151,7 @@ impl Session {
 		let began = Instant::now();
 		self.missed_some = false;
 		self.refreshing = Some(cx.spawn(async move |this, cx| {
-			let read = cx.background_spawn(async move { repository.reading().await }).await;
+			let read = cx.background_spawn(async move { repository.git().reading().await }).await;
 			// the window may have closed while git was running, and then nobody needs the answer
 			this
 				.update(cx, |this, cx| {

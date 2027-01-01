@@ -288,7 +288,7 @@ impl Related {
 			return;
 		}
 		self.is_reading = true;
-		let repository = session.repository.clone();
+		let repository = session.repository.git().clone();
 		let reading = cx.background_spawn(async move {
 			let open = repository.folder();
 			let (trees, submodules) = future::zip(repository.several_worktrees(), repository.named_submodules()).await;

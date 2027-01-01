@@ -469,7 +469,7 @@ impl Changeset {
 				}
 				Ok::<_, GitError>(content)
 			};
-			let content = cx.background_spawn(details.until_stopped(read)).await.unwrap_or(Err(GitError::Stopped));
+			let content = cx.background_spawn(details.runner().until_stopped(read)).await.unwrap_or(Err(GitError::Stopped));
 			// the view may be gone by the time git answers
 			this
 				.update(cx, |this, cx| {
@@ -2840,7 +2840,7 @@ mod tests {
 		view.update(&mut cx, |view, cx| view.toggle_all(cx));
 		Changeset::images(&view, &mut cx);
 		// as it is read while others hold all of the room
-		let repository = sandbox.open(&folder);
+		let repository = sandbox.open(&folder).into();
 		view.update(&mut cx, |view, cx| {
 			let shown = view.shown.as_mut().expect("a commit");
 			let files = &shown.content.ready().expect("its files").files;

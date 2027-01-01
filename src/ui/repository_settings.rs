@@ -43,7 +43,7 @@ impl RepositorySettings {
 	}
 
 	fn read(&mut self, cx: &mut Context<Self>) {
-		let signing = self.session.read(cx).repository.signing();
+		let signing = self.session.read(cx).repository.git().signing();
 		self.reading = Some(cx.spawn(async move |this, cx| {
 			SigningKeys::read(signing, &this, |this| &mut this.keys, cx).await;
 		}));
@@ -190,7 +190,7 @@ impl RepositorySettings {
 	/// the programs that i allowed for this repository, and the way back to the question about them
 	fn programs(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
 		let session = self.session.read(cx);
-		let allowed = session.repository.allowed_here();
+		let allowed = session.repository.git().allowed_here();
 		if allowed.is_empty() {
 			return None;
 		}

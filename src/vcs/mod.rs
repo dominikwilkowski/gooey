@@ -8,6 +8,7 @@ mod field;
 mod graph;
 mod partial;
 mod references;
+mod repository;
 mod signature;
 mod status;
 
@@ -22,6 +23,7 @@ pub use {
 	graph::{Graph, GraphRow, Segment},
 	partial::{Applied, LineId, PartialError, Take},
 	references::{Branch, Mapping, Place, References, RemoteBranch, Tag},
+	repository::Repository,
 	signature::{Signature, SignedBy},
 	status::{Change, Conflict, FileState, FileStatus, Head, Status, Upstream},
 };

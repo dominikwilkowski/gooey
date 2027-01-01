@@ -16,8 +16,8 @@ use {
 		syntax::{Shades, Shading},
 	},
 	crate::{
-		git::{GitError, Repository},
-		vcs::{Blame, BlamedCommit, Body, Commit, Content, FileDiff},
+		git::GitError,
+		vcs::{Blame, BlamedCommit, Body, Commit, Content, FileDiff, Repository},
 	},
 	gpui::{
 		AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
@@ -1024,7 +1024,7 @@ mod tests {
 		/// what a file shows in one line of text
 		fn said(repository: &Repository, name: &str, commit: Option<&str>, cx: &mut TestAppContext) -> String {
 			let renderer = cx.update(|cx| cx.svg_renderer());
-			match smol::block_on(Self::of(repository, Path::new(name), commit, renderer)).expect("readable") {
+			match smol::block_on(Self::of(&repository.clone().into(), Path::new(name), commit, renderer)).expect("readable") {
 				Self::Lines { texts, .. } => format!("lines: {}", texts.join("|")),
 				Self::Image(image) => {
 					let size = image.size(0);

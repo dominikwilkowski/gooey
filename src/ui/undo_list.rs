@@ -183,7 +183,7 @@ impl UndoWindow {
 			loop {
 				let repository = session.read_with(cx, |session, _| {
 					// what is running is written down already, and is no action to take back yet
-					(!session.is_busy() || known.is_none()).then(|| session.repository.clone())
+					(!session.is_busy() || known.is_none()).then(|| session.repository.git().clone())
 				});
 				let Ok(repository) = repository else {
 					// its window was closed

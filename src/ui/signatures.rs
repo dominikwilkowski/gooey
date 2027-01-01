@@ -1,8 +1,8 @@
 use {
 	super::{open_menu::OpenMenu, own_settings::OwnSettingsChanged},
 	crate::{
-		git::{GitError, Repository},
-		vcs::Signature,
+		git::GitError,
+		vcs::{Repository, Signature},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, Hsla, IntoElement, ParentElement, Role, SharedString, Styled, Task, div,
@@ -98,7 +98,7 @@ impl Signatures {
 		}
 		let (repository, asked) = (self.repository.clone(), self.wanted.clone());
 		Some(cx.background_spawn(async move {
-			let checked = repository.until_stopped(repository.signatures(&asked)).await;
+			let checked = repository.runner().until_stopped(repository.signatures(&asked)).await;
 			(asked, checked)
 		}))
 	}
@@ -155,7 +155,8 @@ impl Signatures {
 		}
 		let (repository, commit) = (self.repository.clone(), String::from(commit));
 		let asked = commit.clone();
-		let signed = cx.background_spawn(async move { repository.until_stopped(repository.signed_by(&asked)).await });
+		let signed =
+			cx.background_spawn(async move { repository.runner().until_stopped(repository.signed_by(&asked)).await });
 		let answered = commit.clone();
 		let asking = cx.spawn(async move |this, cx| {
 			let Some(signed) = signed.await else {

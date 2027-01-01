@@ -333,7 +333,7 @@ mod tests {
 			app.update(gpui_component::init);
 			let message = SharedString::from(MessageView::with_its_lines(message));
 			let sandbox = Sandbox::new();
-			let repository = sandbox.open(sandbox.root());
+			let repository = sandbox.open(sandbox.root()).into();
 			let (_, cx) = app.add_window_view(|window, cx| {
 				let images = cx.new(|_| MessageImages::new(repository));
 				// which is what lets text be selected

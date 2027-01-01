@@ -205,7 +205,7 @@ impl Stashes {
 
 	/// reads the list again, while the old one stays on screen
 	fn read(&mut self, cx: &mut Context<Self>) {
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).repository.git().clone();
 		self.reading = Some(cx.spawn(async move |this, cx| {
 			let read = async move { repository.stashes().await };
 			let stashes = cx.background_spawn(read).await;

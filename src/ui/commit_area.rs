@@ -209,7 +209,7 @@ impl CommitArea {
 		let (title, body) = (subject.clone(), description.clone());
 		let highlight = cx.new(|cx| MessageHighlight::new(title, body, cx));
 		let focus = cx.focus_handle();
-		let repository = session.read(cx).repository.clone();
+		let repository = session.read(cx).repository.git().clone();
 		let (found, restored) = channel::bounded(1);
 		let from = repository.clone();
 		let writing = cx.background_spawn(async move {
@@ -417,7 +417,7 @@ impl CommitArea {
 	/// a disk that refuses it changes nothing for the fields, which still hold it, and the next write tries again
 	fn keep(&mut self, cx: &App) {
 		let (now, is_restored) = (self.draft(cx), self.is_restored);
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).repository.git().clone();
 		let before = mem::replace(&mut self.writing, Task::ready(Default::default()));
 		self.writing = cx.background_spawn(async move {
 			// in turn, or a message that is in a commit by now could be written after it was removed
@@ -438,7 +438,7 @@ impl CommitArea {
 	fn keep_the_last(&mut self, cx: &App) -> Task<(String, String)> {
 		self.keep(cx);
 		let last = mem::replace(&mut self.writing, Task::ready(Default::default()));
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).repository.git().clone();
 		let mine = (repository.folder().to_path_buf(), self.draft(cx));
 		let committed = cx.try_global::<Committed>();
 		if committed.is_some_and(|committed| committed.0.contains(&mine)) {
@@ -475,7 +475,7 @@ impl CommitArea {
 				return;
 			};
 			let is_over = Committed::hear(&sent, &session, finished, cx) && is_draft;
-			let repository = session.read(cx).repository.clone();
+			let repository = session.read(cx).repository.git().clone();
 			let write = async move {
 				let kept = last.await;
 				if is_over {
@@ -708,7 +708,7 @@ impl CommitArea {
 
 	/// asks git for the last commit, away from the window
 	fn read_last(&self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-		let repository = self.session.read(cx).repository.clone();
+		let repository = self.session.read(cx).repository.git().clone();
 		cx.spawn_in(window, async move |this, cx| {
 			let read = async move { repository.last_commit().await };
 			let last = cx.background_spawn(read).await;

@@ -5,10 +5,7 @@ use {
 		diff_row::DiffRow,
 		syntax::{Shades, Shading},
 	},
-	crate::{
-		git::Repository,
-		vcs::{Body, FileDiff, LineKind, Version, VersionContent},
-	},
+	crate::vcs::{Body, FileDiff, LineKind, Repository, Version, VersionContent},
 	gpui::{Context, HighlightStyle, SharedString, StyledText, Task, combine_highlights},
 	gpui_component::Theme,
 	std::{
@@ -324,7 +321,7 @@ mod tests {
 			let file = DiffedFile::of(&diff, None).expect("a file of code");
 			// what stands on the disk by now is not what the diff shows
 			fs::write(folder.join(name), "\"").expect("written");
-			let shading = smol::block_on(Self::read(&file, &rows, &repository));
+			let shading = smol::block_on(Self::read(&file, &rows, &repository.into()));
 			shading.into_iter().flatten().for_each(|batch| rows.color(batch));
 			rows
 		}

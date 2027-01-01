@@ -87,9 +87,7 @@ pub use {
 
 use {
 	crate::{
-		command::{
-			BinaryError, DownloadError, Effect, Invocation, InvocationError, LogError, Outcome, Redacted, RunError, Runner,
-		},
+		command::{BinaryError, Effect, Invocation, InvocationError, LogError, Outcome, Redacted, RunError, Runner},
 		undo::{Entry, JournalError},
 		vcs::{
 			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, Field,
@@ -1155,11 +1153,6 @@ impl Repository {
 		Signing::new(self.runner.clone(), self.folder.clone())
 	}
 
-	/// what stands at an address of the web that a commit names
-	pub async fn download(&self, address: &str) -> Result<Vec<u8>, DownloadError> {
-		self.runner.download(&self.folder, address).await
-	}
-
 	/// what runs the commands of this repository, for a question that goes to another program than git
 	pub fn runner(&self) -> &Arc<Runner> {
 		&self.runner
@@ -1173,24 +1166,6 @@ impl Repository {
 	/// the same repository, for what shows of one of its commits, which counts as one thing wherever it comes from
 	pub(crate) fn for_details(&self) -> Self {
 		Self { runner: Arc::new(self.runner.for_details(&self.folder)), ..self.clone() }
-	}
-
-	/// does something for the details of a commit, with no answer where i call them off
-	pub(crate) fn until_stopped<Working: Future>(
-		&self,
-		working: Working,
-	) -> impl Future<Output = Option<Working::Output>> + use<Working> {
-		self.runner.until_stopped(working)
-	}
-
-	/// the picture that stands at an address, and nothing where there is none or it can't be had now
-	pub async fn avatar(&self, address: &str) -> Option<Vec<u8>> {
-		self.runner.avatar(&self.folder, address).await
-	}
-
-	/// an svg of a stranger as a png, and nothing where it can't be drawn
-	pub async fn draw(&self, svg: &[u8]) -> Option<Vec<u8>> {
-		self.runner.draw(&self.folder, svg).await
 	}
 
 	pub async fn status(&self) -> Result<Status, GitError> {

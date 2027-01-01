@@ -7,8 +7,8 @@ use {
 		open_menu::ContextMenu,
 	},
 	crate::{
-		git::{GitError, Repository},
-		vcs::{Body, FileDiff, Version, VersionContent, Versions},
+		git::GitError,
+		vcs::{Body, FileDiff, Repository, Version, VersionContent, Versions},
 	},
 	gpui::{
 		AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Image, ImageFormat, ParentElement, Pixels, RenderImage,
@@ -377,7 +377,7 @@ mod tests {
 	impl ImageChange {
 		fn seen(&self, sandbox: &Sandbox, folder: &Path) -> Option<ChangedImage> {
 			let renderer = SvgRenderer::new(Arc::new(()));
-			let repository = sandbox.open(folder);
+			let repository = sandbox.open(folder).into();
 			smol::block_on(self.read(&repository, renderer, Self::MOST_PIXELS))
 		}
 
@@ -539,7 +539,7 @@ mod tests {
 		let change = ImageChange::of(&diff, Some(Path::new("a.png"))).expect("an image");
 		for (left, pixels) in [(300, 300), (299, 100), (99, 0)] {
 			let renderer = SvgRenderer::new(Arc::new(()));
-			let image = smol::block_on(change.read(&repository, renderer, left));
+			let image = smol::block_on(change.read(&repository.clone().into(), renderer, left));
 			assert_eq!(image.expect("an image").pixels(), pixels, "{left}");
 		}
 	}
@@ -872,7 +872,7 @@ mod tests {
 		let change = ImageChange::of(&diff, Some(path)).expect("an image");
 		let read = |room| {
 			let renderer = SvgRenderer::new(Arc::new(()));
-			let image = smol::block_on(change.read(&repository, renderer, room));
+			let image = smol::block_on(change.read(&repository.clone().into(), renderer, room));
 			image.expect("an image")
 		};
 		let waiting = read(199);
@@ -904,7 +904,7 @@ mod tests {
 			let diff = Sandbox::shown(&repository, DiffSide::Unstaged, "a.gif");
 			let change = ImageChange::of(&diff, Some(Path::new("a.gif"))).expect("an image");
 			let renderer = SvgRenderer::new(Arc::new(()));
-			let image = smol::block_on(change.read(&repository, renderer, 3)).expect("an image");
+			let image = smol::block_on(change.read(&repository.clone().into(), renderer, 3)).expect("an image");
 			assert_eq!(image.pixels(), taken, "{name}: {:?}", image.words());
 			// a version without room that would fit at once is read again and again for as long as it is in sight
 			assert!(!image.would_fit(3 - taken), "{name}: {:?}", image.words());

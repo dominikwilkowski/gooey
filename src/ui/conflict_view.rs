@@ -1927,7 +1927,7 @@ mod tests {
 	fn render_test_pictures_hide_no_warning_that_edits_are_replaced() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.committed("pictures", &[("file", b"a")]);
-		let repository = sandbox.open(&folder);
+		let repository = sandbox.open(&folder).into();
 		let picture = ImageHeading::made(&sandbox, "png", "300", "500");
 		let renderer = SvgRenderer::new(Arc::new(()));
 		let picture = smol::block_on(MessageImages::alone(&repository, picture, renderer));
