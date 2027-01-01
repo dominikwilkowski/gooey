@@ -1,12 +1,13 @@
 use {
 	super::Gooey,
+	crate::vcs::Tool,
 	gpui::{App, Hsla, SharedString, Styled, rgb, white},
 	gpui_component::{ActiveTheme, Theme, tooltip::Tooltip},
 	std::rc::Rc,
 };
 
 /// the surfaces of the dark look, all in one soft tint of blue and purple and each a step lighter than the one before,
-/// and the pink of the app, which is for main buttons, tick boxes and radios and for nothing else
+/// and the color of the tool, which is for main buttons, tick boxes and radios and for nothing else
 pub struct Palette;
 
 impl Palette {
@@ -35,15 +36,19 @@ impl Palette {
 	/// it is deeper in the light look, and lighter in the dark one, where a deep pink looks dull
 	const PINK_IN_LIGHT: [u32; 3] = [0xeb1480, 0xd60d72, 0xc20865];
 	const PINK_IN_DARK: [u32; 3] = [0xff3d97, 0xf02a86, 0xdb1f77];
+	/// the blue of jj, in the same three states, which fits white words in both looks
+	const BLUE: [u32; 3] = [0x0186c3, 0x017ab2, 0x016f9f];
 
 	/// sets the colors of both looks, which the theme reads anew at every change between them
-	pub fn apply(theme: &mut Theme) {
+	pub fn apply(theme: &mut Theme, tool: Tool) {
+		let (light, dark) = match tool {
+			Tool::Git => (Self::PINK_IN_LIGHT, Self::PINK_IN_DARK),
+			Tool::Jj => (Self::BLUE, Self::BLUE),
+		};
 		let hex = |color: u32| Some(SharedString::from(format!("#{color:06x}")));
-		for (look, [pink, hovered, pressed]) in
-			[(&mut theme.light_theme, Self::PINK_IN_LIGHT), (&mut theme.dark_theme, Self::PINK_IN_DARK)]
-		{
+		for (look, [color, hovered, pressed]) in [(&mut theme.light_theme, light), (&mut theme.dark_theme, dark)] {
 			let colors = &mut Rc::make_mut(look).colors;
-			colors.primary = hex(pink);
+			colors.primary = hex(color);
 			colors.primary_hover = hex(hovered);
 			colors.primary_active = hex(pressed);
 			colors.primary_foreground = hex(0xffffff);
@@ -311,6 +316,14 @@ mod tests {
 					assert!(apart >= 7., "{mode:?}: {apart}");
 				}
 			});
+		}
+	}
+
+	#[test]
+	fn apply_test_white_words_can_be_read_on_the_blue_of_jj() {
+		for blue in Palette::BLUE {
+			let apart = Gooey::contrast(white(), rgb(blue).into());
+			assert!(apart >= 4., "{blue:06x}: {apart}");
 		}
 	}
 

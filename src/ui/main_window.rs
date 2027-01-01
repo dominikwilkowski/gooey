@@ -48,7 +48,7 @@ use {
 		git::{Action, Allowed, FetchFrom, PullFrom, Repository},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
-		vcs::{Failure, Status},
+		vcs::{Failure, Status, Tool},
 	},
 	branches::{BranchList, Line},
 	gpui::{
@@ -1295,6 +1295,11 @@ impl MainWindow {
 			.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 			// taller than any other field, with its words as large as the names in the sidebar
 			.child(search.min_h(px(25.5)).text_size(cx.theme().font_size))
+	}
+
+	/// what the open repository is worked on with, and git for the list of repositories, as for the app itself
+	pub fn tool(&self, cx: &App) -> Tool {
+		self.session().map_or_else(Tool::default, |session| session.read(cx).repository.tool())
 	}
 
 	/// the repository that is open here

@@ -1,6 +1,7 @@
 use {
 	super::{
-		Blame, Commit, Content, Details, Failure, FileDiff, Search, Signature, SignedBy, Version, VersionContent, Waiting,
+		Blame, Commit, Content, Details, Failure, FileDiff, Search, Signature, SignedBy, Tool, Version, VersionContent,
+		Waiting,
 	},
 	crate::{command::Runner, git, query::Query},
 	smol::channel::Sender,
@@ -27,6 +28,12 @@ impl From<git::Repository> for Repository {
 }
 
 impl Repository {
+	pub fn tool(&self) -> Tool {
+		match self {
+			Self::Git(_) => Tool::Git,
+		}
+	}
+
 	/// for what only git can answer
 	pub fn git(&self) -> &git::Repository {
 		match self {

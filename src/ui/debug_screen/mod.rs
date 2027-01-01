@@ -11,6 +11,7 @@ pub use home::Home;
 
 use {
 	super::{CloseWindow, Gooey, gh_warning::GhWarning, main_window::MainWindow, session::Session},
+	crate::vcs::Tool,
 	changes::ChangesPage,
 	events::Events,
 	gallery::{Controls, Drawings, Fields, Lists, Looks, Parts},
@@ -230,7 +231,8 @@ impl DebugWindow {
 			..WindowOptions::default()
 		};
 		let gooey = gooey.clone();
-		Gooey::open_window(options, cx, move |window, cx| cx.new(|cx| Self::new(gooey, window, cx))).detach();
+		Gooey::open_window(options, |_, _| Tool::Git, cx, move |window, cx| cx.new(|cx| Self::new(gooey, window, cx)))
+			.detach();
 	}
 
 	fn new(gooey: Gooey, window: &mut Window, cx: &mut Context<Self>) -> Self {

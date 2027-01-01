@@ -12,6 +12,7 @@ mod references;
 mod repository;
 mod signature;
 mod status;
+mod tool;
 
 pub(crate) use field::Field;
 pub use {
@@ -28,4 +29,5 @@ pub use {
 	repository::Repository,
 	signature::{Signature, SignedBy},
 	status::{Change, Conflict, FileState, FileStatus, Head, Status, Upstream},
+	tool::Tool,
 };

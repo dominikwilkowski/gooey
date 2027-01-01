@@ -7,7 +7,7 @@ use {
 	crate::{
 		git::Signing,
 		settings::{Settings, SettingsError, UndoKept},
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	gpui::{
 		AnyView, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, IntoElement, ParentElement, Render,
@@ -139,11 +139,16 @@ impl Preferences {
 		};
 		let gooey = gooey.clone();
 		// if it can't open there is nothing to say it in, and nothing is lost
-		Gooey::open_window(options, cx, move |window, cx| {
-			let preferences = Self::new(gooey, window, cx);
-			Self::show(&preferences, place, window, cx);
-			preferences
-		})
+		Gooey::open_window(
+			options,
+			|_, _| Tool::Git,
+			cx,
+			move |window, cx| {
+				let preferences = Self::new(gooey, window, cx);
+				Self::show(&preferences, place, window, cx);
+				preferences
+			},
+		)
 		.detach();
 	}
 

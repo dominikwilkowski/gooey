@@ -12,6 +12,7 @@ use {
 		command::{ActivityLog, Entry, Filter, LogError, Runner, Standing},
 		query::Query,
 		settings::{SettingsError, SettingsFile, Ticks},
+		vcs::Tool,
 	},
 	gpui::{
 		AnyElement, App, AppContext, BorrowAppContext, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle,
@@ -276,9 +277,12 @@ impl ActivityWindow {
 		};
 		let gooey = gooey.clone();
 		// if it can't open there is nothing to say it in, and nothing is lost
-		Gooey::open_window(options, cx, move |window, cx| {
-			cx.new(|cx| Self::new(gooey.runner, gooey.settings_file, window, cx))
-		})
+		Gooey::open_window(
+			options,
+			|_, _| Tool::Git,
+			cx,
+			move |window, cx| cx.new(|cx| Self::new(gooey.runner, gooey.settings_file, window, cx)),
+		)
 		.detach();
 	}
 

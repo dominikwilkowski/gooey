@@ -1,5 +1,6 @@
 use {
 	super::{CloseWindow, Gooey, assets::Assets},
+	crate::vcs::Tool,
 	gpui::{
 		App, AppContext, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
 		Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
@@ -27,13 +28,18 @@ impl AboutWindow {
 			..WindowOptions::default()
 		};
 		// if it can't open there is nothing to say it in, and nothing is lost
-		Gooey::open_window(options, cx, |window, cx| {
-			cx.new(|cx| {
-				let focus = cx.focus_handle();
-				focus.focus(window, cx);
-				Self { focus }
-			})
-		})
+		Gooey::open_window(
+			options,
+			|_, _| Tool::Git,
+			cx,
+			|window, cx| {
+				cx.new(|cx| {
+					let focus = cx.focus_handle();
+					focus.focus(window, cx);
+					Self { focus }
+				})
+			},
+		)
 		.detach();
 	}
 }

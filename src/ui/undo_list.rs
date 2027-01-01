@@ -14,7 +14,7 @@ use {
 		git::{Action, Back, Done, Past},
 		settings::{Settings, SettingsFile},
 		undo::Journal,
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	gpui::{
 		AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Global, IntoElement,
@@ -109,7 +109,7 @@ impl UndoWindow {
 			..WindowOptions::default()
 		};
 		// if it can't open there is nothing to say it in, and nothing is lost
-		Gooey::open_window(options, cx, |window, cx| cx.new(|cx| Self::new(window, cx))).detach();
+		Gooey::open_window(options, Self::tool, cx, |window, cx| cx.new(|cx| Self::new(window, cx))).detach();
 	}
 
 	pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -142,6 +142,12 @@ impl UndoWindow {
 		};
 		undo.follow(window, cx);
 		undo
+	}
+
+	/// what the repository is worked on with whose actions show
+	fn tool(&self, cx: &App) -> Tool {
+		let session = self.session.as_ref().and_then(WeakEntity::upgrade);
+		session.map_or_else(Tool::default, |session| session.read(cx).repository.tool())
 	}
 
 	/// shows the repository that is in front now

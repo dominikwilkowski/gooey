@@ -86,6 +86,7 @@ use {
 		activities::Activities,
 		command::{ActivityLog, LogError, Runner},
 		settings::{Settings, SettingsError, SettingsFile},
+		vcs::Tool,
 	},
 	about::AboutWindow,
 	activity::ActivityWindow,
@@ -202,6 +203,11 @@ pub struct Gooey {
 struct Asking(HashMap<(WindowId, EntityId, &'static Location<'static>), Task<()>>);
 
 impl Global for Asking {}
+
+/// the tool whose color main buttons, tick boxes and radios have now
+struct Colored(Tool);
+
+impl Global for Colored {}
 
 impl Gooey {
 	const FONT_SIZE: f32 = 13.;
@@ -579,8 +585,10 @@ impl Gooey {
 	}
 
 	/// opens a window that shows a view and follows the light or dark look of the system
+	/// all windows share one color, so the one in front says which, by the tool that its view is about
 	fn open_window<View: Render>(
 		options: WindowOptions,
+		tool: fn(&View, &App) -> Tool,
 		cx: &mut App,
 		view: impl FnOnce(&mut Window, &mut App) -> Entity<View> + 'static,
 	) -> Task<gpui::Result<WindowHandle<Root>>> {
@@ -591,7 +599,20 @@ impl Gooey {
 				})
 				.detach();
 			let view = view(window, cx);
-			cx.new(|cx| Root::new(view, window, cx))
+			let shown = view.downgrade();
+			let color = move |window: &Window, cx: &mut App| {
+				if window.is_window_active()
+					&& let Some(shown) = shown.upgrade()
+				{
+					Self::color_for(tool(shown.read(cx), cx), cx);
+				}
+			};
+			cx.new(|cx| {
+				let changed = color.clone();
+				cx.observe_in(&view, window, move |_, _, window, cx| changed(window, cx)).detach();
+				cx.observe_window_activation(window, move |_, window, cx| color(window, cx)).detach();
+				Root::new(view, window, cx)
+			})
 		})
 	}
 
@@ -625,7 +646,7 @@ impl Gooey {
 			..TitleBar::window_options()
 		};
 		let gooey = self.clone();
-		let opened = Self::open_window(options, cx, move |window, cx| {
+		let opened = Self::open_window(options, MainWindow::tool, cx, move |window, cx| {
 			cx.new(|cx| MainWindow::new(gooey.runner, gooey.settings_file, folder, window, cx))
 		});
 		cx.spawn(async move |cx| {
@@ -681,9 +702,19 @@ impl Gooey {
 				colors.button_danger_active = Some("red-700".into());
 				colors.button_danger_foreground = Some("#ffffff".into());
 			}
-			Palette::apply(theme);
+			Palette::apply(theme, Tool::default());
 		});
 		Theme::sync_system_appearance(None, cx);
+	}
+
+	/// gives main buttons, tick boxes and radios the color of a tool, unless they have it already
+	fn color_for(tool: Tool, cx: &mut App) {
+		if cx.try_global::<Colored>().map_or_else(Tool::default, |colored| colored.0) != tool {
+			cx.set_global(Colored(tool));
+			Theme::update(cx, |theme| Palette::apply(theme, tool));
+			// the look that shows reads its colors anew, and stays the one it is
+			Theme::change(cx.theme().mode, None, cx);
+		}
 	}
 }
 
@@ -695,11 +726,24 @@ mod tests {
 			git::{Action, NewBranch},
 			sandbox::Sandbox,
 			settings::{Settings, SettingsFile, UndoKept},
+			vcs::Tool,
 		},
-		gpui::{Hsla, KeyBinding, KeyContext, Keymap, Keystroke, NoAction, TestAppContext, white},
+		gpui::{
+			AnyWindowHandle, AppContext, Context, Hsla, IntoElement, KeyBinding, KeyContext, Keymap, Keystroke, NoAction,
+			Render, TestAppContext, Window, WindowOptions, div, rgb, white,
+		},
 		gpui_component::{ActiveTheme, Theme, ThemeMode, dialog::Confirm},
 		std::{ffi::OsString, fs, path::PathBuf},
 	};
+
+	/// a view that is about a tool and nothing else
+	struct Shown(Tool);
+
+	impl Render for Shown {
+		fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+			div()
+		}
+	}
 
 	#[test]
 	fn apply_theme_test_menus_are_as_blue_as_a_selected_row_after_every_change_of_the_look() {
@@ -726,6 +770,78 @@ mod tests {
 				assert_eq!(theme.font_size, gpui::px(Gooey::FONT_SIZE));
 			}
 		});
+	}
+
+	#[test]
+	fn color_for_test_primary_is_the_one_of_the_tool_and_everything_else_stays() {
+		TestAppContext::single().update(|cx| {
+			gpui_component::init(cx);
+			Gooey::apply_theme(cx);
+			for mode in [ThemeMode::Light, ThemeMode::Dark] {
+				Theme::change(mode, None, cx);
+				let pink = (cx.theme().colors, cx.theme().tokens);
+				Gooey::color_for(Tool::Jj, cx);
+				let blue = cx.theme().colors;
+				let shown = [blue.primary, blue.button_primary, blue.button_primary_hover, blue.button_primary_active];
+				for (shown, expected) in shown.into_iter().zip([0x0186c3, 0x0186c3, 0x017ab2, 0x016f9f]) {
+					let (shown, expected) = (shown.to_rgb(), rgb(expected));
+					// a color is kept by its hue, which moves each part of it by less than one step
+					let parts = [shown.r - expected.r, shown.g - expected.g, shown.b - expected.b];
+					assert!(parts.iter().all(|part| part.abs() < 1. / 255.), "{mode:?}: {shown:?}, {expected:?}");
+				}
+				// a look that was picked stays, whatever the system asks for
+				assert_eq!(cx.theme().mode, mode);
+				assert_eq!((blue.accent, blue.ring), (pink.0.accent, pink.0.ring), "{mode:?}");
+				Gooey::color_for(Tool::Git, cx);
+				assert!((cx.theme().colors, cx.theme().tokens) == pink, "{mode:?}");
+			}
+			// the other look has the color too, before anyone asks for it
+			Gooey::color_for(Tool::Jj, cx);
+			let blue = cx.theme().primary;
+			Theme::change(ThemeMode::Light, None, cx);
+			assert_eq!(cx.theme().primary, blue);
+		});
+	}
+
+	#[test]
+	fn open_window_test_window_in_front_decides_the_color_also_once_it_shows_something_else() {
+		let mut app = TestAppContext::single();
+		app.update(|cx| {
+			gpui_component::init(cx);
+			Gooey::apply_theme(cx);
+		});
+		let [(git, in_git), (jj, _)] = [Tool::Git, Tool::Jj].map(|tool| {
+			let window = app.update(|cx| {
+				let options = WindowOptions::default();
+				Gooey::open_window(options, |shown: &Shown, _| shown.0, cx, move |_, cx| cx.new(|_| Shown(tool)))
+			});
+			let window = AnyWindowHandle::from(app.foreground_executor().block_test(window).expect("a window"));
+			let view = app.update(|cx| Gooey::view::<Shown>(window, cx));
+			(window, view.expect("its view"))
+		});
+		let color = |app: &mut TestAppContext| {
+			app.run_until_parked();
+			app.update(|cx| cx.theme().primary)
+		};
+		let front = |window: AnyWindowHandle, app: &mut TestAppContext| {
+			window.update(app, |_, window, _| window.activate_window()).expect("it is open");
+			color(app)
+		};
+		let show = |tool, app: &mut TestAppContext| {
+			in_git.update(app, |shown, cx| {
+				shown.0 = tool;
+				cx.notify();
+			});
+			color(app)
+		};
+		let pink = front(git, &mut app);
+		let blue = front(jj, &mut app);
+		assert_ne!(pink, blue);
+		// what changes behind the window in front says nothing until it comes to the front itself
+		assert_eq!(show(Tool::Git, &mut app), blue);
+		assert_eq!(front(git, &mut app), pink);
+		assert_eq!(show(Tool::Jj, &mut app), blue);
+		assert_eq!(show(Tool::Git, &mut app), pink);
 	}
 
 	#[test]

@@ -120,8 +120,13 @@ impl BlameWindow {
 		};
 		let session = session.clone();
 		// if it can't open there is nothing to say it in, and nothing is lost
-		Gooey::open_window(options, cx, move |window, cx| cx.new(|cx| Self::new(session, commit, &path, window, cx)))
-			.detach();
+		Gooey::open_window(
+			options,
+			|blame: &Self, cx| blame.session.read(cx).repository.tool(),
+			cx,
+			move |window, cx| cx.new(|cx| Self::new(session, commit, &path, window, cx)),
+		)
+		.detach();
 	}
 
 	fn new(
