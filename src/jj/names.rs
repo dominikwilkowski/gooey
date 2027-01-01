@@ -191,7 +191,7 @@ impl Repository {
 	}
 
 	/// such a list again in its lines, each with so many parts
-	fn fields(output: &[u8], count: usize) -> impl Iterator<Item = Vec<&[u8]>> {
+	pub(super) fn fields(output: &[u8], count: usize) -> impl Iterator<Item = Vec<&[u8]>> {
 		let mut fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
 		// behind the last zero byte comes nothing
 		fields.pop();

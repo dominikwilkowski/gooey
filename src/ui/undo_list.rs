@@ -324,10 +324,11 @@ impl UndoWindow {
 		session.is_none_or(|session| session.read(cx).is_busy())
 	}
 
-	fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+	/// asks the session for something, and says here how it went
+	fn act(&mut self, act: impl FnOnce(&mut Session, &mut Context<Session>) -> Option<u64>, cx: &mut Context<Self>) {
 		if let Some(session) = self.session.as_ref().and_then(WeakEntity::upgrade) {
 			self.outcome = None;
-			self.asked = Some(session.update(cx, |session, cx| session.act(action, cx)));
+			self.asked = session.update(cx, |session, cx| act(session, cx));
 			cx.notify();
 		}
 	}
@@ -340,7 +341,7 @@ impl UndoWindow {
 		{
 			let going = self.past()[..=place].iter().map(|past| past.id);
 			let going = going.collect();
-			self.act(Action::UndoTo(going), cx);
+			self.act(|session, cx| Some(session.act(Action::UndoTo(going), cx)), cx);
 		}
 	}
 
@@ -545,7 +546,7 @@ impl Render for UndoWindow {
 			.bg(background)
 			.text_color(foreground)
 			.on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
-			.on_action(cx.listener(|this, _: &Undo, _, cx| this.act(Action::Undo(None), cx)))
+			.on_action(cx.listener(|this, _: &Undo, _, cx| this.act(Session::undo, cx)))
 			.child(self.tools(cx))
 			.child(
 				div()

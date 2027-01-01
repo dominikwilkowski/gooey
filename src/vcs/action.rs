@@ -3,7 +3,7 @@ use {
 	crate::{
 		activities::Stops,
 		git::{self, News},
-		jj,
+		jj::{self, Step},
 		undo::Entry,
 	},
 	std::{
@@ -201,6 +201,10 @@ pub enum Done {
 		next: Undoable,
 	},
 	NothingToUndo,
+	/// a step of jj was taken back, with the one that leads forward again
+	SteppedBack(Step),
+	/// an undo of jj was taken back, with the step that is there again
+	SteppedForward(Step),
 	/// git did it and had something to say about it, as when an abort leaves a commit of mine where it is
 	GitSays(String),
 }
@@ -208,11 +212,13 @@ pub enum Done {
 /// what an undo has to take back
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Undoable {
-	/// the numbers of the actions, the newest first
+	/// the numbers of the actions, the newest first, which only git has
 	pub entries: Vec<u64>,
 	/// the newest one in the words of the undo menu, which are empty where it can't be read, and nothing where there
 	/// is none to take back
 	pub title: Option<String>,
+	/// the state that it goes back to, which only jj has
+	pub step: Option<Step>,
 }
 
 impl Display for Done {
@@ -310,6 +316,11 @@ impl Display for Done {
 				}
 			}
 			Self::NothingToUndo => formatter.write_str("Nothing to undo"),
+			Self::SteppedBack(step) => match step.leaves() {
+				Some(still_there) => write!(formatter, "Undone in jj: {}. {still_there}", step.title),
+				None => write!(formatter, "Undone: {}", step.title),
+			},
+			Self::SteppedForward(step) => write!(formatter, "Redone: {}", step.title),
 		}
 	}
 }

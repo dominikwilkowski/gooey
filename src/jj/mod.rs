@@ -4,6 +4,7 @@ mod browsing;
 mod details;
 mod history;
 mod names;
+mod operations;
 mod reading;
 
 use {
@@ -24,6 +25,7 @@ use {
 };
 pub use {
 	action::{Action, Target},
+	operations::{Operation, Step},
 	reading::{HeldBack, LeftOut, Reading, Saved},
 };
 

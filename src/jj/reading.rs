@@ -3,7 +3,7 @@ use {
 	crate::{
 		command::{Effect, Invocation, Others, Outcome, RunError, Runner},
 		git,
-		vcs::{Change, Failure, Field, FileState, FileStatus, Head, References, Status, Unreadable},
+		vcs::{Change, Failure, Field, FileState, FileStatus, Head, References, Status, Undoable, Unreadable},
 	},
 	smol::{
 		channel::{self, Sender},
@@ -31,6 +31,7 @@ pub struct Reading {
 	pub references: Result<References, Failure>,
 	/// the state that all of it was read in, which is another one after every change, also of a commit without a name
 	pub operation: Result<String, Failure>,
+	pub undoable: Undoable,
 	pub saved: Result<Saved, HeldBack>,
 }
 
@@ -265,16 +266,23 @@ impl Repository {
 				status: Err(refusal.clone()),
 				references: Err(refusal.clone()),
 				operation: Err(refusal.clone()),
+				undoable: Undoable::default(),
 				saved: Err(HeldBack::Failed(refusal)),
 			};
 		}
 		let saved = self.save(is_asked_for).await;
 		let operation = self.latest_operation().await;
-		let (status, references) = match &operation {
-			Ok(operation) => future::zip(self.status(operation), self.references(operation)).await,
-			Err(failure) => (Err(failure.clone()), Err(failure.clone())),
+		let ((status, references), step) = match &operation {
+			Ok(operation) => {
+				let shown = future::zip(self.status(operation), self.references(operation));
+				future::zip(shown, self.step(operation)).await
+			}
+			Err(failure) => ((Err(failure.clone()), Err(failure.clone())), Err(failure.clone())),
 		};
-		Reading { status, references, operation, saved }
+		// a step that can't be read takes only the button away, and everything is in the operation log still
+		let step = step.ok().flatten();
+		let undoable = Undoable { title: step.as_ref().map(|step| step.title.clone()), step, ..Undoable::default() };
+		Reading { status, references, operation, undoable, saved }
 	}
 
 	/// saves what a refresh finds on the disk, where that is safe and nothing else of the app is at work

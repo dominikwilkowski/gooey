@@ -19,12 +19,16 @@ pub struct Reading {
 
 impl Reading {
 	/// what another tool says about its repository, where nothing waits of what only git has
-	pub fn of_another_tool(status: Result<Status, Failure>, references: Result<References, Failure>) -> Self {
+	pub fn of_another_tool(
+		status: Result<Status, Failure>,
+		references: Result<References, Failure>,
+		undoable: Undoable,
+	) -> Self {
 		Self {
 			status,
 			references,
 			committer: Err(Failure::OnlyIn(Tool::Git)),
-			undoable: Undoable::default(),
+			undoable,
 			in_progress: Ok(None),
 			solved: Vec::new(),
 			prepared: None,

@@ -216,16 +216,21 @@ impl Report {
 			| Done::UndoneHereOnly(_)
 			| Done::UndoneTo { .. }
 			| Done::GitSays(_)
+			| Done::SteppedBack(_)
+			| Done::SteppedForward(_)
 			| Done::NothingLeft { .. }
 			| Done::NothingToUndo => done.to_string(),
 			Done::WroteOver { .. } => format!("{}. {done}", activity.summary()),
 			_ => activity.summary(),
 		};
+		let undo = |entry: Option<&u64>| entry.map(|entry| Action::Undo(Some(*entry)).into());
 		let undo = match done {
-			Done::NothingLeft { next, .. } => next.entries.first(),
-			_ => made.first(),
+			Done::NothingLeft { next, .. } => undo(next.entries.first()),
+			Done::SteppedBack(step) => Some(jj::Action::Redo(step.clone()).into()),
+			Done::SteppedForward(step) => Some(jj::Action::Undo(step.clone()).into()),
+			_ => undo(made.first()),
 		};
-		Some(Self { words, undo: undo.map(|entry| Action::Undo(Some(*entry)).into()) })
+		Some(Self { words, undo })
 	}
 }
 
@@ -628,11 +633,22 @@ impl Session {
 	/// what an undo that is asked for now takes back, in the words of the undo menu, and nothing while there is
 	/// none to take back
 	/// without words while a change is not over, because that one is the newest by the time the undo has its turn
+	/// an undo of jj only takes back what it names, so there it rests until the change is over
 	pub fn undoing(&self) -> Option<&str> {
 		match self.is_busy() {
-			true => Some(""),
+			true => self.repository.git().map(|_| ""),
 			false => self.undoable.title.as_deref(),
 		}
+	}
+
+	/// takes back the newest action, or in a repository of jj the step that the button names, and gives the number
+	/// under which its end is announced
+	pub fn undo(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+		let undo: vcs::Action = match &self.repository {
+			vcs::Repository::Git(_) => Action::Undo(None).into(),
+			vcs::Repository::Jj(_) => jj::Action::Undo(self.undoing().and(self.undoable.step.clone())?).into(),
+		};
+		Some(self.act(undo, cx))
 	}
 
 	/// lists a change from the moment it was asked for, also while git is asked something first or while it waits
@@ -1274,8 +1290,8 @@ impl Session {
 				match repository {
 					vcs::Repository::Git(git) => (git.reading().await, None, None),
 					vcs::Repository::Jj(jj) => {
-						let jj::Reading { status, references, operation, saved } = jj.reading(is_asked_for).await;
-						(git::Reading::of_another_tool(status, references), operation.ok(), Some(saved))
+						let jj::Reading { status, references, operation, undoable, saved } = jj.reading(is_asked_for).await;
+						(git::Reading::of_another_tool(status, references, undoable), operation.ok(), Some(saved))
 					}
 				}
 			};
@@ -3504,7 +3520,9 @@ mod tests {
 			assert!(session.files().iter().all(|file| matches!(file.state, FileState::InChange { .. })));
 			assert_eq!(session.files().iter().map(|file| &file.path).collect::<Vec<_>>(), ["A", "b"].map(Path::new));
 			assert!(matches!(&session.saved, Some(Ok(Saved { took_something: true, .. }))));
-			assert!(!session.is_busy() && session.undoing().is_none() && session.waits().is_none());
+			assert!(!session.is_busy() && session.waits().is_none());
+			assert_eq!(session.undoing(), Some("File edits"));
+			assert!(session.undoable.entries.is_empty());
 			assert!(session.solved.is_empty() && session.prepared.is_none());
 			session.operation.clone().expect("a state")
 		});

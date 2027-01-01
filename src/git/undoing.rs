@@ -191,7 +191,7 @@ impl Undoable {
 		// the journal keeps a title as it was typed, and a button or a menu shows it as the activity log would
 		let title =
 			newest.map(|newest| newest.map_or_else(|_| String::new(), |newest| Entry::shown(newest.name()).to_string()));
-		Self { entries, title }
+		Self { entries, title, step: None }
 	}
 }
 
@@ -2311,7 +2311,11 @@ mod tests {
 			repository.journal().begin(Kind::Switched, String::from("Switch to main"), before).expect("written");
 		assert_eq!(
 			repository.undoable(),
-			Undoable { entries: vec![cut_short.id, switched.entries[0]], title: Some(String::from("Switch to main")) }
+			Undoable {
+				entries: vec![cut_short.id, switched.entries[0]],
+				title: Some(String::from("Switch to main")),
+				step: None
+			}
 		);
 	}
 
@@ -2442,7 +2446,7 @@ mod tests {
 			Ok(Done::NothingLeft {
 				title: String::from("Stage b"),
 				has_happened: false,
-				next: Undoable { entries: vec![next], title: Some(String::from("Stage a")) },
+				next: Undoable { entries: vec![next], title: Some(String::from("Stage a")), step: None },
 			})
 		);
 		assert_eq!(

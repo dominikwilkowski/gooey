@@ -1372,7 +1372,7 @@ impl MainWindow {
 				],
 				vec![finder, terminal, activity, undo],
 			],
-			Tool::Jj => vec![vec![open], vec![new.enabled(self.ready().is_some())], vec![finder, terminal, activity]],
+			Tool::Jj => vec![vec![open], vec![new.enabled(self.ready().is_some())], vec![finder, terminal, activity, undo]],
 		};
 		let apart = |width| div().w(px(width)).into_any_element();
 		let buttons = groups.into_iter().flat_map(|group| {
@@ -1962,7 +1962,11 @@ impl Render for MainWindow {
 			// the shortcuts and menu items of a repository arrive here, wherever in the window the keyboard is
 			// without it the item of the menu is gray
 			.when(is_undoable, |window| {
-				window.on_action(cx.listener(|this, _: &Undo, _, cx| this.act(Action::Undo(None), cx)))
+				window.on_action(cx.listener(|this, _: &Undo, _, cx| {
+					if let Some(session) = this.session().cloned() {
+						session.update(cx, Session::undo);
+					}
+				}))
 			})
 			.when(self.ready().is_some(), |window| {
 				window.on_action(cx.listener(Self::show_in_finder)).on_action(cx.listener(Self::open_in_terminal))
@@ -6399,17 +6403,61 @@ mod tests {
 		let (folder, _) = sandbox.jj_clone();
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
-		for name in ["toolbar Finder", "toolbar Terminal", "toolbar Activity"] {
+		let of_both = ["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo"];
+		for name in of_both {
 			shown.place(name);
 		}
-		let of_git = ["toolbar Fetch", "toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase", "toolbar Undo"];
+		let of_git = ["toolbar Fetch", "toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase"];
 		for name in of_git {
 			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
 		}
 		shown.open(&sandbox.root().join("beside"));
-		for name in of_git {
+		for name in of_git.into_iter().chain(of_both) {
 			shown.place(name);
 		}
+	}
+
+	#[test]
+	fn undo_button_test_jj_goes_back_by_button_and_key_and_forward_by_the_card() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let start = sandbox.jj_id(&folder, "@");
+		let names = |shown: &mut Shown, title: &str| {
+			shown.until(title, |shown| {
+				let label = shown.main.read_with(shown.cx, |main, cx| main.undo_button(cx));
+				label.filter(|label| *label == title)
+			});
+		};
+		let says = |shown: &mut Shown, words: &str| {
+			shown.until(words, |shown| {
+				let report = shown.session(|session| session.report.clone()?.ok());
+				report.filter(|report| report.words == words)
+			});
+		};
+		let new = shown.place("toolbar New");
+		shown.cx.simulate_click(new, Modifiers::none());
+		names(&mut shown, "Undo New empty commit");
+		assert_eq!(sandbox.jj_id(&folder, "@-"), start);
+		let undo = shown.place("toolbar Undo");
+		shown.cx.simulate_click(undo, Modifiers::none());
+		says(&mut shown, "Undone: New empty commit");
+		assert_eq!(sandbox.jj_id(&folder, "@"), start);
+		let card = shown.place("undo reported");
+		shown.cx.simulate_click(card, Modifiers::none());
+		says(&mut shown, "Redone: New empty commit");
+		assert_eq!(sandbox.jj_id(&folder, "@-"), start);
+		names(&mut shown, "Undo New empty commit");
+		shown.cx.run_until_parked();
+		shown.cx.dispatch_action(Undo);
+		says(&mut shown, "Undone: New empty commit");
+		assert_eq!(sandbox.jj_id(&folder, "@"), start);
+		// it goes on with what was there before, and not forward again
+		shown.until("the step before it", |shown| {
+			let label = shown.main.read_with(shown.cx, |main, cx| main.undo_button(cx));
+			label.filter(|label| *label != "Undo New empty commit")
+		});
 	}
 
 	#[test]
