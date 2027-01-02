@@ -111,10 +111,11 @@ impl RewriteView {
 		}
 	}
 
-	fn change_picks(&mut self, change: impl FnOnce(&mut Picks), cx: &mut Context<Self>) {
+	fn change_picks(&mut self, change: impl FnOnce(&mut Picks), window: &mut Window, cx: &mut Context<Self>) {
 		if !self.is_sending() {
 			change(&mut self.picker.picks);
 			self.picker.has_lost = false;
+			self.offer(window, cx);
 			cx.notify();
 		}
 	}
@@ -132,7 +133,9 @@ impl RewriteView {
 			.items_center()
 			.checked(tick == Tick::All)
 			.indeterminate(tick == Tick::Some)
-			.on_click(cx.listener(move |this, _: &bool, _, cx| this.change_picks(|picks| picks.toggle(place), cx)));
+			.on_click(
+				cx.listener(move |this, _: &bool, window, cx| this.change_picks(|picks| picks.toggle(place), window, cx)),
+			);
 		let name = file.name.clone();
 		h_flex()
 			.id(("part-row", place))
@@ -171,9 +174,9 @@ impl RewriteView {
 			.track_focus(&self.picker.focus)
 			.on_action(cx.listener(|this, _: &SelectNext, _, cx| this.show_neighbor(true, cx)))
 			.on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.show_neighbor(false, cx)))
-			.on_action(cx.listener(|this, _: &ToggleStaged, _, cx| {
+			.on_action(cx.listener(|this, _: &ToggleStaged, window, cx| {
 				let shown = this.picker.shown;
-				this.change_picks(|picks| picks.toggle(shown), cx);
+				this.change_picks(|picks| picks.toggle(shown), window, cx);
 			}))
 			.relative()
 			.flex_1()
@@ -196,9 +199,9 @@ impl RewriteView {
 		match (row, place) {
 			(_, Some(place)) => drawn
 				.cursor_pointer()
-				.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+				.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
 					if !Copied::is_drag(event) {
-						this.change_picks(|picks| picks.click(place, event.modifiers().shift), cx);
+						this.change_picks(|picks| picks.click(place, event.modifiers().shift), window, cx);
 					}
 				}))
 				.into_any_element(),
@@ -207,7 +210,8 @@ impl RewriteView {
 				let label = if picks.has_hunk(file, hunk) { "Deselect Hunk" } else { "Select Hunk" };
 				let button = Button::new(("hunk", index)).debug_selector(move || format!("hunk {hunk}")).label(label);
 				let button = button.xsmall().outline().h(px(DiffRow::HEIGHT)).px_2();
-				let toggle = cx.listener(move |this, _, _, cx| this.change_picks(|picks| picks.toggle_hunk(file, hunk), cx));
+				let toggle =
+					cx.listener(move |this, _, window, cx| this.change_picks(|picks| picks.toggle_hunk(file, hunk), window, cx));
 				drawn.child(button.on_click(toggle)).into_any_element()
 			}
 			_ => drawn.into_any_element(),

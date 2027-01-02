@@ -1,8 +1,8 @@
 use {
-	super::{Repository, Target},
+	super::{Parts, Repository, Target},
 	crate::{
 		command::{Effect, Invocation},
-		vcs::{Commit, Details, Done, Failure, FileDiff},
+		vcs::{Commit, Details, Done, Failure, FileDiff, Take},
 	},
 	std::{ffi::OsStr, fs::File, sync::Arc},
 };
@@ -40,6 +40,7 @@ impl Seen {
 impl Repository {
 	pub async fn squashing(&self, change: &Target, into: Option<&Target>) -> Result<Rewriting, Failure> {
 		let change = self.details_of(change).await?;
+		let files = self.changes_of(OsStr::new(&change.hash), &[]).await?;
 		let here = format!("commit_id({})", change.hash);
 		let others = format!("(::{here} | {here}::) & mutable() ~ {here}");
 		let others = self.changes(&others, Self::LISTED).await?;
@@ -59,7 +60,7 @@ impl Repository {
 			}
 			None => 0,
 		};
-		Ok(Rewriting { change, files: Vec::new(), others, into, on_top })
+		Ok(Rewriting { change, files, others, into, on_top })
 	}
 
 	pub async fn splitting(&self, change: &Target) -> Result<Rewriting, Failure> {
@@ -75,11 +76,12 @@ impl Repository {
 		self.details(OsStr::new(&change.hash)).await
 	}
 
-	/// puts one change into another one, which gets the description
+	/// puts one change into another one, or some parts of it, and that one gets the description
 	pub(super) async fn squash(
 		&self,
 		from: &Seen,
 		into: &Seen,
+		parts: Option<&Parts>,
 		message: String,
 		alone: &Arc<File>,
 	) -> Result<Done, Failure> {
@@ -89,9 +91,18 @@ impl Repository {
 			.option("--from", Self::as_seen(&from.commit))
 			.option("--into", Self::as_seen(&into.commit))
 			.option("--message", message);
-		let before = self.latest_operation().await?;
-		self.run_as_seen(squash, &[&from.commit, &into.commit], alone).await?;
-		self.made_since(&before, String::new()).await
+		let Some(parts) = parts else {
+			let before = self.latest_operation().await?;
+			self.run_as_seen(squash, &[&from.commit, &into.commit], alone).await?;
+			return self.made_since(&before, String::new()).await;
+		};
+		let (squash, prepared) = self.only(squash, &from.commit, parts, Take::Picked).await?;
+		// what is in between or comes from another parent has a say in what the files become
+		let others = format!("parents(commit_id({})) ~ commit_id({})", from.commit, into.commit);
+		let is_right_below = self.is_nowhere(others).await?;
+		self
+			.run_on_parts(squash, prepared, &[&from.commit, &into.commit], is_right_below.then_some(&into.target), alone)
+			.await
 	}
 
 	/// refuses a change that isn't what somebody looked at anymore
@@ -147,7 +158,7 @@ mod tests {
 		let [from, into] = [&known.change, into].map(|details| Seen::of(details).expect("of jj"));
 		let before = sandbox.jj_id(&folder, "@");
 		let message = String::from("-both\n\n  \"of\" them\n");
-		let squash = Action::Squash { from: from.clone(), into: into.clone(), message: message.clone() };
+		let squash = Action::Squash { from: from.clone(), into: into.clone(), parts: None, message: message.clone() };
 		let done = sandbox.jj_apply(&folder, squash.clone()).expect("squashed");
 		let Done::Made { back, .. } = done else { panic!("{done:?}") };
 		let joined = sandbox.jj_id(&folder, "mark");
@@ -167,7 +178,7 @@ mod tests {
 		let folder = sandbox.jj_three("edited");
 		let (from, into) = (sandbox.jj_seen(&folder, "@"), sandbox.jj_seen(&folder, "@-"));
 		fs::write(folder.join("edit"), "1").expect("written");
-		let squash = |from, into| Action::Squash { from, into, message: String::from("words") };
+		let squash = |from, into| Action::Squash { from, into, parts: None, message: String::from("words") };
 		assert_eq!(sandbox.jj_apply(&folder, squash(from, into.clone())), Err(Failure::RewrittenSince));
 		let id = sandbox.jj_id(&folder, "@-");
 		assert_eq!(id, into.commit);

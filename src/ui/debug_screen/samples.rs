@@ -654,11 +654,20 @@ impl Samples {
 				jj::Action::Duplicate { target: change(), onto: jj::Target::Current },
 			],
 			jj::Action::Squash { .. } => [
-				jj::Action::Squash { from: seen(), into: seen(), message: message() },
+				jj::Action::Squash { from: seen(), into: seen(), parts: None, message: message() },
+				jj::Action::Squash {
+					from: seen(),
+					into: seen(),
+					parts: Some(jj::Parts::default()),
+					message: message(),
+				},
 			],
 			jj::Action::Split { .. } => [
 				jj::Action::Split { change: seen(), parts: jj::Parts::default(), message: message() },
 			],
+			jj::Action::RestoreLines(_) => [Self::lines()].map(|(file, lines)| {
+				jj::Action::RestoreLines(jj::Part { file, lines })
+			}),
 			jj::Action::RestoreVersion { .. } => [
 				jj::Action::RestoreVersion { target: change(), version: String::from(Self::HASH), when: String::from("noon") },
 			],

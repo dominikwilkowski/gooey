@@ -63,11 +63,12 @@ pub struct RewriteView {
 	/// what the fields began with, and what they would begin with now
 	filled: Option<String>,
 	offered: String,
+	/// the descriptions of the change that it goes into and of the change itself, with what was typed for them
+	texts: [String; 2],
 	/// the texts that are in there, which have done their work once jj has the message
 	waiting: [Option<Waiting>; 2],
 	/// those that went into the fields, which nobody needs anymore once it is done
 	used: [Option<Waiting>; 2],
-	changeset: Entity<Changeset>,
 	pub(super) picker: PartsPicker,
 	sending: Option<u64>,
 	/// whether something else is in its place, until i come back to it
@@ -97,7 +98,6 @@ impl RewriteView {
 			cx.observe(&editor, |_, _, cx| cx.notify()),
 		];
 		Self {
-			changeset: cx.new(|_| Changeset::new(session.clone())),
 			picker: PartsPicker::new(cx),
 			session,
 			way,
@@ -110,6 +110,7 @@ impl RewriteView {
 			editor,
 			filled: None,
 			offered: String::new(),
+			texts: Default::default(),
 			waiting: [None, None],
 			used: [None, None],
 			sending: None,
@@ -182,7 +183,7 @@ impl RewriteView {
 					this.is_looking = false;
 					match known {
 						Ok(known) => {
-							this.take_files(diffs, drawn, false, cx);
+							this.take_files(diffs, drawn, this.way == Way::Squash, cx);
 							this.take_in(known, kept, window, cx);
 						}
 						// what i wrote is still in the fields
@@ -218,19 +219,32 @@ impl RewriteView {
 			(None, None) => String::new(),
 		};
 		let [into, from] = [(known.into.as_ref(), &waiting[0]), (change, &waiting[1])];
-		self.offered = Self::joined(&text(into.0, into.1), &text(from.0, from.1));
-		let is_edited = self.is_edited(cx);
+		self.texts = [text(into.0, into.1), text(from.0, from.1)];
 		self.waiting = waiting;
-		if !is_edited {
-			self.fill(window, cx);
-		}
-		let (commit, revision) = (known.change.hash.clone(), known.change.revision.clone());
-		self.changeset.update(cx, |changeset, cx| changeset.show_revision(Some(commit), revision, Vec::new(), cx));
+		self.offer(window, cx);
 		let is_same = self.known.ready().is_some_and(|was| was.others == known.others && was.into == known.into);
 		if !is_same || self.others.is_none() {
 			self.fill_others(&known, window, cx);
 		}
 		self.known = Loaded::Ready(known);
+	}
+
+	/// whether all of the change goes, which is what becomes of one without any file too
+	fn is_whole(&self) -> bool {
+		self.way == Way::Squash && self.picker.picks.is_all()
+	}
+
+	/// puts the words into the fields that fit what is picked, as long as i didn't write there
+	/// a change that only gives some of its files away keeps its own description
+	pub(super) fn offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let [into, from] = &self.texts;
+		self.offered = match (self.way, self.is_whole()) {
+			(Way::Squash, false) => into.clone(),
+			(Way::Squash, true) | (Way::Split, _) => Self::joined(into, from),
+		};
+		if !self.is_edited(cx) && self.filled.as_ref() != Some(&self.offered) {
+			self.fill(window, cx);
+		}
 	}
 
 	/// whether the fields hold words of mine, which a look at jj leaves alone
@@ -249,6 +263,9 @@ impl RewriteView {
 		self.editor.update(cx, |editor, cx| editor.fill(&fields, Some(message.clone()), window, cx));
 		self.filled = Some(message);
 		self.used.clone_from(&self.waiting);
+		if self.way == Way::Squash && !self.is_whole() {
+			self.used[1] = None;
+		}
 	}
 
 	/// both descriptions in the order that jj would put them into an editor
@@ -293,7 +310,7 @@ impl RewriteView {
 
 	fn can_go(&self) -> bool {
 		let has_all = self.known.ready().is_some_and(|known| match self.way {
-			Way::Squash => known.into.is_some(),
+			Way::Squash => known.into.is_some() && (self.is_whole() || !self.picker.picks.is_empty()),
 			// a half with nothing in it is what a new change is for
 			Way::Split => !self.picker.picks.is_empty() && !self.picker.picks.is_all(),
 		});
@@ -311,7 +328,10 @@ impl RewriteView {
 		let message = if message.trim().is_empty() { String::new() } else { message };
 		let action = match (self.way, known.into.as_ref().and_then(Seen::of)) {
 			(Way::Squash, None) => return,
-			(Way::Squash, Some(into)) => jj::Action::Squash { from: change, into, message },
+			(Way::Squash, Some(into)) => {
+				let parts = (!self.is_whole()).then(|| self.picker.picks.parts());
+				jj::Action::Squash { from: change, into, parts, message }
+			}
 			(Way::Split, _) => jj::Action::Split { change, parts: self.picker.picks.parts(), message },
 		};
 		self.sending = Some(self.session.update(cx, |session, cx| session.act(action, cx)));
@@ -353,6 +373,14 @@ impl RewriteView {
 				true => "There's no change below or on top that it can go into.",
 				false => "Choose the change that it goes into.",
 			}),
+			(Way::Squash, Some(_)) if !self.is_whole() && self.picker.picks.is_empty() => {
+				String::from("Select what goes into the other change.")
+			}
+			(Way::Squash, Some(into)) if !self.is_whole() => {
+				let (counted, goes) = (self.picker.picks.counted(), if self.picker.picks.is_one() { "goes" } else { "go" });
+				let (from, into) = (short(&known.change), short(into));
+				format!("{counted} {goes} into {into}. The rest stays in {from}, with its own description.{on_top}")
+			}
 			(Way::Squash, Some(into)) => {
 				let bookmarks = bookmarks(["moves along", "move along"]);
 				let goes_on = match self.session.read(cx).is_current(&self.change) {
@@ -447,15 +475,11 @@ impl Render for RewriteView {
 		};
 		let heading = Screen::heading(icon, title, change, cx);
 		let left = v_flex().size_full().border_r_1().border_color(cx.theme().border).child(heading);
-		let left = left.child(self.form(cx));
-		let (left, right) = match self.way {
-			Way::Squash => (left, self.changeset.clone().into_any_element()),
-			Way::Split => (left.child(self.part_list(cx)), self.part_lines(cx).into_any_element()),
-		};
+		let left = left.child(self.form(cx)).child(self.part_list(cx));
 		h_resizable("rewrite")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(right))
+			.child(resizable_panel().child(self.part_lines(cx)))
 	}
 }
 
@@ -634,6 +658,36 @@ mod tests {
 			shown.click(name, Modifiers::none());
 		}
 		view.read_with(shown.cx, |view, _| assert!(view.picker.picks.is_all() && !view.can_go()));
+	}
+
+	#[test]
+	fn go_test_some_lines_go_into_the_change_below_which_keeps_its_own_words() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("clone");
+		fs::write(folder.join("a"), "1\n2\n3\n").expect("written");
+		sandbox.jj(&folder, &["commit", "--message=below"]);
+		fs::write(folder.join("a"), "one\n2\nthree\n").expect("written");
+		sandbox.jj(&folder, &["describe", "--message=above"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.rewrite("toolbar Squash");
+		let words = |shown: &mut Shown| {
+			view.read_with(shown.cx, |view, cx| String::from(view.editor.read(cx).written(cx).trim_end()))
+		};
+		assert_eq!(words(&mut shown), "below\n\nabove");
+		// the first edit stays behind, so the words of this change do as well
+		shown.click("line 1", Modifiers::none());
+		shown.click("line 2", Modifiers::none());
+		assert_eq!(words(&mut shown), "below");
+		shown.click("pick a", Modifiers::none());
+		assert_eq!(words(&mut shown), "below\n\nabove");
+		shown.click("line 1", Modifiers::none());
+		shown.click("line 2", Modifiers::none());
+		shown.click("rewrite", Modifiers::none());
+		shown.until("closed", |shown| shown.rewrite_view().is_none().then_some(()));
+		let show = |revset| sandbox.jj(&folder, &["file", "show", "--revision", revset, "a"]).output;
+		assert_eq!(show("@- & subject(below)"), b"1\n2\nthree\n");
+		assert_eq!(show("@ & subject(above)"), b"one\n2\nthree\n");
 	}
 
 	#[test]

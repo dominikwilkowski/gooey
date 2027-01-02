@@ -794,6 +794,14 @@ impl WorkingCopy {
 		let (Some(file_diff), Some(status)) = (diff.files.get(file), self.session.read(cx).status.ready()) else {
 			return;
 		};
+		if self.current.is_some() {
+			let question = Question::restore_lines(file_diff, selection.picked.of_chunk(&diff.files, file, hunk));
+			match self.lines_unasked {
+				true => _ = self.session.update(cx, |session, cx| session.act(question.action, cx)),
+				false => self.ask(Ok(Some(question)), window, cx),
+			}
+			return;
+		}
 		// what is staged is taken out and not thrown away, and a file that git doesn't track has no lines to it
 		if diff.untracked || diff.side != Side::Unstaged {
 			return;
@@ -1458,10 +1466,11 @@ impl WorkingCopy {
 		let layout = words.layout().clone();
 		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme()).cursor_text();
 		let drawn = drawn.debug_selector(|| format!("diff {index}"));
-		// there is nothing to do with a part of a file in jj yet
 		let is_git = self.current.is_none();
+		// jj has no lines for a link or anything else that only goes as a whole
+		let has_lines = |file: usize| is_git || diff.files.get(file).is_some_and(|file| !jj::Parts::hunks(file).is_empty());
 		let drawn = match *row {
-			DiffRow::Line { place: Some(place), .. } if is_git && !diff.untracked => drawn
+			DiffRow::Line { place: Some(place), .. } if has_lines(place.file) && !diff.untracked => drawn
 				// shift picks all lines from the one clicked last, and would select their words as well
 				.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, _, cx| {
 					if event.modifiers.shift {
@@ -1473,6 +1482,19 @@ impl WorkingCopy {
 						this.pick(place, event.modifiers(), cx);
 					}
 				})),
+			DiffRow::Hunk { file, hunk, .. } if !is_git && has_lines(file) => {
+				let some_picked = selection.picked.has_some_in(file, hunk);
+				let restore = Button::new(("restore-hunk", index))
+					.debug_selector(move || format!("restore hunk {hunk}"))
+					.label(if some_picked { "Restore Lines" } else { "Restore Hunk" })
+					.xsmall()
+					.outline()
+					.h(px(DiffRow::HEIGHT))
+					.px_2();
+				let restore =
+					restore.on_click(cx.listener(move |this, _, window, cx| this.discard_chunk(file, hunk, window, cx)));
+				drawn.child(restore)
+			}
 			DiffRow::Hunk { file, hunk, .. } if is_git => {
 				let some_picked = selection.picked.has_some_in(file, hunk);
 				let (discard, change) = Self::chunk_buttons(diff.side, diff.untracked, some_picked);
@@ -2762,8 +2784,8 @@ mod tests {
 		assert!(can(&mut shown, &SelectNext), "the list has the keyboard");
 		assert!(!can(&mut shown, &ToggleStaged) && can(&mut shown, &TrashSelected));
 		let commands = sandbox.entries().len();
-		// where a file has its box in git, and where a chunk has its buttons and a line is picked
-		for row in ["file one.txt", "diff 0", "diff 1"] {
+		// where a file has its box in git, and a line that is picked and let go of in turns
+		for row in ["file one.txt", "diff 1"] {
 			let row = shown.cx.debug_bounds(row).expect("a row");
 			for across in 1..20 {
 				let place = point(row.left() + row.size.width * (across as f32 / 20.), row.center().y);
@@ -2773,7 +2795,7 @@ mod tests {
 		shown.cx.simulate_keystrokes("space");
 		shown.cx.run_until_parked();
 		assert!(!shown.asks() && folder.join("one.txt").exists());
-		assert_eq!(WorkingCopy::selected(&mut shown).1, [0; 0]);
+		assert_eq!(WorkingCopy::selected(&mut shown).1, [0]);
 		// the save of a refresh is none of their doing
 		let ran = sandbox.entries().split_off(commands).into_iter();
 		let wrote = ran.filter(|entry| entry.effect == Effect::Writes && !entry.command.ends_with("util snapshot"));
@@ -2884,6 +2906,41 @@ mod tests {
 		shown.cx.simulate_mouse_move(place, None, Modifiers::none());
 		shown.cx.executor().advance_clock(Duration::from_secs(1));
 		shown.place("hint Left out because it's larger than 10 bytes. Right-click to track it anyway");
+	}
+
+	#[test]
+	fn discard_chunk_test_picked_lines_of_the_current_change_go_back_after_a_yes() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		fs::write(folder.join("lines"), "1\n2\n3\n").expect("written");
+		sandbox.jj(&folder, &["commit", "--message=lines"]);
+		fs::write(folder.join("lines"), "one\n2\nthree\n").expect("written");
+		let read = || fs::read_to_string(folder.join("lines")).expect("the file");
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click("file lines", Modifiers::none());
+		shown.place("restore hunk 0");
+		// the row above the hunk names the file
+		let lines = shown.working_copy().read_with(shown.cx, |view, _| {
+			let Some(Loaded::Ready(diff)) = view.selection.as_ref().map(|selection| &selection.diff) else {
+				panic!("no diff")
+			};
+			let rows = diff.rows.iter().enumerate().filter(|(_, row)| row.place().is_some()).map(|(index, _)| index);
+			rows.collect::<Vec<_>>()
+		});
+		assert_eq!(lines.len(), 4);
+		for index in &lines[..2] {
+			let selector = ["diff 0", "diff 1", "diff 2", "diff 3", "diff 4", "diff 5", "diff 6"][*index];
+			shown.click(selector, Modifiers::command());
+		}
+		shown.click("restore hunk 0", Modifiers::none());
+		shown.until("asked", |shown| shown.asks().then_some(()));
+		assert_eq!(read(), "one\n2\nthree\n");
+		shown.cx.simulate_keystrokes("enter");
+		shown.until("restored", |_| (read() == "1\n2\nthree\n").then_some(()));
+		shown.settle();
+		shown.cx.simulate_keystrokes("cmd-z");
+		shown.until("undone", |_| (read() == "one\n2\nthree\n").then_some(()));
 	}
 
 	#[test]

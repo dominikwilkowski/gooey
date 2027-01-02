@@ -1,5 +1,5 @@
 use {
-	super::{Named, Naming, Parts, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
+	super::{Named, Naming, Part, Parts, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -57,12 +57,15 @@ pub enum Action {
 		target: Target,
 		onto: Target,
 	},
-	/// puts one change into another one, which gets this description
+	/// puts one change into another one, or only some parts of it, and that one gets this description
 	Squash {
 		from: Seen,
 		into: Seen,
+		parts: Option<Parts>,
 		message: String,
 	},
+	/// takes some lines of the current change back to what its parents have
+	RestoreLines(Part),
 	/// takes some of a change into one of its own below the rest, which keeps the description and the bookmarks
 	Split {
 		change: Seen,
@@ -200,6 +203,11 @@ impl Action {
 			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
 			Self::Squash { from, into, .. } => {
 				(["Squashing", "Squashed", "Squash failed:"], format!("{} into {}", named(&from.target), named(&into.target)))
+			}
+			Self::RestoreLines(part) => {
+				let path = part.file.new_path.as_ref().or(part.file.old_path.as_ref());
+				let what = format!("lines of {}", path.map(|path| path.display().to_string()).unwrap_or_default());
+				(["Restoring", "Restored", "Restore failed:"], what)
 			}
 			Self::Split { change, .. } => (["Splitting", "Split", "Split failed:"], named(&change.target)),
 			Self::RestoreVersion { target, when, .. } => {
@@ -352,7 +360,8 @@ impl Repository {
 				let duplicate = Invocation::jj(Effect::Writes, self.folder(), &["duplicate"]).option(place, onto.revset());
 				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
 			}
-			Action::Squash { from, into, message } => self.squash(&from, &into, message, &alone).await,
+			Action::Squash { from, into, parts, message } => self.squash(&from, &into, parts.as_ref(), message, &alone).await,
+			Action::RestoreLines(part) => self.restore_lines(&part, &alone).await,
 			Action::Split { change, parts, message } => self.split(&change, &parts, message, &alone).await,
 			Action::RestoreVersion { target, version, .. } => self.restore_version(&target, &version, &alone).await,
 			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
@@ -432,6 +441,14 @@ impl Repository {
 		// an editor can save in between, and its edits are not what this did
 		let back = newest.filter(|newest| newest.id != before && !newest.is_save).and_then(Operation::taken_back);
 		Ok(back.map_or(Done::NothingChanged, |back| Done::Made { back, note }))
+	}
+
+	/// the same, where the card has words of its own for it
+	pub(super) async fn made_as(&self, before: &str, title: String, note: String) -> Result<Done, Failure> {
+		Ok(match self.made_since(before, note).await? {
+			Done::Made { back, note } => Done::Made { back: Step { title, ..back }, note },
+			done => done,
+		})
 	}
 
 	/// a commit for as long as nothing has rewritten it, so that jj itself refuses where an editor saved into it since

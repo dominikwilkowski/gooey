@@ -1,5 +1,5 @@
 use {
-	super::{Repository, Seen, Target},
+	super::{Repository, Restored, Seen, Target},
 	crate::{
 		command::{Effect, Invocation, Passage},
 		vcs::{Applied, Body, Done, Failure, FileDiff, Hunk, LineId, Take},
@@ -7,6 +7,7 @@ use {
 	smol::{fs, io::AsyncWriteExt},
 	std::{
 		collections::BTreeSet,
+		ffi::OsStr,
 		fs::File,
 		os::unix::fs::OpenOptionsExt,
 		path::{Component, PathBuf},
@@ -136,7 +137,7 @@ impl Repository {
 	}
 
 	/// runs a command on parts of a change and looks at what came of it, where `holds` is the change that has the
-	/// picked ones then
+	/// picked ones then, unless something else is mixed in there
 	/// jj leaves out a deleted file that is ignored when some of it is to come back, and a setting for line ends could
 	/// change others, so that what is not as it was picked is taken back
 	pub(super) async fn run_on_parts(
@@ -144,7 +145,7 @@ impl Repository {
 		asked: Invocation,
 		prepared: Option<Prepared>,
 		seen: &[&str],
-		holds: &Target,
+		holds: Option<&Target>,
 		alone: &Arc<File>,
 	) -> Result<Done, Failure> {
 		let before = self.latest_operation().await?;
@@ -152,9 +153,9 @@ impl Repository {
 		let made = self.made_since(&before, String::new()).await?;
 		for (path, content) in prepared.iter().flat_map(|prepared| &prepared.files) {
 			// one of several versions of a change has another commit now, which nothing names
-			if let Target::Commit(_) = holds {
+			let Some(holds @ Target::Change(_)) = holds else {
 				break;
-			}
+			};
 			let commit = String::from_utf8_lossy(&self.ask_about(holds, "commit_id").await?).into_owned();
 			if self.text_of(path, Some(&commit)).await.is_ok_and(|now| now == *content) {
 				continue;
@@ -166,6 +167,30 @@ impl Repository {
 			return Err(Failure::NotAsPicked(path.clone()));
 		}
 		Ok(made)
+	}
+
+	/// takes some lines of the current change back to what its parents have, as long as they are as they were seen
+	pub(super) async fn restore_lines(&self, part: &Part, alone: &Arc<File>) -> Result<Done, Failure> {
+		let names = Parts::names(&part.file);
+		let paths = names.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+		let commit = String::from_utf8_lossy(&self.ask_about(&Target::Current, "commit_id").await?).into_owned();
+		if !self.changes_of(OsStr::new(&commit), &paths).await?.contains(&part.file) {
+			return Err(Failure::ChangedSince);
+		}
+		let what = part.file.new_path.as_ref().or(part.file.old_path.as_ref()).map(|path| path.display().to_string());
+		let what = format!("lines of {}", what.unwrap_or_default());
+		// without all of its lines a new file is gone, and not empty
+		let is_one_sided = part.file.old_path.is_none() || part.file.new_path.is_none();
+		if is_one_sided && LineId::changes(Parts::hunks(&part.file)).all(|(line, _)| part.lines.contains(&line)) {
+			return self.restore_files(&Restored { names: Some(names), what }, alone).await;
+		}
+		let before = self.latest_operation().await?;
+		let edit = Invocation::jj(Effect::Writes, self.folder(), &["diffedit"]);
+		let edit = edit.option("--revision", Self::as_seen(&commit));
+		let parts = Parts { whole: Vec::new(), some: vec![part.clone()] };
+		let (edit, _prepared) = self.only(edit, &commit, &parts, Take::Rest).await?;
+		self.run_as_seen(edit, &[&commit], alone).await?;
+		self.made_as(&before, format!("Restore {what}"), String::new()).await
 	}
 
 	/// takes parts of a change into one of their own, which stays the same change, and puts the rest on top of it
@@ -181,7 +206,7 @@ impl Repository {
 			.option("--revision", Self::as_seen(&change.commit))
 			.option("--message", message);
 		let (split, prepared) = self.only(split, &change.commit, parts, Take::Picked).await?;
-		self.run_on_parts(split, prepared, &[&change.commit], &change.target, alone).await
+		self.run_on_parts(split, prepared, &[&change.commit], Some(&change.target), alone).await
 	}
 }
 
@@ -408,5 +433,122 @@ mod tests {
 		fs::write(folder.join("edit"), "1").expect("written");
 		sandbox.jj(&folder, &["status"]);
 		assert_eq!(sandbox.jj_kinds(&folder, "@"), ".gitignore file\nedit file\n");
+	}
+
+	impl Sandbox {
+		/// a file with two edits in the current change, and its diff
+		fn jj_two_edits(&self, name: &'static str) -> (PathBuf, FileDiff) {
+			let folder = self.jj_repository(name);
+			fs::write(folder.join("file"), "1\n2\n3\n4\n5\n").expect("written");
+			fs::write(folder.join("other"), "1\n").expect("written");
+			self.jj(&folder, &["commit", "--message=before"]);
+			fs::write(folder.join("file"), "one\n2\nthree\n4\n5\n").expect("written");
+			fs::write(folder.join("other"), "one\n").expect("written");
+			self.jj(&folder, &["describe", "--message=edits"]);
+			let file = self.jj_changes_of(&folder, "@").into_iter().find(|file| file.is_about("file")).expect("the file");
+			(folder, file)
+		}
+	}
+
+	/// the first edit of the sample, which is the line that went and the one in its place
+	fn first() -> BTreeSet<LineId> {
+		[0, 1].map(|line| LineId { hunk: 0, line }).into()
+	}
+
+	#[test]
+	fn squash_test_only_the_picked_lines_leave_and_the_rest_keeps_its_description() {
+		let sandbox = Sandbox::new();
+		let (folder, file) = sandbox.jj_two_edits("some");
+		let change = sandbox.jj_change(&folder, "@");
+		let squash = Action::Squash {
+			from: sandbox.jj_seen(&folder, "@"),
+			into: sandbox.jj_seen(&folder, "@-"),
+			parts: Some(Parts { whole: Vec::new(), some: vec![Part { file, lines: first() }] }),
+			message: String::from("before and more"),
+		};
+		let done = sandbox.jj_apply(&folder, squash);
+		assert!(matches!(done, Ok(Done::Made { .. })), "{done:?}");
+		assert_eq!(sandbox.jj_file(&folder, "@-", "file").as_deref(), Some(&b"one\n2\n3\n4\n5\n"[..]));
+		assert_eq!(sandbox.jj_file(&folder, "@-", "other").as_deref(), Some(&b"1\n"[..]));
+		assert_eq!(fs::read(folder.join("file")).expect("there"), b"one\n2\nthree\n4\n5\n");
+		assert_eq!(sandbox.jj_change(&folder, "@ & subject(edits)"), change);
+		assert_eq!(sandbox.jj_id(&folder, "@- & subject(\"before and more\")").len(), 40);
+		assert!(sandbox.has_passed());
+	}
+
+	#[test]
+	fn squash_test_lines_go_past_a_change_in_between() {
+		let sandbox = Sandbox::new();
+		let (folder, file) = sandbox.jj_two_edits("past");
+		sandbox.jj(&folder, &["new", "--insert-before=@", "--message=between"]);
+		fs::write(folder.join("file"), "1\n2\n3\n4\n5\nlast\n").expect("written");
+		sandbox.jj(&folder, &["edit", "subject(edits)"]);
+		let now = sandbox.jj_changes_of(&folder, "@").into_iter().find(|now| now.is_about("file")).expect("the file");
+		assert_ne!(now, file);
+		let squash = Action::Squash {
+			from: sandbox.jj_seen(&folder, "@"),
+			into: sandbox.jj_seen(&folder, "subject(before)"),
+			parts: Some(Parts { whole: Vec::new(), some: vec![Part { file: now, lines: first() }] }),
+			message: String::from("before"),
+		};
+		let done = sandbox.jj_apply(&folder, squash);
+		assert!(matches!(done, Ok(Done::Made { .. })), "{done:?}");
+		assert_eq!(sandbox.jj_file(&folder, "subject(before)", "file").as_deref(), Some(&b"one\n2\n3\n4\n5\n"[..]));
+		assert_eq!(fs::read(folder.join("file")).expect("there"), b"one\n2\nthree\n4\n5\nlast\n");
+	}
+
+	#[test]
+	fn restore_lines_test_the_others_stay_and_one_undo_brings_them_back() {
+		let sandbox = Sandbox::new();
+		let (folder, file) = sandbox.jj_two_edits("restored");
+		let restore =
+			|file: &FileDiff, lines| sandbox.jj_apply(&folder, Action::RestoreLines(Part { file: file.clone(), lines }));
+		let read = || String::from_utf8(fs::read(folder.join("file")).expect("there")).expect("text");
+		let done = restore(&file, first());
+		assert!(matches!(done, Ok(Done::Made { .. })), "{done:?}");
+		assert_eq!(read(), "1\n2\nthree\n4\n5\n");
+		assert_eq!(fs::read(folder.join("other")).expect("there"), b"one\n");
+		sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
+		assert_eq!(read(), "one\n2\nthree\n4\n5\n");
+		// an edit that nobody saved yet makes the diff on screen an old one
+		fs::write(folder.join("file"), "one\n2\nthree\n4\n5\n6\n").expect("written");
+		assert_eq!(restore(&file, first()), Err(Failure::ChangedSince));
+		assert_eq!(read(), "one\n2\nthree\n4\n5\n6\n");
+		assert!(sandbox.has_passed());
+	}
+
+	#[test]
+	fn restore_lines_test_new_file_without_any_of_its_lines_is_gone() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("new");
+		fs::write(folder.join("new"), "1\n2\n").expect("written");
+		sandbox.jj(&folder, &["status"]);
+		let file = sandbox.jj_changes_of(&folder, "@").remove(0);
+		let lines = LineId::changes(Parts::hunks(&file)).map(|(line, _)| line).collect::<BTreeSet<_>>();
+		let some = lines.iter().take(1).copied().collect();
+		sandbox.jj_apply(&folder, Action::RestoreLines(Part { file, lines: some })).expect("restored");
+		assert_eq!(fs::read(folder.join("new")).expect("there"), b"2\n");
+		let file = sandbox.jj_changes_of(&folder, "@").remove(0);
+		let lines = LineId::changes(Parts::hunks(&file)).map(|(line, _)| line).collect();
+		sandbox.jj_apply(&folder, Action::RestoreLines(Part { file, lines })).expect("restored");
+		assert!(!folder.join("new").exists());
+	}
+
+	#[test]
+	fn restore_lines_test_all_lines_of_a_renamed_file_leave_its_new_name() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("renamed");
+		let lines = |first: &str| format!("{first}\n{}", "the same\n".repeat(20));
+		fs::write(folder.join("old"), lines("1")).expect("written");
+		sandbox.jj(&folder, &["commit", "--message=before"]);
+		fs::remove_file(folder.join("old")).expect("removed");
+		fs::write(folder.join("new"), lines("one")).expect("written");
+		sandbox.jj(&folder, &["status"]);
+		let file = sandbox.jj_changes_of(&folder, "@").remove(0);
+		assert!(file.old_path.is_some() && file.new_path.is_some(), "{file:?}");
+		let all = LineId::changes(Parts::hunks(&file)).map(|(line, _)| line).collect();
+		sandbox.jj_apply(&folder, Action::RestoreLines(Part { file, lines: all })).expect("restored");
+		assert_eq!(fs::read_to_string(folder.join("new")).expect("there"), lines("1"));
+		assert!(!folder.join("old").exists());
 	}
 }

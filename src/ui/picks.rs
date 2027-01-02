@@ -177,6 +177,11 @@ impl Picks {
 		parts
 	}
 
+	/// whether the words for it are about one thing
+	pub fn is_one(&self) -> bool {
+		["1 file", "1 line"].contains(&&*self.counted())
+	}
+
 	/// what is picked in words, where a file that is picked in part counts by its lines
 	pub fn counted(&self) -> String {
 		let ticks = (0..self.files.len()).map(|file| (file, self.tick(file)));

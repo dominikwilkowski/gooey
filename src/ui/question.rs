@@ -459,6 +459,16 @@ impl Question {
 		)
 	}
 
+	/// asks before some lines of the current change go back to what its parents have
+	pub fn restore_lines(diff: &FileDiff, lines: BTreeSet<LineId>) -> Self {
+		Self::plain(
+			"Restore These Lines?",
+			"Takes the whole hunk, or only the lines you picked, back to the parent of the current change. Undo brings them back.",
+			"Restore",
+			jj::Action::RestoreLines(jj::Part { file: diff.clone(), lines }),
+		)
+	}
+
 	/// asks before a commit that no branch will hold, which is also the case while a rebase waits
 	pub fn commit(head: &Head, action: Action) -> Option<Self> {
 		matches!(head, Head::Detached { .. }).then(|| {
@@ -1077,13 +1087,15 @@ impl Question {
 		{
 			return vec![TickBox::new(Tick::PushesDeletion, "Push the Deletion", None)];
 		}
+		let never_again = || vec![TickBox::new(Tick::NeverAgain, "Don't ask again", None)];
+		if let vcs::Action::Jj(jj::Action::RestoreLines(_)) = &self.action {
+			return never_again();
+		}
 		let Some(action) = self.action.git() else {
 			return Vec::new();
 		};
 		match action {
-			Action::DiscardLines(..) => {
-				vec![TickBox::new(Tick::NeverAgain, "Don't ask again", None)]
-			}
+			Action::DiscardLines(..) => never_again(),
 			Action::Revert(..) => {
 				vec![TickBox::new(Tick::Commits, "Commit the revert right away", only_applied)]
 			}
