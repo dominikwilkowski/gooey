@@ -1,3 +1,6 @@
+mod everyday;
+mod jujutsu;
+
 use {
 	super::DebugWindow,
 	crate::{
@@ -23,6 +26,7 @@ use {
 /// a repository to try things out in, which is made anew each time
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Practice {
+	Everyday,
 	ManyChanges,
 	NoCommits,
 	LongHistory,
@@ -42,16 +46,29 @@ pub enum Practice {
 	NoRepository,
 	NoFolder,
 	Broken,
+	EverydayJj,
 	Bookmarks,
+	RemoteMoved,
+	RemoteGoneJj,
+	ConflictedBookmark,
 	ConflictedChange,
+	SeveralConflicts,
 	DivergentChange,
-	NotColocated,
-	LargeFile,
+	Immutable,
+	Stack,
+	LongEvolution,
+	LongHistoryJj,
+	Workspaces,
 	StaleWorkspace,
+	NotColocated,
+	GitHalfway,
+	LargeFile,
+	Untracked,
 }
 
 impl Practice {
-	pub const ALL: [Self; 25] = [
+	pub const ALL: [Self; 38] = [
+		Self::Everyday,
 		Self::ManyChanges,
 		Self::NoCommits,
 		Self::LongHistory,
@@ -71,22 +88,46 @@ impl Practice {
 		Self::NoRepository,
 		Self::NoFolder,
 		Self::Broken,
+		Self::EverydayJj,
 		Self::Bookmarks,
+		Self::RemoteMoved,
+		Self::RemoteGoneJj,
+		Self::ConflictedBookmark,
 		Self::ConflictedChange,
+		Self::SeveralConflicts,
 		Self::DivergentChange,
-		Self::NotColocated,
-		Self::LargeFile,
+		Self::Immutable,
+		Self::Stack,
+		Self::LongEvolution,
+		Self::LongHistoryJj,
+		Self::Workspaces,
 		Self::StaleWorkspace,
+		Self::NotColocated,
+		Self::GitHalfway,
+		Self::LargeFile,
+		Self::Untracked,
 	];
 
 	fn tool(self) -> Tool {
 		match self {
-			Self::Bookmarks
+			Self::EverydayJj
+			| Self::Bookmarks
+			| Self::RemoteMoved
+			| Self::RemoteGoneJj
+			| Self::ConflictedBookmark
 			| Self::ConflictedChange
+			| Self::SeveralConflicts
 			| Self::DivergentChange
+			| Self::Immutable
+			| Self::Stack
+			| Self::LongEvolution
+			| Self::LongHistoryJj
+			| Self::Workspaces
+			| Self::StaleWorkspace
 			| Self::NotColocated
+			| Self::GitHalfway
 			| Self::LargeFile
-			| Self::StaleWorkspace => Tool::Jj,
+			| Self::Untracked => Tool::Jj,
 			_ => Tool::Git,
 		}
 	}
@@ -94,11 +135,12 @@ impl Practice {
 	/// its name on the button, and that of its folder
 	pub fn label(self) -> &'static str {
 		match self {
+			Self::Everyday | Self::EverydayJj => "Everyday Repository",
 			Self::ManyChanges => "Many Changes",
 			Self::NoCommits => "No Commits Yet",
-			Self::LongHistory => "Long History",
+			Self::LongHistory | Self::LongHistoryJj => "Long History",
 			Self::Remote => "Ahead and Behind",
-			Self::RemoteGone => "Remote Is Gone",
+			Self::RemoteGone | Self::RemoteGoneJj => "Remote Is Gone",
 			Self::Stashes => "Stashes",
 			Self::Trees => "Worktrees and Submodules",
 			Self::Detached => "Detached HEAD",
@@ -119,16 +161,28 @@ impl Practice {
 			Self::NotColocated => "Not Colocated",
 			Self::LargeFile => "Large File",
 			Self::StaleWorkspace => "Stale Workspace",
+			Self::RemoteMoved => "Remote Has Moved On",
+			Self::ConflictedBookmark => "Conflicted Bookmark",
+			Self::SeveralConflicts => "Several Conflicts",
+			Self::Immutable => "Immutable Changes",
+			Self::Stack => "Stack of Changes",
+			Self::LongEvolution => "Long Evolution Log",
+			Self::Workspaces => "Workspaces",
+			Self::GitHalfway => "Git Stopped Halfway",
+			Self::Untracked => "Untracked Files",
 		}
 	}
 
 	fn about(self) -> &'static str {
 		match self {
+			Self::Everyday => "Some weeks of work by four people, with branches, merges, tags, a stash and a worktree",
+			Self::EverydayJj => "The same weeks with bookmarks, a change on the side and a second workspace",
 			Self::ManyChanges => "Staged, unstaged, both, new, renamed, deleted, images, whitespace, long lines",
 			Self::NoCommits => "git init and one new file",
-			Self::LongHistory => "3,000 commits with merges",
+			Self::LongHistory | Self::LongHistoryJj => "3,000 commits with merges",
 			Self::Remote => "Branches, tags, and a local remote to fetch, pull and push",
 			Self::RemoteGone => "Fetch, pull and push really fail here",
+			Self::RemoteGoneJj => "Fetch and push really fail here",
 			Self::Stashes => "Three stashes, one with untracked files",
 			Self::Trees => "A linked worktree, a locked one and a submodule",
 			Self::Detached => "HEAD at an older commit",
@@ -149,6 +203,15 @@ impl Practice {
 			Self::NotColocated => "No .git folder",
 			Self::LargeFile => "A new file over jj's limit of 1 MiB",
 			Self::StaleWorkspace => "Its change was abandoned in another workspace",
+			Self::RemoteMoved => "Fetch for bookmarks that moved, were amended, deleted or are new",
+			Self::ConflictedBookmark => "Moved here and on the remote",
+			Self::SeveralConflicts => "One with three sides and a deleted file, one that's solved on top",
+			Self::Immutable => "Pushed, tagged, and somebody else's bookmark",
+			Self::Stack => "Five changes with many files each, to squash, split and reorder",
+			Self::LongEvolution => "One change, rewritten 50 times",
+			Self::Workspaces => "Three of them, with something to do in each",
+			Self::GitHalfway => "A merge that Git began and didn't finish",
+			Self::Untracked => "snapshot.auto-track only takes .md files",
 		}
 	}
 
@@ -162,7 +225,8 @@ impl Practice {
 		};
 		let label = self.label();
 		let job = Job {
-			key: format!("practice {label}").into(),
+			// both tools have one with the same name
+			key: format!("practice {self:?}").into(),
 			icon: IconName::FolderGit2,
 			doing: format!("Making \u{201c}{label}\u{201d}"),
 			failed: format!("Couldn't make \u{201c}{label}\u{201d}"),
@@ -195,10 +259,13 @@ impl Practice {
 				Bench::written(fs::create_dir_all(&bench.folder))?;
 				return Ok(bench.folder);
 			}
+			// most repositories of jj were one of git before
+			Self::EverydayJj | Self::LongHistoryJj => bench.begin().await?,
 			_ if self.tool() == Tool::Git => bench.begin().await?,
 			_ => bench.begin_jj(self != Self::NotColocated).await?,
 		}
 		match self {
+			Self::Everyday => bench.everyday().await?,
 			Self::ManyChanges => bench.many_changes().await?,
 			Self::NoCommits => bench.write("first.txt", "nothing is committed yet\n")?,
 			Self::LongHistory => bench.long_history().await?,
@@ -267,15 +334,33 @@ impl Practice {
 			}
 			Self::Broken => bench.write(".git/HEAD", "garbage\n")?,
 			Self::Bookmarks => bench.bookmarks().await?,
-			Self::ConflictedChange => {
-				bench.change("shared.txt", "at first\n", "Start").await?;
-				bench.change("shared.txt", "as main has it\n", "Change it on main").await?;
+			Self::EverydayJj => bench.everyday_in_jj().await?,
+			Self::RemoteMoved => bench.remote_moved().await?,
+			Self::RemoteGoneJj => {
+				bench.change("README.md", "a remote that went away\n", "Start").await?;
 				bench.jj(&["bookmark", "create", "main", "--revision=@-"]).await?;
-				bench.jj(&["new", "main-"]).await?;
-				bench.change("shared.txt", "as topic has it\n", "Change it on topic").await?;
-				bench.jj(&["bookmark", "create", "topic", "--revision=@-"]).await?;
+				bench.jj(&["git", "remote", "add", "origin", "/nowhere/gone.git"]).await?;
+			}
+			Self::ConflictedBookmark => bench.conflicted_bookmark().await?,
+			Self::ConflictedChange => {
+				bench.two_sides().await?;
 				bench.jj(&["new", "main", "topic", "--message=Merge topic"]).await?;
 			}
+			Self::SeveralConflicts => bench.several_conflicts().await?,
+			Self::Immutable => bench.immutable().await?,
+			Self::Stack => bench.stack().await?,
+			Self::LongEvolution => bench.long_evolution().await?,
+			Self::LongHistoryJj => {
+				bench.long_history().await?;
+				bench.begin_jj(true).await?;
+			}
+			Self::Workspaces => bench.workspaces().await?,
+			Self::GitHalfway => {
+				bench.two_sides().await?;
+				bench.jj(&["new", "main"]).await?;
+				bench.stops(&["merge", "--no-edit", "topic"]).await?;
+			}
+			Self::Untracked => bench.untracked().await?,
 			Self::DivergentChange => {
 				bench.change("idea.txt", "an idea\n", "An idea").await?;
 				bench.jj(&["describe", "@-", "--message=The idea, as one says it"]).await?;
@@ -290,16 +375,7 @@ impl Practice {
 				bench.write("README.md", "a larger file beside it\n")?;
 				bench.write("large.bin", vec![0; 2 * 1024 * 1024])?;
 			}
-			Self::StaleWorkspace => {
-				bench.change("README.md", "two workspaces\n", "Start").await?;
-				bench.write("edited.txt", "saved\n")?;
-				let beside = bench.folder.with_file_name("beside");
-				let add = Invocation::jj(Effect::Writes, &bench.folder, &["workspace", "add"]);
-				bench.must(add.operand(beside.as_os_str())?).await?;
-				let beside = Bench { runner: Arc::clone(&bench.runner), folder: beside };
-				beside.jj(&["abandon", "default@"]).await?;
-				bench.write("edited.txt", "saved, and this isn't yet\n")?;
-			}
+			Self::StaleWorkspace => bench.stale_workspace().await?,
 			Self::NoRepository | Self::NoFolder => {}
 		}
 		Ok(bench.folder)
@@ -368,42 +444,13 @@ impl Bench {
 		self.git(&["init", "--quiet", "--initial-branch=main"]).await
 	}
 
-	async fn jj(&self, options: &[&'static str]) -> Result<(), Failure> {
-		self.must(Invocation::jj(Effect::Writes, &self.folder, options)).await
-	}
-
-	async fn begin_jj(&self, colocated: bool) -> Result<(), Failure> {
-		Self::written(fs::create_dir_all(&self.folder))?;
-		self.jj(&["git", "init", if colocated { "--colocate" } else { "--no-colocate" }]).await
-	}
-
-	/// writes a file and begins a new change after the one that it goes into
-	async fn change(&self, file: &str, content: &str, message: &str) -> Result<(), Failure> {
-		self.write(file, content)?;
-		self.must(Invocation::jj(Effect::Writes, &self.folder, &["commit"]).option("--message", message)).await
-	}
-
-	/// a bookmark that is ahead of its remote, and an old one that leaves main where the list leaves commits out
-	async fn bookmarks(&self) -> Result<(), Failure> {
+	/// an empty remote in a folder beside the repository
+	async fn remote_beside(&self) -> Result<(), Failure> {
 		let there = self.folder.with_file_name("remote.git");
 		let make = self.invocation(&["init", "--quiet", "--bare", "--initial-branch=main"]);
 		self.must(make.operand(there.as_os_str())?).await?;
-		let add = Invocation::jj(Effect::Writes, &self.folder, &["git", "remote", "add"]);
-		self.must(add.operand("origin")?.operand(there.as_os_str())?).await?;
-		self.change("README.md", "a repository with bookmarks\n", "Start").await?;
-		self.change("idea.txt", "an old idea\n", "An old idea").await?;
-		self.jj(&["bookmark", "create", "old-idea", "--revision=@-"]).await?;
-		self.jj(&["new", "old-idea-"]).await?;
-		for (text, message) in [("one\n", "One"), ("two\n", "Two"), ("three\n", "Three"), ("four\n", "Four")] {
-			self.change("numbers.txt", text, message).await?;
-		}
-		self.jj(&["bookmark", "create", "main", "--revision=@-"]).await?;
-		self.change("login.txt", "log in\n", "Add a login").await?;
-		self.jj(&["bookmark", "create", "feature/login", "--revision=@-"]).await?;
-		self.jj(&["git", "push", "--bookmark=main", "--bookmark=feature/login"]).await?;
-		self.change("login.txt", "log in with a password\n", "Ask for a password").await?;
-		self.jj(&["bookmark", "move", "feature/login", "--to=@-"]).await?;
-		self.write("login.txt", "log in with a password, and not done yet\n")
+		let add = self.invocation(&["remote", "add"]);
+		self.must(add.operand("origin")?.operand(there.as_os_str())?).await
 	}
 
 	fn write(&self, file: &str, content: impl AsRef<[u8]>) -> Result<(), Failure> {
@@ -536,11 +583,7 @@ impl Bench {
 
 	/// a branch that is ahead of its remote and behind it, others of every kind, and tags
 	async fn remote(&self) -> Result<(), Failure> {
-		let there = self.folder.with_file_name("remote.git");
-		let make = self.invocation(&["init", "--quiet", "--bare", "--initial-branch=main"]);
-		self.must(make.operand(there.as_os_str())?).await?;
-		let add = self.invocation(&["remote", "add"]);
-		self.must(add.operand("origin")?.operand(there.as_os_str())?).await?;
+		self.remote_beside().await?;
 		self.commit("README.md", "a repository with a remote\n", "Start").await?;
 		self.git(&["tag", "v0.1.0"]).await?;
 		self.git(&["checkout", "--quiet", "-b", "feature/login"]).await?;
@@ -616,7 +659,7 @@ mod tests {
 	use {
 		super::{Bench, Practice},
 		crate::{
-			jj::{HeldBack, Repository},
+			jj::{HeldBack, Repository, Target},
 			sandbox::Sandbox,
 			ui::image_heading::ImageHeading,
 			vcs::{Commit, Edge, Failure, Head, Revision, Tool},
@@ -671,20 +714,54 @@ mod tests {
 				continue;
 			};
 			let saved = smol::block_on(repository.reading(true)).saved;
+			let is_halfway = matches!(saved, Err(HeldBack::GitHalfway(_)));
+			assert_eq!(is_halfway, practice == Practice::GitHalfway, "{practice:?}: {saved:?}");
 			let is_stale = matches!(saved, Err(HeldBack::Stale));
 			assert_eq!(is_stale, practice == Practice::StaleWorkspace, "{practice:?}");
 			let leaves_out = saved.is_ok_and(|saved| !saved.left_out.is_empty());
-			assert_eq!(leaves_out, practice == Practice::LargeFile, "{practice:?}");
+			let leaves_some = [Practice::LargeFile, Practice::Untracked].contains(&practice);
+			assert_eq!(leaves_out, leaves_some, "{practice:?}");
 			let history = smol::block_on(repository.history(0, 100)).unwrap_or_else(|error| panic!("{practice:?}: {error}"));
 			let any = |is: fn(&Revision) -> bool| {
 				let mut revisions = history.iter().filter_map(|commit: &Commit| commit.revision.as_deref());
 				revisions.any(is)
 			};
-			assert_eq!(any(|revision| revision.is_conflicted), practice == Practice::ConflictedChange, "{practice:?}");
+			let has_conflict = [Practice::ConflictedChange, Practice::SeveralConflicts].contains(&practice);
+			assert_eq!(any(|revision| revision.is_conflicted), has_conflict, "{practice:?}");
 			assert_eq!(any(Revision::is_divergent), practice == Practice::DivergentChange, "{practice:?}");
 			let mut edges = history.iter().flat_map(|commit| &commit.edges);
 			let has_gap = edges.any(|edge| matches!(edge, Edge::Indirect(_)));
-			assert_eq!(has_gap, practice == Practice::Bookmarks, "{practice:?}");
+			assert_eq!(has_gap, [Practice::EverydayJj, Practice::Bookmarks].contains(&practice), "{practice:?}");
+			let references = sandbox.jj_references(&folder);
+			let is_torn = references.branches.iter().any(|bookmark| bookmark.also_at.is_some());
+			assert_eq!(is_torn, practice == Practice::ConflictedBookmark, "{practice:?}");
+			let is_so = match practice {
+				Practice::EverydayJj => {
+					let authors = history.iter().map(|commit| &commit.author).collect::<BTreeSet<_>>();
+					authors.len() >= 3 && references.tags.len() == 2 && references.workspaces.len() == 2
+				}
+				Practice::Workspaces => references.workspaces.len() == 3,
+				Practice::LongEvolution => smol::block_on(repository.evolution(&Target::Current)).expect("it").len() >= 50,
+				Practice::LongHistoryJj => history.len() == 100,
+				Practice::Immutable => {
+					let revisions = history.iter().filter_map(|commit| commit.revision.as_ref());
+					// main, the tag and the bookmark of somebody else
+					revisions.filter(|revision| revision.immutable.is_some()).count() >= 3
+				}
+				Practice::RemoteMoved => {
+					let before = references.remote_branches;
+					sandbox.jj(&folder, &["git", "fetch"]);
+					let after = sandbox.jj_references(&folder).remote_branches;
+					let moved = |name: &str| {
+						let [before, after] = [&before, &after].map(|all| all.iter().find(|branch| branch.name == name));
+						before.map(|branch| &branch.commit) != after.map(|branch| &branch.commit)
+					};
+					let names = ["main", "feature/ahead", "feature/amended", "feature/deleted", "feature/new"];
+					names.iter().all(|name| moved(&format!("origin/{name}")))
+				}
+				_ => true,
+			};
+			assert!(is_so, "{practice:?}");
 		}
 	}
 
