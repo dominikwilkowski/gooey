@@ -3,8 +3,8 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		vcs::{
-			Blobs, Body, ChangeId, Details, Failure, Field, FileDiff, FileStatus, Hunk, Line, LineKind, Parent, Person,
-			Revision, Signature, SignedBy, Unreadable,
+			Blobs, Body, ChangeId, Details, Failure, Field, FileDiff, FileStatus, Hunk, Line, LineCounts, LineKind, Parent,
+			Person, Revision, Signature, SignedBy, Unreadable,
 		},
 	},
 	std::{
@@ -295,6 +295,14 @@ impl Repository {
 	/// what the current change does to one of its files
 	pub async fn changes_in(&self, file: &FileStatus) -> Result<Vec<FileDiff>, Failure> {
 		self.changed(None, &[&file.path]).await
+	}
+
+	/// how many lines the current change adds and removes
+	pub async fn changed_lines(&self) -> Result<LineCounts, Failure> {
+		// in the way git prints them, for all files at once
+		let counts = "self.diff().stat().total_added() ++ \"\\t\" ++ self.diff().stat().total_removed() ++ \"\\t\\n\"";
+		let shown = self.shown(None, String::from(counts)).await?;
+		LineCounts::parse(&shown).ok_or(Failure::Unreadable(Unreadable::Diff))
 	}
 
 	async fn changed(&self, commit: Option<&OsStr>, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {

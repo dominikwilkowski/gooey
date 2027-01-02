@@ -32,8 +32,8 @@ use {
 		git::StashedFile,
 		jj::{self, Conflicts},
 		vcs::{
-			self, Body, Change, ChangeId, Commit, Details, DraftFile, Failure, FileDiff, Immutable, LineKind, Person,
-			Revision, Tool,
+			self, Change, ChangeId, Commit, Details, DraftFile, Failure, FileDiff, Immutable, LineCounts, Person, Revision,
+			Tool,
 		},
 	},
 	gpui::{
@@ -187,7 +187,8 @@ struct Content {
 	fields: Vec<(&'static str, Value)>,
 	message: SharedString,
 	files: Vec<ChangedFile>,
-	summary: SharedString,
+	/// nothing where a file is too large for its lines to be counted
+	lines: Option<LineCounts>,
 	is_merge: bool,
 	/// what is in conflict, where jj says that something is
 	conflicts: Option<Conflicts>,
@@ -204,7 +205,7 @@ impl Content {
 			// the line feeds that end a message would only be an empty line below it
 			message: SharedString::from(MessageView::with_its_lines(String::from_utf8_lossy(&details.message).trim_end())),
 			files: files.iter().map(ChangedFile::of).collect(),
-			summary: SharedString::from(Self::summary(files)),
+			lines: LineCounts::of(files),
 			is_merge: details.parents.len() > 1,
 			conflicts: None,
 		}
@@ -255,28 +256,6 @@ impl Content {
 			],
 		};
 		fields.into_iter().filter(|(_, value)| !value.is_empty()).collect()
-	}
-
-	/// how much the commit changed, in words
-	/// only the files where one of them is too large to show, because its lines were not counted
-	fn summary(files: &[FileDiff]) -> String {
-		let count = |kind: LineKind| {
-			let hunks = files.iter().filter_map(|file| match &file.body {
-				Body::Text(hunks) => Some(hunks),
-				Body::Binary | Body::Conflict(_) | Body::TooLarge => None,
-			});
-			let lines = hunks.flatten().flat_map(|hunk| &hunk.lines);
-			lines.filter(|line| line.kind == kind).count()
-		};
-		let changed = Changeset::counted(files.len(), "changed file", "changed files");
-		if files.iter().any(|file| file.body == Body::TooLarge) {
-			return format!("Showing {changed}");
-		}
-		format!(
-			"Showing {changed} with {} and {}",
-			Changeset::counted(count(LineKind::Added), "addition", "additions"),
-			Changeset::counted(count(LineKind::Removed), "deletion", "deletions")
-		)
 	}
 }
 
@@ -951,6 +930,7 @@ impl Changeset {
 			true => "Collapse All",
 			false => "Expand All",
 		};
+		let files = Self::counted(content.files.len(), "file", "files");
 		h_flex()
 			.flex_none()
 			.h(px(28.))
@@ -966,7 +946,13 @@ impl Changeset {
 					.custom(Gooey::quiet(cx))
 					.on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
 			)
-			.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(content.summary.clone()))
+			.child(
+				h_flex()
+					.min_w_0()
+					.gap_2()
+					.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(files))
+					.children(content.lines.map(|lines| lines.render(cx))),
+			)
 	}
 
 	/// what stands in the place of the files where there are none
@@ -1546,7 +1532,7 @@ mod tests {
 				describe_area::DescribeArea, diff_row::DiffRow, history::History, image_heading::ImageHeading,
 				session::Session, stashes::Stashes,
 			},
-			vcs::{Body, Change, ChangeId, Details, FileDiff, Parent, Person, Revision},
+			vcs::{Body, Change, ChangeId, Details, FileDiff, LineCounts, Parent, Person, Revision},
 		},
 		gpui::{
 			App, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
@@ -1826,16 +1812,17 @@ mod tests {
 	}
 
 	#[test]
-	fn summary_test_counts_files_and_lines_in_words() {
+	fn lines_test_files_without_lines_count_for_nothing() {
 		let parsed = |diff: &str| FileDiff::parse(diff.as_bytes()).expect("a readable diff");
 		let one = parsed("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n");
-		assert_eq!(Content::summary(&one), "Showing 1 changed file with 1 addition and 1 deletion");
+		assert_eq!(LineCounts::of(&one), Some(LineCounts { added: 1, removed: 1 }));
 		let more = parsed(
 			"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,4 @@\n one\n+two\n+three\n four\ndiff --git a/b b/b\nindex 12ab..34cd 100644\nBinary files a/b and b/b differ\n",
 		);
-		assert_eq!(Content::summary(&more), "Showing 2 changed files with 2 additions and 0 deletions");
+		assert_eq!(more.len(), 2);
+		assert_eq!(LineCounts::of(&more), Some(LineCounts { added: 2, removed: 0 }));
 		// a commit that changed nothing, as git allows
-		assert_eq!(Content::summary(&[]), "Showing 0 changed files with 0 additions and 0 deletions");
+		assert_eq!(LineCounts::of(&[]), Some(LineCounts::default()));
 	}
 
 	#[test]
@@ -1984,7 +1971,8 @@ mod tests {
 			content.message.as_ref(),
 			"subject  \n  \n\tindented body  \n  \n- a list  \n  \nSigned-off-by: somebody  \n"
 		);
-		assert_eq!(content.summary.as_ref(), "Showing 1 changed file with 1 addition and 1 deletion");
+		assert_eq!(content.files.len(), 1);
+		assert_eq!(content.lines, Some(LineCounts { added: 1, removed: 1 }));
 		assert_eq!(content.files.len(), 1);
 		assert_eq!(content.files[0].name.as_ref(), "file");
 		// the heading of the chunk and the two lines
@@ -2004,7 +1992,7 @@ mod tests {
 	}
 
 	#[test]
-	fn summary_test_file_too_long_to_show_is_not_counted_as_unchanged() {
+	fn lines_test_file_too_long_to_show_is_not_counted_as_unchanged() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.committed("long", &[("small", b"1\n")]);
 		let long = "x\n".repeat(FileDiff::LINE_LIMIT + 1);
@@ -2013,8 +2001,7 @@ mod tests {
 			smol::block_on(sandbox.open(&folder).changes_of(OsStr::new("HEAD"), &[])).expect("the changes are readable");
 		assert_eq!(files.len(), 1);
 		// no count is honest, and none at all is wrong for a file with that many new lines
-		let summary = Content::summary(&files);
-		assert!(!summary.contains(" 0 additions"), "{summary}");
+		assert_eq!(LineCounts::of(&files), None);
 	}
 
 	#[test]
@@ -2059,20 +2046,20 @@ mod tests {
 				"note: No newline at end of file",
 			]
 		);
-		assert_eq!(Content::summary(&files), "Showing 1 changed file with 1 addition and 1 deletion");
+		assert_eq!(LineCounts::of(&files), Some(LineCounts { added: 1, removed: 1 }));
 	}
 
 	#[test]
-	fn summary_test_files_are_counted_and_lines_are_not_where_one_file_is_too_large_to_show() {
+	fn lines_test_none_are_counted_where_one_file_is_too_large_to_show() {
 		let parsed = |diff: &str| FileDiff::parse(diff.as_bytes()).expect("a readable diff");
 		let mut files = parsed(
 			"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n",
 		);
-		assert_eq!(Content::summary(&files), "Showing 2 changed files with 2 additions and 2 deletions");
+		assert_eq!(LineCounts::of(&files), Some(LineCounts { added: 2, removed: 2 }));
 		// the lines of the other file alone would be a count of something else
 		files[1].body = Body::TooLarge;
-		assert_eq!(Content::summary(&files), "Showing 2 changed files");
-		assert_eq!(Content::summary(&files[1..]), "Showing 1 changed file");
+		assert_eq!(LineCounts::of(&files), None);
+		assert_eq!(LineCounts::of(&files[1..]), None);
 	}
 
 	#[test]
@@ -2800,9 +2787,9 @@ mod tests {
 		let stash = sandbox.text(&folder, &["rev-parse", "stash@{0}"]);
 		let mut cx = TestAppContext::single();
 		cx.update(gpui_component::init);
-		for (of_stashes, files, summary) in [
-			(true, &["file", "new"][..], "Showing 2 changed files with 2 additions and 1 deletion"),
-			(false, &["file"], "Showing 1 changed file with 1 addition and 1 deletion"),
+		for (of_stashes, files, lines) in [
+			(true, &["file", "new"][..], LineCounts { added: 2, removed: 1 }),
+			(false, &["file"], LineCounts { added: 1, removed: 1 }),
 		] {
 			let repository = sandbox.open(&folder);
 			let (view, cx) = cx.add_window_view(|_, cx| {
@@ -2818,7 +2805,7 @@ mod tests {
 				let content = shown.content.ready().expect("read");
 				let names = content.files.iter().map(|file| file.name.as_ref());
 				assert_eq!(names.collect::<Vec<_>>(), files);
-				assert_eq!(content.summary.as_ref(), summary);
+				assert_eq!(content.lines, Some(lines));
 			});
 		}
 	}

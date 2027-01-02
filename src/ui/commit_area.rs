@@ -3,6 +3,7 @@ use {
 		announcement::Announcement,
 		committer_menu::CommitterMenu,
 		draft::Draft,
+		line_counts::WorkingLines,
 		message_editor::{Edited, MessageEditor},
 		off::Off,
 		question::Question,
@@ -171,6 +172,7 @@ pub struct CommitArea {
 	afterwards: FocusHandle,
 	/// whether the button takes everything out again
 	unstages: bool,
+	lines: Entity<WorkingLines>,
 	_subscriptions: [Subscription; 8],
 }
 
@@ -236,6 +238,7 @@ impl CommitArea {
 					}
 				}),
 			],
+			lines: WorkingLines::new(&session, cx),
 			session,
 			repository,
 			editor,
@@ -635,6 +638,7 @@ impl Render for CommitArea {
 			.child(fields)
 			.child(h_flex().child(CommitterMenu::new(&self.session)))
 			.child(h_flex().justify_between().child(all).child(commit))
+			.child(self.lines.clone())
 	}
 }
 

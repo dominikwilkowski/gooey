@@ -47,6 +47,7 @@ mod identity_preferences;
 mod image_difference;
 mod image_heading;
 mod key_creation;
+mod line_counts;
 mod main_window;
 mod message_editor;
 mod message_highlight;

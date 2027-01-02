@@ -24,7 +24,9 @@ use {
 			sticky::StickyHeading,
 			working_copy::WorkingCopy,
 		},
-		vcs::{Branch, Change, Commit, Conflict, Edge, FileState, Immutable, NamedGraph, References, Tool, Waiting},
+		vcs::{
+			Branch, Change, Commit, Conflict, Edge, FileState, Immutable, LineCounts, NamedGraph, References, Tool, Waiting,
+		},
 	},
 	gpui::{
 		App, AppContext, AssetSource, Context, Div, Entity, Hsla, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -491,6 +493,8 @@ impl Render for Drawings {
 				 dashed or ends."
 			}
 		};
+		let counts = [(0, 0), (2, 0), (1, 3), (111, 27), (8, 52), (12_345, 1)];
+		let counts = counts.map(|(added, removed)| h_flex().child(LineCounts { added, removed }.render(cx)));
 		let whole = self.whole.iter().map(|view| {
 			div().w_full().h(px(230.)).border_1().border_color(theme.border).overflow_hidden().child(view.clone())
 		});
@@ -499,6 +503,14 @@ impl Render for Drawings {
 				DebugWindow::section("A Diff", "Click a line to pick it, and scroll sideways past both ends.", cx).child(diff),
 			)
 			.child(DebugWindow::section("The Graph", about, cx).child(v_flex().children(graph)))
+			.child(
+				DebugWindow::section(
+					"Added and Removed Lines",
+					"Up to five lines have a square each, and more of them share all five.",
+					cx,
+				)
+				.child(v_flex().gap_1().children(counts)),
+			)
 			.child(
 				DebugWindow::section(
 					"A Conflict Without Lines",

@@ -1,7 +1,7 @@
 use {
 	super::{
-		Action, Blame, Commit, Content, Details, Done, Failure, FileDiff, FileStatus, References, Search, Signature,
-		SignedBy, Tool, Undoable, Version, VersionContent, Waiting,
+		Action, Blame, Commit, Content, Details, Done, Failure, FileDiff, FileStatus, LineCounts, References, Search,
+		Signature, SignedBy, Tool, Undoable, Version, VersionContent, Waiting,
 	},
 	crate::{
 		command::Runner,
@@ -235,6 +235,14 @@ impl Repository {
 		match self {
 			Self::Git(repository) => repository.changes_in(file, side).await,
 			Self::Jj(repository) => repository.changes_in(file).await,
+		}
+	}
+
+	/// how many lines go into the next commit, or are in the current change of jj
+	pub async fn working_lines(&self) -> Result<LineCounts, Failure> {
+		match self {
+			Self::Git(repository) => repository.staged_lines().await,
+			Self::Jj(repository) => repository.changed_lines().await,
 		}
 	}
 

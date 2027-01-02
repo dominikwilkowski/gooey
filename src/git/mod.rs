@@ -88,9 +88,9 @@ use {
 		command::{Effect, Invocation, Redacted, Runner},
 		vcs::{
 			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, DraftFile,
-			Edge, Failure, Field, FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, Parent, PartialError, Person,
-			Place, References, RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take, Unreadable, Upstream, Version,
-			VersionContent, Waiting,
+			Edge, Failure, Field, FileDiff, FileState, FileStatus, Head, Hunk, LineCounts, LineId, Mapping, Parent,
+			PartialError, Person, Place, References, RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take,
+			Unreadable, Upstream, Version, VersionContent, Waiting,
 		},
 	},
 	history::Starts,
@@ -290,6 +290,16 @@ impl Repository {
 		}
 		let invocation = Invocation::git(Effect::Reads, &self.folder, &options).paths(paths);
 		self.read_diff(invocation, paths).await
+	}
+
+	/// how many lines are staged
+	pub async fn staged_lines(&self) -> Result<LineCounts, Failure> {
+		self.check_programs().await?;
+		let options =
+			["diff", "--cached", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"];
+		let counted = Invocation::git(Effect::Reads, &self.folder, &options);
+		let output = Self::read(&self.runner, counted, Warnings::AreBesideThePoint).await?;
+		LineCounts::parse(&output).ok_or(Failure::Unreadable(Unreadable::Diff))
 	}
 
 	/// what changed in one file of the status on one side

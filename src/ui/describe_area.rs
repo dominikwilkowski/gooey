@@ -2,6 +2,7 @@ use {
 	super::{
 		Commit,
 		draft::Draft,
+		line_counts::WorkingLines,
 		message_editor::{Edited, MessageEditor},
 		off::Off,
 		session::{Finished, Session},
@@ -50,6 +51,8 @@ pub struct DescribeArea {
 	target: Target,
 	/// whether the files on the disk belong to it, which has its fields for as long as that is so
 	is_current: bool,
+	/// how much is in it, which the details of any other change say already
+	lines: Option<Entity<WorkingLines>>,
 	author: Person,
 	/// what jj has, which the fields began with
 	described: String,
@@ -124,6 +127,7 @@ impl DescribeArea {
 						}
 					}),
 				],
+				lines: is_current.then(|| WorkingLines::new(&session, cx)),
 				session,
 				change: letters,
 				commit: details.hash.clone(),
@@ -466,6 +470,7 @@ impl Render for DescribeArea {
 			.children(told)
 			.children(author)
 			.child(buttons)
+			.children(self.lines.clone())
 	}
 }
 

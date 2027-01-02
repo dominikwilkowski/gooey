@@ -9,6 +9,7 @@ mod draft_file;
 mod failure;
 mod field;
 mod graph;
+mod line_counts;
 mod partial;
 mod past;
 mod references;
@@ -31,6 +32,7 @@ pub use {
 	draft_file::DraftFile,
 	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment, Stroke},
+	line_counts::LineCounts,
 	partial::{Applied, LineId, PartialError, Take},
 	past::{Back, Past},
 	references::{Branch, Gone, Mapping, Place, References, RemoteBranch, Tag, Workspace},
