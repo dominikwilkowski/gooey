@@ -53,6 +53,8 @@ pub enum CommitMenu {
 	CreateTag,
 	/// pushes this and what is below it, while the rest waits
 	Push,
+	/// the ways out for a change that has several versions
+	Solve,
 	/// another folder for the repository, which only jj offers for any change
 	AddWorkspace,
 }
@@ -113,8 +115,9 @@ impl CommitMenu {
 		&[Self::CreateBranch, Self::CreateTag],
 		&[Self::Push],
 	];
-	const OF_JJ: [&'static [Self]; 7] = [
+	const OF_JJ: [&'static [Self]; 8] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
+		&[Self::Solve],
 		&[Self::New, Self::Edit],
 		&[Self::Resolve, Self::Describe, Self::Split, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
@@ -160,6 +163,7 @@ impl CommitMenu {
 				format!("{}\u{2026}", of_change("Create New Bookmark at"))
 			}
 			Self::CreateTag if commit.revision.is_some() => format!("{}\u{2026}", of_change("Create New Tag at")),
+			Self::Solve => format!("{}\u{2026}", of_change("Solve")),
 			Self::AddWorkspace => format!("{}\u{2026}", of_change("Add New Workspace at")),
 			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
 			Self::CreateTag => format!("{}\u{2026}", named("Create New Tag from")),
@@ -201,6 +205,11 @@ impl CommitMenu {
 				Chosen::Show(Topic::Push(Some(PushWanted { change: Self::target(commit), picked: None })))
 			}
 			Self::Push => Chosen::PushTo(commit.hash.clone()),
+			Self::Solve => {
+				let revision = commit.revision.as_ref();
+				let letters = revision.map(|own| own.change.letters.clone()).unwrap_or_default();
+				Chosen::Show(Topic::Repair(jj::About::Divergent(letters)))
+			}
 			Self::AddWorkspace => Chosen::Workspace(Self::target(commit), Self::short(commit)),
 		}
 	}
@@ -241,6 +250,17 @@ impl CommitMenu {
 		}
 	}
 
+	/// whether the entry has anything to do with this commit
+	fn is_about(self, commit: &Commit) -> bool {
+		let revision = commit.revision.as_ref();
+		match self {
+			Self::Solve => revision.is_some_and(|revision| revision.is_divergent()),
+			Self::Resolve => revision.is_some_and(|revision| revision.is_conflicted),
+			// nobody made the first change of all, and nothing but a new one on top can come of it
+			_ => self.is_for_root() || revision.is_none_or(|revision| !revision.change.is_root()),
+		}
+	}
+
 	fn is_for_root(self) -> bool {
 		matches!(self, Self::CopyChange | Self::CopyHash | Self::CopyInfo | Self::New)
 	}
@@ -265,17 +285,14 @@ impl CommitMenu {
 		let open = session.read(cx);
 		let groups = Self::groups(open.repository.tool());
 		let (moves_head, checked_out) = (open.moves_head(), open.status.ready().map(|status| &status.head));
-		// nobody made the first change of all, and nothing but a new one on top can come of it
-		let is_root = commit.revision.as_ref().is_some_and(|revision| revision.change.is_root());
-		let is_conflicted = commit.revision.as_ref().is_some_and(|revision| revision.is_conflicted);
-		let is_there = |entry: Self| (!is_root || entry.is_for_root()) && (is_conflicted || entry != Self::Resolve);
 		let session = session.downgrade();
 		let head = Session::head_in_words(&session, cx);
-		for (number, group) in groups.iter().enumerate() {
+		let groups = groups.iter().map(|group| group.iter().filter(|entry| entry.is_about(commit)).collect::<Vec<_>>());
+		for (number, group) in groups.filter(|group| !group.is_empty()).enumerate() {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in group.iter().filter(|entry| is_there(**entry)) {
+			for entry in group {
 				let (commit, session) = (commit.clone(), session.clone());
 				let is_off = entry.is_off(&commit, checked_out, moves_head);
 				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(is_off);
@@ -297,7 +314,7 @@ mod tests {
 			git::{Action, Done},
 			jj::{self, Target},
 			sandbox::Sandbox,
-			ui::question::Field,
+			ui::{question::Field, screen::Topic},
 			vcs::{self, ChangeId, Commit, Head, Immutable, Revision, Tool},
 		},
 		jiff::tz::TimeZone,
@@ -360,6 +377,7 @@ mod tests {
 				"Copy Change ID",
 				"Copy Commit ID",
 				"Copy Commit Details",
+				"Solve \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"New Change on Top",
 				edit,
 				"Resolve Conflicts\u{2026}",
@@ -379,6 +397,12 @@ mod tests {
 			]
 		);
 		let (copies, actions) = entries.split_at(3);
+		let (solve, actions) = actions.split_at(1);
+		let solve = solve[0].chosen(&commit, &TimeZone::UTC);
+		assert!(
+			matches!(&solve, Chosen::Show(Topic::Repair(jj::About::Divergent(letters))) if *letters == "k".repeat(32)),
+			"{solve:?}"
+		);
 		let version = || Target::Commit(commit.hash.clone());
 		for (entry, expected) in actions.iter().zip([jj::Action::New(version()), jj::Action::Edit(version())]) {
 			let chosen = entry.chosen(&commit, &TimeZone::UTC);

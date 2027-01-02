@@ -181,7 +181,7 @@ impl Remoting {
 
 impl Repository {
 	/// a name as jj reads the ones that are new to it, which would otherwise be a syntax error with a `#` in it
-	fn new_name(name: &OsStr) -> String {
+	pub(super) fn new_name(name: &OsStr) -> String {
 		Invocation::quoted(&name.to_string_lossy())
 	}
 

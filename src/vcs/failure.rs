@@ -90,6 +90,8 @@ pub enum Failure {
 	NameGone,
 	/// the bookmark that was to be moved up does not stand below the change anymore, so its place would be lost
 	MovedSince,
+	/// what there was to decide about is not as it was on screen anymore
+	SolvedSince,
 	/// what kept the files from being saved, without which nothing else may change
 	HeldBack(Box<HeldBack>),
 	/// the change has no lines that could go into the index one by one
@@ -636,6 +638,9 @@ impl Display for Failure {
 			Self::MovedSince => {
 				formatter.write_str("The bookmark was moved since Gooey read it, so nothing was done. Look at it again")
 			}
+			Self::SolvedSince => formatter.write_str(
+				"Something changed since Gooey read this, so nothing was done. Look at it again",
+			),
 			Self::HeldBack(reason) => reason.fmt(formatter),
 			Self::OnlyAsAWhole => formatter.write_str(
 				"This change can only be staged, unstaged or discarded as a whole file, not line by line",

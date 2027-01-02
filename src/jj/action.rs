@@ -1,7 +1,7 @@
 use {
 	super::{
-		Leaving, Named, Naming, NewWorkspace, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen, Step,
-		operations::Operation,
+		Fix, Leaving, Named, Naming, NewWorkspace, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen,
+		Step, Trouble, operations::Operation,
 	},
 	crate::{
 		activities::Stops,
@@ -97,6 +97,8 @@ pub enum Action {
 	AddWorkspace(NewWorkspace),
 	/// removes a workspace with its folder, where that holds only what i was told of
 	RemoveWorkspace(Box<Leaving>),
+	/// decides about something that waits for it, where that is still as i saw it
+	Repair(Box<Trouble>, Fix),
 	/// lets go of every operation before this one, which no undo brings back
 	AbandonOlder(String),
 	/// goes back to the state before a step
@@ -253,6 +255,7 @@ impl Action {
 			Self::RemoveWorkspace(leaving) => {
 				(["Removing workspace", "Removed workspace", "Remove failed:"], leaving.name.to_string_lossy().into_owned())
 			}
+			Self::Repair(trouble, fix) => (["Solving:", "Solved:", "Solving failed:"], trouble.title(*fix)),
 			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], step.title.clone()),
@@ -411,6 +414,7 @@ impl Repository {
 			}
 			Action::AddWorkspace(new) => self.add_workspace(&new, &alone).await,
 			Action::RemoveWorkspace(agreed) => self.remove_workspace(&agreed, &alone).await,
+			Action::Repair(agreed, fix) => self.repair(&agreed, fix, &alone).await,
 			Action::AbandonOlder(oldest) => {
 				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["operation", "abandon"]);
 				self.run_quietly(abandon.operand(format!("..{oldest}-"))?, &alone).await

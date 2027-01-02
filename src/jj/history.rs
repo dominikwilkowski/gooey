@@ -98,7 +98,7 @@ impl Commit {
 		"if(root, \"\", author.timestamp().format(\"%s\"))",
 	];
 
-	fn template(parents: &str) -> String {
+	pub(super) fn template(parents: &str) -> String {
 		let fields = [&["commit_id", parents], &Self::TEMPLATE[..], &Revision::TEMPLATE].concat();
 		format!("\"\\0\" ++ {} ++ \"\\n\"", Repository::template(&fields))
 	}
@@ -360,7 +360,7 @@ impl Repository {
 
 	/// jj can't leave out the first ones, and is fast enough to read them again
 	/// where the template picks some of the commits, jj counts all of them, and can't be told how many are enough
-	async fn rows_at(
+	pub(super) async fn rows_at(
 		&self,
 		operation: String,
 		revset: &str,

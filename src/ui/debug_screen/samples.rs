@@ -181,6 +181,7 @@ impl Samples {
 			Failure::MovedSince => [Failure::MovedSince],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
 			Failure::NotAsPicked(_) => [Failure::NotAsPicked(path())],
+			Failure::SolvedSince => [Failure::SolvedSince],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
 			Failure::NoSwitch(_) => [
 				NoSwitch::Changing,
@@ -720,6 +721,11 @@ impl Samples {
 					stake: AtStake::default(),
 				})),
 			],
+			jj::Action::Repair(..) => [jj::Fix::Keep(0), jj::Fix::Separate].map(|fix| {
+				let about = jj::About::Divergent(String::from("kxqzmpvr"));
+				let trouble = jj::Trouble { about, versions: Vec::new(), is_deleted: false, theirs: Vec::new(), base: None };
+				jj::Action::Repair(Box::new(trouble), fix)
+			}),
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],
 			jj::Action::Redo(_) => [jj::Action::Redo(Self::step("New empty commit", None))],

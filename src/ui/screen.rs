@@ -2,13 +2,14 @@ use {
 	super::{
 		evolution_view::EvolutionView,
 		push_view::{Closed, PushView, PushWanted},
+		repair_view::RepairView,
 		resolve_view::{ResolveView, ResolveWanted},
 		revset_view::RevsetView,
 		rewrite_view::{RewriteView, Way},
 		session::Session,
 	},
 	crate::{
-		jj::{Revset, Target},
+		jj::{About, Revset, Target},
 		vcs::Details,
 	},
 	gpui::{
@@ -29,6 +30,8 @@ pub enum Topic {
 	Resolve(ResolveWanted),
 	/// the versions that a change had
 	Evolution(Target),
+	/// something that waits for a decision
+	Repair(About),
 	/// a revset that is changed or else a new one, and the people that it can name
 	Revset {
 		before: Option<Revset>,
@@ -48,6 +51,7 @@ pub enum Screen {
 	Rewrite(Entity<RewriteView>),
 	Resolve(Entity<ResolveView>),
 	Evolution(Entity<EvolutionView>),
+	Repair(Entity<RepairView>),
 	Revset(Entity<RevsetView>),
 }
 
@@ -58,6 +62,7 @@ impl Screen {
 			Topic::Rewrite(way, change) => Self::Rewrite(cx.new(|cx| RewriteView::new(session, way, change, window, cx))),
 			Topic::Resolve(wanted) => Self::Resolve(cx.new(|cx| ResolveView::new(session, wanted, window, cx))),
 			Topic::Evolution(change) => Self::Evolution(cx.new(|cx| EvolutionView::new(session, change, window, cx))),
+			Topic::Repair(about) => Self::Repair(cx.new(|cx| RepairView::new(session, about, window, cx))),
 			Topic::Revset { before, people } => {
 				Self::Revset(cx.new(|cx| RevsetView::new(session, before, people, window, cx)))
 			}
@@ -70,6 +75,7 @@ impl Screen {
 			Self::Rewrite(view) => view.entity_id(),
 			Self::Resolve(view) => view.entity_id(),
 			Self::Evolution(view) => view.entity_id(),
+			Self::Repair(view) => view.entity_id(),
 			Self::Revset(view) => view.entity_id(),
 		}
 	}
@@ -80,6 +86,7 @@ impl Screen {
 			Self::Rewrite(view) => view.clone().into_any_element(),
 			Self::Resolve(view) => view.clone().into_any_element(),
 			Self::Evolution(view) => view.clone().into_any_element(),
+			Self::Repair(view) => view.clone().into_any_element(),
 			Self::Revset(view) => view.clone().into_any_element(),
 		}
 	}
@@ -95,6 +102,7 @@ impl Screen {
 			Self::Rewrite(view) => Self::hear(view, window, cx, closed),
 			Self::Resolve(view) => Self::hear(view, window, cx, closed),
 			Self::Evolution(view) => Self::hear(view, window, cx, closed),
+			Self::Repair(view) => Self::hear(view, window, cx, closed),
 			Self::Revset(view) => Self::hear(view, window, cx, closed),
 		}
 	}
@@ -114,6 +122,7 @@ impl Screen {
 			Self::Push(view) => view.read(cx).is_sending(),
 			Self::Rewrite(view) => view.read(cx).is_sending(),
 			Self::Resolve(_) | Self::Evolution(_) => false,
+			Self::Repair(view) => view.read(cx).is_solving(),
 			Self::Revset(view) => view.read(cx).is_saving(),
 		}
 	}
@@ -140,7 +149,7 @@ impl Screen {
 			}
 			Self::Resolve(view) => view.read(cx).has_picks(cx),
 			Self::Revset(view) => view.read(cx).is_unsaved(cx),
-			Self::Push(_) | Self::Evolution(_) => false,
+			Self::Push(_) | Self::Evolution(_) | Self::Repair(_) => false,
 		}
 	}
 
@@ -159,6 +168,7 @@ impl Screen {
 		match (self, topic) {
 			(Self::Rewrite(view), Topic::Rewrite(way, change)) => view.read(cx).is_for(*way, change, cx),
 			(Self::Resolve(view), Topic::Resolve(wanted)) => view.read(cx).is_about(&wanted.target),
+			(Self::Repair(view), Topic::Repair(about)) => view.read(cx).is_about(about),
 			// a second click must not take away what was typed
 			(Self::Revset(view), Topic::Revset { before, .. }) => view.read(cx).before() == before.as_ref(),
 			_ => false,

@@ -163,7 +163,9 @@ impl NameMenu {
 			(Self::Push, _) if about.references.remotes.is_empty() => None,
 			(Self::Push, BranchKind::Local(name)) => {
 				// jj pushes none that stands at two places
-				about.mine.filter(|mine| mine.also_at.is_none())?;
+				if about.mine?.also_at.is_some() {
+					return Some(Chosen::Show(Topic::Repair(jj::About::Bookmark(name.clone()))));
+				}
 				let picked = Some((name.clone(), about.usual(&about.tracked(name))));
 				Some(Chosen::Show(Topic::Push(Some(PushWanted { change: target()?, picked }))))
 			}

@@ -16,6 +16,7 @@ use {
 			name_menu::NameMenu,
 			question::Question,
 			related::{RelatedMenu, RelatedRow},
+			screen::Topic,
 			session::{Deleted, Loaded, Made, Renamed, Session},
 			sidebar::{BranchKind, BranchRow, Mark},
 			working_copy::Picked,
@@ -337,6 +338,15 @@ impl MainWindow {
 		let shown = BranchList::click(&mut open.branches, &listed, row, modifiers);
 		open.were_picked.extend(open.branches.keys.iter().cloned());
 		self.show_branch(&shown, window, cx);
+		// one that stands at two places waits for a decision
+		if let (false, BranchKind::Local(name), Some(open)) = (modifiers.modified(), &row.kind, self.ready())
+			&& let Some(references) = open.session.read(cx).references.ready()
+			&& references.branches.iter().any(|mine| mine.name == *name && mine.also_at.is_some())
+		{
+			let about = jj::About::Bookmark(name.clone());
+			self.show_screen(Topic::Repair(about), window, cx);
+		}
+		// the arrows go on from there
 		self.sidebar.focus.focus(window, cx);
 	}
 

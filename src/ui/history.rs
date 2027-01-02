@@ -10,10 +10,11 @@ use {
 		graph_cell::{GraphCell, Node},
 		open_menu::{DropdownMenu, OpenMenu},
 		row_menu::{Outline, RowMenu},
+		screen::{ScreenWanted, Topic},
 		session::{Refreshed, Session},
 	},
 	crate::{
-		jj::{Revset, Revsets},
+		jj::{self, Revset, Revsets},
 		query::Query,
 		vcs::{Commit, Failure, Head, Immutable, NamedGraph, NamedRow, References, Repository, Search, Tool, Waiting},
 	},
@@ -60,6 +61,11 @@ impl When {
 	/// the day and the time, as the details of a commit give it
 	pub fn exact(seconds: Option<i64>, zone: &TimeZone) -> String {
 		Self::written(seconds, zone, "%-d %B %Y at %-I:%M:%S %p %Z")
+	}
+
+	/// the day and the minute, where a sentence says when something was
+	pub fn said(seconds: Option<i64>, zone: &TimeZone) -> String {
+		Self::written(seconds, zone, "%-d %B %Y at %-I:%M %p")
 	}
 
 	/// nothing for a commit without a date, and for a moment that no calendar has
@@ -1212,7 +1218,47 @@ impl History {
 			)
 			.children(in_conflict)
 			.children(reading)
+			.children(self.waiting(cx))
 			.children(show_all)
+	}
+
+	/// what waits for a decision, with the way to its screen
+	fn waiting(&self, cx: &Context<Self>) -> Vec<Button> {
+		let about = self.commits.iter().filter_map(|listed| {
+			let revision = listed.commit.revision.as_ref().filter(|revision| revision.is_divergent())?;
+			Some(&revision.change.letters)
+		});
+		let changes = about.collect::<BTreeSet<_>>();
+		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
+		let bookmarks = references.iter().flat_map(|references| &references.branches);
+		let bookmarks = bookmarks.filter(|bookmark| bookmark.also_at.is_some()).collect::<Vec<_>>();
+		let changes = changes.first().map(|letters| {
+			let words = match changes.len() {
+				1 => String::from("1 divergent change"),
+				count => format!("{count} divergent changes"),
+			};
+			(words, jj::About::Divergent(String::from(*letters)))
+		});
+		let bookmarks = bookmarks.first().map(|first| {
+			let words = match bookmarks.len() {
+				1 => String::from("1 bookmark in conflict"),
+				count => format!("{count} bookmarks in conflict"),
+			};
+			(words, jj::About::Bookmark(first.name.clone()))
+		});
+		let waiting = changes.into_iter().chain(bookmarks).enumerate();
+		let buttons = waiting.map(|(place, (words, about))| {
+			Button::new(("waiting", place))
+				.debug_selector(|| words.clone())
+				.icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
+				.label(words)
+				.ghost()
+				.xsmall()
+				.on_click(cx.listener(move |this, _, _, cx| {
+					this.session.update(cx, |_, cx| cx.emit(ScreenWanted(Topic::Repair(about.clone()))));
+				}))
+		});
+		buttons.collect()
 	}
 
 	/// the search field for the toolbar, where the magnifier, or the badge in its place, opens the

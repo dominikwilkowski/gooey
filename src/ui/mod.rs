@@ -66,6 +66,7 @@ mod question;
 mod quitting;
 mod related;
 mod remote_questions;
+mod repair_view;
 mod repositories;
 mod repository_settings;
 mod reset;
