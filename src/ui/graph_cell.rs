@@ -139,7 +139,26 @@ impl GraphCell {
 		spots.filter(|spot| !spot.words.is_empty()).collect()
 	}
 
+	/// what the pointer finds at the commit itself, which is the line that it is on: the one that arrives from above, or
+	/// at the newest commit the one that begins there
+	fn at_node(named: &NamedRow, tool: Tool) -> Option<String> {
+		let lane = named.row.lane.min(Self::MOST - 1);
+		let halves = [true, false].map(|is_upper| Self::half(named, tool, is_upper).swap_remove(lane));
+		let names = halves.iter().map(|words| {
+			// what a line leads over or where it comes from is no name of the commit that it is at
+			let words = words.lines().filter(|line| *line != Self::ELIDED);
+			words.collect::<Vec<_>>().join("\n")
+		});
+		names.into_iter().find(|words| !words.is_empty())
+	}
+
 	pub fn render(named: NamedRow, node: Node, is_selected: bool, tool: Tool, cx: &App) -> impl IntoElement + use<> {
+		let middle = Self::LANE * (named.row.lane.min(Self::MOST - 1) as f32 + 0.5);
+		let at_node = Self::at_node(&named, tool).map(|words| {
+			let spot = div().id("node").debug_selector(|| String::from("graph node")).size(px(Self::DISC));
+			let place = h_flex().absolute().top_0().bottom_0().left(px(middle - Self::DISC / 2.));
+			place.child(spot.tooltip(OpenMenu::hint(words)))
+		});
 		let spots = Self::spots(&named, tool).into_iter().map(|Spot { lane, from, to, words }| {
 			div()
 				.id(("line", lane * 2 + from))
@@ -155,7 +174,6 @@ impl GraphCell {
 		let width = Self::width(&row);
 		// an icon, because the middle of a letter isn't the middle of its line
 		let sign = (node == Node::Current).then(|| {
-			let middle = Self::LANE * (row.lane.min(Self::MOST - 1) as f32 + 0.5);
 			let sign = Icon::new(IconName::AtSign).size(px(Self::SIGN)).text_color(cx.theme().background);
 			h_flex().absolute().top_0().bottom_0().left(px(middle - Self::DISC / 2.)).w(px(Self::DISC)).child(
 				h_flex()
@@ -205,6 +223,7 @@ impl GraphCell {
 			.child(canvas(|_, _, _| (), draw).size_full())
 			.children(sign)
 			.children(spots)
+			.children(at_node)
 	}
 
 	fn diamond(middle: Point<Pixels>, color: Hsla, window: &mut Window) {
@@ -310,6 +329,29 @@ mod tests {
 		let row = GraphCell::whole(700, &[Segment::Through(500), Segment::Into(usize::MAX)]);
 		let drawn = GraphCell::drawn(&NamedRow { row, names: vec![None, None] });
 		assert_eq!(drawn, [(11, 0, 2, String::from("Unknown branch"))]);
+	}
+
+	#[test]
+	fn at_node_test_first_and_last_commit_of_a_line_have_its_name_too() {
+		let commit = |hash: &str, parents: &[&str], subject: &str| Commit {
+			hash: String::from(hash),
+			edges: parents.iter().map(|parent| Edge::Direct(String::from(*parent))).collect(),
+			subject: subject.into(),
+			..Commit::default()
+		};
+		let mut graph = NamedGraph::default();
+		let mut at = |commit: Commit| GraphCell::at_node(&graph.row(&commit), Tool::Git);
+		let (one, unknown) = (Some(String::from("one, merged")), Some(String::from("Unknown branch")));
+		// nothing is above this one
+		assert_eq!(at(commit("m", &["r", "b"], "Merge branch 'one'")), unknown);
+		assert_eq!(at(commit("b", &["a"], "")), one);
+		assert_eq!(at(commit("a", &["r"], "")), one);
+		// and nothing below this one
+		assert_eq!(at(commit("r", &[], "")), unknown);
+		// a commit without any line has no name to tell
+		assert_eq!(at(commit("alone", &[], "")), None);
+		let gap = GraphRow { strokes: vec![Stroke::Dashed], ..GraphCell::whole(0, &[Segment::Out(0)]) };
+		assert_eq!(GraphCell::at_node(&NamedRow { row: gap, names: vec![None] }, Tool::Jj), None);
 	}
 
 	#[test]
