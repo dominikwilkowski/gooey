@@ -88,10 +88,14 @@ impl Operation {
 
 	/// what it did in the words of jj, with the start of each id
 	pub fn title(&self) -> String {
-		if self.is_save {
+		Self::in_words(self.is_save, &self.description)
+	}
+
+	pub(super) fn in_words(is_save: bool, description: &str) -> String {
+		if is_save {
 			return String::from("File edits");
 		}
-		let words = self.description.lines().next().unwrap_or_default().split(' ').map(|word| match word.len() {
+		let words = description.lines().next().unwrap_or_default().split(' ').map(|word| match word.len() {
 			40.. if Field::hash(word.as_bytes()).is_some() => Commit::short(word),
 			_ => word,
 		});

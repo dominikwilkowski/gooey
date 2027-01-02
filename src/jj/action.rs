@@ -1,5 +1,5 @@
 use {
-	super::{Named, Naming, Push, Remoting, Repository, Restored, Step, operations::Operation},
+	super::{Named, Naming, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -56,6 +56,18 @@ pub enum Action {
 	Duplicate {
 		target: Target,
 		onto: Target,
+	},
+	/// puts one change into another one, which gets this description
+	Squash {
+		from: Seen,
+		into: Seen,
+		message: String,
+	},
+	/// gives a change the files that it had in one of its versions, which is called by when that came to be
+	RestoreVersion {
+		target: Target,
+		version: String,
+		when: String,
 	},
 	/// what has to do with a bookmark or a tag
 	Name(Naming),
@@ -141,7 +153,7 @@ impl Target {
 	}
 
 	/// its name, or the start of it, which is all that a line has room for
-	fn short(&self) -> Cow<'_, str> {
+	pub(super) fn short(&self) -> Cow<'_, str> {
 		match self {
 			Self::Current | Self::Latest => Cow::from("@"),
 			Self::Change(name) | Self::Commit(name) => Cow::from(Commit::short(name)),
@@ -180,6 +192,12 @@ impl Action {
 			Self::Abandon(target) => (["Abandoning", "Abandoned", "Abandon failed:"], named(target)),
 			Self::Revert(target) => (["Reverting", "Reverted", "Revert failed:"], named(target)),
 			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
+			Self::Squash { from, into, .. } => {
+				(["Squashing", "Squashed", "Squash failed:"], format!("{} into {}", named(&from.target), named(&into.target)))
+			}
+			Self::RestoreVersion { target, when, .. } => {
+				(["Restoring", "Restored", "Restore failed:"], format!("{} as it was at {when}", named(target)))
+			}
 			Self::Name(naming) => naming.described(),
 			Self::Remote(remoting) => remoting.described(),
 			Self::Restore(restored) => (["Restoring", "Restored", "Restore failed:"], restored.what.clone()),
@@ -327,6 +345,8 @@ impl Repository {
 				let duplicate = Invocation::jj(Effect::Writes, self.folder(), &["duplicate"]).option(place, onto.revset());
 				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
 			}
+			Action::Squash { from, into, message } => self.squash(&from, &into, message, &alone).await,
+			Action::RestoreVersion { target, version, .. } => self.restore_version(&target, &version, &alone).await,
 			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
 			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
 			Action::Restore(restored) => self.restore_files(&restored, &alone).await,
@@ -404,6 +424,30 @@ impl Repository {
 		// an editor can save in between, and its edits are not what this did
 		let back = newest.filter(|newest| newest.id != before && !newest.is_save).and_then(Operation::taken_back);
 		Ok(back.map_or(Done::NothingChanged, |back| Done::Made { back, note }))
+	}
+
+	/// a commit for as long as nothing has rewritten it, so that jj itself refuses where an editor saved into it since
+	/// somebody looked at it
+	pub(super) fn as_seen(commit: &str) -> String {
+		format!("exactly(commit_id({commit}) & ::visible_heads(), 1)")
+	}
+
+	/// runs a command that names these commits like that
+	pub(super) async fn run_as_seen(
+		&self,
+		asked: Invocation,
+		commits: &[&str],
+		alone: &Arc<File>,
+	) -> Result<(), Failure> {
+		let Err(failure) = self.run_quietly(asked, alone).await else {
+			return Ok(());
+		};
+		for commit in commits {
+			if self.is_nowhere(format!("commit_id({commit}) & ::visible_heads()")).await == Ok(true) {
+				return Err(Failure::RewrittenSince);
+			}
+		}
+		Err(failure)
 	}
 
 	/// has jj start the git that i chose, instead of the first one that it would find
@@ -520,7 +564,7 @@ impl Repository {
 		if now == was.as_bytes() { Ok(()) } else { Err(Failure::DescribedSince) }
 	}
 
-	async fn ask_about(&self, target: &Target, template: &'static str) -> Result<Vec<u8>, Failure> {
+	pub(super) async fn ask_about(&self, target: &Target, template: &'static str) -> Result<Vec<u8>, Failure> {
 		self.ask(|folder| Self::log_of(folder, template, target.every())).await
 	}
 

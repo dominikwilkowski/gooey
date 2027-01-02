@@ -461,6 +461,8 @@ pub struct Changeset {
 	shown: Option<Shown>,
 	/// whether the commits are stashes, which can keep files that git didn't track in a commit behind them
 	of_stashes: bool,
+	/// whether they are versions of one change, of which each shows what it changed since the one before
+	of_versions: bool,
 	/// all files of the commit, while they show in the place of what it changed
 	tree: Option<Entity<Browser>>,
 	/// the description of the change in fields, for as long as i write it
@@ -490,7 +492,16 @@ impl Changeset {
 	}
 
 	pub fn new(session: Entity<Session>) -> Self {
-		Self { session, shown: None, of_stashes: false, tree: None, area: None, to_describe: None, afterwards: None }
+		Self {
+			session,
+			shown: None,
+			of_stashes: false,
+			of_versions: false,
+			tree: None,
+			area: None,
+			to_describe: None,
+			afterwards: None,
+		}
 	}
 
 	/// the one beside a list that the keyboard goes back to
@@ -500,6 +511,10 @@ impl Changeset {
 
 	pub fn of_stashes(session: Entity<Session>) -> Self {
 		Self { of_stashes: true, ..Self::new(session) }
+	}
+
+	pub fn of_versions(session: Entity<Session>) -> Self {
+		Self { of_versions: true, ..Self::new(session) }
 	}
 
 	/// shows a commit, or nothing when none is selected
@@ -544,10 +559,16 @@ impl Changeset {
 		let repository = self.session.read(cx).details.clone();
 		let details = repository.clone();
 		let images = cx.new(|_| MessageImages::new(repository.clone()));
-		let (asked, of_stashes) = (OsString::from(&commit), self.of_stashes);
+		let (asked, of_stashes, of_versions) = (OsString::from(&commit), self.of_stashes, self.of_versions);
 		let reading = cx.spawn(async move |this, cx| {
 			let read = async move {
-				let (details, files) = future::zip(repository.details(&asked), repository.changes_of(&asked, &[])).await;
+				let files = async {
+					match repository.jj().filter(|_| of_versions) {
+						Some(jj) => jj.evolved(&asked).await,
+						None => repository.changes_of(&asked, &[]).await,
+					}
+				};
+				let (details, files) = future::zip(repository.details(&asked), files).await;
 				// a large commit takes long enough to turn into rows that it must not happen where the window is drawn
 				let (details, mut files) = (details?, files?);
 				let beside = details.parents.get(2).filter(|_| of_stashes).map(|parent| &parent.hash);
@@ -575,6 +596,9 @@ impl Changeset {
 					}
 					if let Some(shown) = &mut this.shown {
 						shown.content = content.into();
+						// a version is only looked at for these
+						let files = shown.content.ready().filter(|_| of_versions).map_or(0, |content| content.files.len());
+						shown.open = (0..files).collect();
 						shown.lay_out();
 						cx.notify();
 					}
@@ -1291,7 +1315,8 @@ impl Render for Changeset {
 			// jj says the change only with everything else
 			Tool::Jj => Some(CopiedHash::change(content?.change.as_ref()?, true)),
 		});
-		let new = self.shown.as_ref().and_then(|shown| {
+		// one on top of a version would bring that one back beside the change
+		let new = self.shown.as_ref().filter(|_| !self.of_versions).and_then(|shown| {
 			let target = content?.change.as_ref()?.target(&shown.commit);
 			let session = self.session.downgrade();
 			let button = Button::new("new-change").debug_selector(|| String::from("details New")).label("New").small();

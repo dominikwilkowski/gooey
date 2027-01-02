@@ -1,31 +1,23 @@
 use {
-	super::{Loaded, MainWindow, Open, Section, SidebarRow},
+	super::{MainWindow, Open, Section, SidebarRow},
 	crate::{
 		jj::{self, Revset, Revsets},
 		ui::{
 			Gooey,
 			history::RevsetWanted,
 			open_menu::OpenMenu,
-			revset_view::{Ended, RevsetView},
+			revset_view::RevsetView,
 			row_menu::{Outline, RowMenu},
+			screen::{Screen, Topic},
 			session::Session,
 			sidebar::Mark,
 		},
 		vcs::Failure,
 	},
-	gpui::{AnyElement, App, AppContext, Context, Entity, SharedString, WeakEntity, Window, div, prelude::*},
+	gpui::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, prelude::*},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
 	gpui_kit_assets::IconName,
 };
-
-impl Open {
-	/// a revset that is half written waits for me where i look at something else first
-	pub(super) fn put_revset_aside(&mut self, cx: &App) {
-		if let Some(revising) = self.revising.take().filter(|(view, _)| view.read(cx).is_unsaved(cx)) {
-			self.put_aside = Some(revising);
-		}
-	}
-}
 
 /// what can be done with the revsets below the history in the sidebar
 impl MainWindow {
@@ -105,7 +97,7 @@ impl MainWindow {
 			sign: None,
 			arrives: false,
 			selected: open.related.read(cx).picked.is_none()
-				&& open.revising.as_ref().is_some_and(|(view, _)| view.read(cx).before().is_none()),
+				&& matches!(&open.screen, Some((Screen::Revset(view), _)) if view.read(cx).before().is_none()),
 			on_click: Some(Box::new(cx.listener(|this, _, window, cx| this.write_revset(None, window, cx)))),
 			drags: None,
 			takes: None,
@@ -118,21 +110,22 @@ impl MainWindow {
 		if open.related.read(cx).picked.is_some() {
 			return false;
 		}
-		if let Some((view, _)) = &open.revising {
+		if let Some((screen, _)) = &open.screen {
+			let Screen::Revset(view) = screen else {
+				return false;
+			};
 			return view.read(cx).before().is_some_and(|before| before.name == revset.name);
 		}
-		let is_in_sight = self.section == Section::History && open.pushing.is_none();
-		is_in_sight && open.history.read(cx).revset(cx) == Some(revset.name.as_deref())
+		self.section == Section::History && open.history.read(cx).revset(cx) == Some(revset.name.as_deref())
 	}
 
 	/// whether the row of a revset is lit in place of the one of the history
 	pub(super) fn is_any_revset_lit(&self, open: &Open, cx: &App) -> bool {
 		let revsets = open.session.read(cx).revsets.as_ref();
-		open.revising.is_some()
-			|| revsets.is_some_and(|revsets| revsets.all.iter().any(|revset| self.is_revset_lit(revset, open, cx)))
+		revsets.is_some_and(|revsets| revsets.all.iter().any(|revset| self.is_revset_lit(revset, open, cx)))
 	}
 
-	fn show_revset(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn show_revset(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready() {
 			open.history.update(cx, |history, cx| history.show_revset(revset, window, cx));
 			self.bring(Section::History, window, cx);
@@ -141,48 +134,18 @@ impl MainWindow {
 
 	#[cfg(test)]
 	pub fn revset_view(&self) -> Option<Entity<RevsetView>> {
-		self.ready()?.revising.as_ref().map(|(view, _)| view.clone())
+		match self.screen()? {
+			Screen::Revset(view) => Some(view),
+			_ => None,
+		}
 	}
 
-	/// shows the view for a new revset, or for one that is to be changed, in place of the others until that is over
+	/// shows the view for a new revset, or for one that is to be changed
 	fn write_revset(&mut self, before: Option<Revset>, window: &mut Window, cx: &mut Context<Self>) {
-		let Some(Loaded::Ready(open)) = &mut self.open else {
-			return;
-		};
-		// a second click must not take away what was typed
-		if open.revising.as_ref().is_some_and(|(view, _)| view.read(cx).before() == before.as_ref()) {
-			return;
+		if let Some(open) = self.ready() {
+			let people = open.history.read(cx).authors();
+			self.show_screen(Topic::Revset { before, people }, window, cx);
 		}
-		open.pushing = None;
-		open.related.update(cx, |related, _| related.picked = None);
-		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
-		open.put_revset_aside(cx);
-		if let Some(waits) = open.put_aside.take_if(|(view, _)| view.read(cx).before() == before.as_ref()) {
-			open.revising = Some(waits);
-			cx.notify();
-			return;
-		}
-		let (session, people) = (open.session.clone(), open.history.read(cx).authors());
-		let view = cx.new(|cx| RevsetView::new(session, before, people, window, cx));
-		let ended = cx.subscribe_in(&view, window, |this, over, Ended(saved): &Ended, window, cx| {
-			// another repository can be in sight by now, with a revset of its own
-			let open = this.ready().filter(|open| open.revising.as_ref().is_some_and(|(view, _)| view == over));
-			let Some(open) = open else {
-				return;
-			};
-			let revsets = open.session.read(cx).revsets.as_ref();
-			let saved = saved.as_ref().and_then(|name| revsets?.find(name.as_deref())).cloned();
-			// it is saved or was called off, so nothing of it waits
-			if let Some(Loaded::Ready(open)) = &mut this.open {
-				open.revising = None;
-			}
-			match saved {
-				Some(saved) => this.show_revset(&saved, window, cx),
-				None => this.bring(this.section, window, cx),
-			}
-		});
-		open.revising = Some((view, ended));
-		cx.notify();
 	}
 
 	/// the history shows an error of a revset, from where i can go and correct it
@@ -321,7 +284,7 @@ mod tests {
 			view
 		}
 
-		fn typed(&mut self, view: &Entity<RevsetView>) -> String {
+		fn typed_revset(&mut self, view: &Entity<RevsetView>) -> String {
 			view.read_with(self.cx, |view, cx| view.typed(cx))
 		}
 	}
@@ -358,7 +321,7 @@ mod tests {
 		view.read_with(shown.cx, |view, _| assert!(view.is_looking()));
 		shown.place("suggestion topic");
 		shown.cx.simulate_keystrokes("tab");
-		assert_eq!(shown.typed(&view), "topic");
+		assert_eq!(shown.typed_revset(&view), "topic");
 		shown.checked();
 		assert_eq!(view.read_with(shown.cx, |view, _| view.counted()), "Shows 1 change right now");
 		shown.place("found 0");
@@ -385,12 +348,12 @@ mod tests {
 		assert!(shown.revset_view().is_none());
 		shown.click_on("Revsets New Revset");
 		let view = shown.revset_view().expect("the view");
-		assert_eq!(shown.typed(&view), "topic |");
+		assert_eq!(shown.typed_revset(&view), "topic |");
 		shown.click_on("cancel revset");
 		shown.until("closed", |shown| shown.revset_view().is_none().then_some(()));
 		shown.click_on("Revsets New Revset");
 		let view = shown.revset_view().expect("the view");
-		assert_eq!(shown.typed(&view), "");
+		assert_eq!(shown.typed_revset(&view), "");
 	}
 
 	#[test]
@@ -412,7 +375,7 @@ mod tests {
 		shown.click_on("save revset");
 		shown.until("refused", |shown| view.read_with(shown.cx, |view, _| (!view.is_saving()).then_some(())));
 		assert_eq!(
-			(shown.typed(&view), shown.revsets()),
+			(shown.typed_revset(&view), shown.revsets()),
 			(String::from("nosuch | @"), vec![String::from("*Default Log"), String::from("taken"),])
 		);
 		// a name that a bookmark has is allowed, with a word about what it does
@@ -502,7 +465,7 @@ mod tests {
 		shown.click_on("edit revset");
 		shown.place("heading Edit Revset");
 		let view = shown.checked();
-		assert_eq!(shown.typed(&view), "topic");
+		assert_eq!(shown.typed_revset(&view), "topic");
 		view.update_in(shown.cx, |view, window, cx| view.rewrite("none()", window, cx));
 		shown.checked();
 		shown.click_on("save revset");
@@ -547,24 +510,24 @@ mod tests {
 		shown.click_on("Revsets New Revset");
 		shown.click_on("write author");
 		let view = shown.revset_view().expect("the view");
-		assert_eq!(shown.typed(&view), "author()");
+		assert_eq!(shown.typed_revset(&view), "author()");
 		// the cursor is between the parentheses, where the names of the people fit
 		shown.cx.simulate_input("Te");
 		shown.place("suggestion Test Author");
 		shown.cx.simulate_keystrokes("down enter");
-		assert_eq!(shown.typed(&view), "author(\"Test Author\")");
+		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\")");
 		// the key took the name and did not save
 		assert!(shown.revset_view().is_some());
 		shown.cx.simulate_keystrokes("end");
 		shown.cx.simulate_input(" & auth");
 		shown.place("suggestion author()");
 		shown.cx.simulate_keystrokes("tab");
-		assert_eq!(shown.typed(&view), "author(\"Test Author\") & author()");
+		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\") & author()");
 		// what was offered before the field was left is not put in when i am back
 		shown.cx.simulate_keystrokes("end");
 		shown.cx.simulate_input(" | top");
 		shown.place("suggestion topic");
 		shown.cx.simulate_keystrokes("escape tab shift-tab tab");
-		assert_eq!(shown.typed(&view), "author(\"Test Author\") & author() | top");
+		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\") & author() | top");
 	}
 }

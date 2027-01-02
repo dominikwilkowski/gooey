@@ -3,6 +3,7 @@ use {
 		Gooey,
 		off::Off,
 		preferences::Preferences,
+		push_view::Closed,
 		question::Choice,
 		revset_names::{Names, Suggestions},
 		session::{Loaded, Refreshed, Session},
@@ -36,10 +37,7 @@ use {
 
 type Presets = SelectState<SearchableVec<Choice>>;
 
-/// the view is over, with the name of what was saved, where the default log has none
-pub struct Ended(pub Option<Option<String>>);
-
-impl EventEmitter<Ended> for RevsetView {}
+impl EventEmitter<Closed> for RevsetView {}
 
 /// a new revset or one that is changed, in place of the other views until it is saved or called off
 pub struct RevsetView {
@@ -66,6 +64,8 @@ pub struct RevsetView {
 	operation: Option<String>,
 	is_looking: bool,
 	is_saving: bool,
+	/// the name that it was saved under, where the default log has none
+	saved: Option<Option<String>>,
 	focus: FocusHandle,
 	scroll: UniformListScrollHandle,
 	split: Entity<ResizableState>,
@@ -163,6 +163,7 @@ impl RevsetView {
 			operation: None,
 			is_looking: false,
 			is_saving: false,
+			saved: None,
 			focus: cx.focus_handle(),
 			scroll: UniformListScrollHandle::new(),
 			split: cx.new(|_| ResizableState::default()),
@@ -185,6 +186,15 @@ impl RevsetView {
 		let is_named = self.named(cx).is_some_and(|name| Some(&name) != before.and_then(|before| before.name.as_ref()));
 		let is_new_name = is_named && (before.is_some() || self.named(cx).is_some_and(|name| !name.is_empty()));
 		is_new_name || self.typed(cx) != Self::in_one_line(before).trim()
+	}
+
+	/// the revset as it was saved, once it was
+	pub fn written(&self, cx: &App) -> Option<Revset> {
+		self.session.read(cx).revsets.as_ref()?.find(self.saved.as_ref()?.as_deref()).cloned()
+	}
+
+	pub fn is_saving(&self) -> bool {
+		self.is_saving
 	}
 
 	/// the revset that is changed, and nothing for a new one
@@ -410,7 +420,12 @@ impl RevsetView {
 		cx.spawn(async move |this, cx| match write(repository).await {
 			Ok(revsets) => {
 				session.update(cx, |session, cx| session.take_revsets(revsets, cx));
-				this.update(cx, |_, cx| cx.emit(Ended(Some(name)))).ok();
+				this
+					.update(cx, |this, cx| {
+						this.saved = Some(name);
+						cx.emit(Closed);
+					})
+					.ok();
 			}
 			Err(failure) => {
 				let refused = failure.clone();
@@ -429,7 +444,7 @@ impl RevsetView {
 	}
 
 	fn close(&mut self, cx: &mut Context<Self>) {
-		cx.emit(Ended(None));
+		cx.emit(Closed);
 	}
 
 	/// writes something where the cursor is, which then stands in front of the last part
@@ -733,10 +748,6 @@ impl RevsetView {
 impl RevsetView {
 	pub fn is_looking(&self) -> bool {
 		self.is_looking
-	}
-
-	pub fn is_saving(&self) -> bool {
-		self.is_saving
 	}
 
 	pub fn rename(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {

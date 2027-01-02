@@ -1,7 +1,16 @@
 use {
 	super::{
-		branch_menu::BranchMenu, describe_area::DescribeWanted, history::When, off::Off, push_view::PushWanted,
-		question::Question, remote_questions::RemoteTask, session::Session, worktree_sheet::WorktreeSheet,
+		branch_menu::BranchMenu,
+		describe_area::DescribeWanted,
+		history::When,
+		off::Off,
+		push_view::PushWanted,
+		question::Question,
+		remote_questions::RemoteTask,
+		rewrite_view::Way,
+		screen::{ScreenWanted, Topic},
+		session::Session,
+		worktree_sheet::WorktreeSheet,
 	},
 	crate::{
 		git::Action,
@@ -26,10 +35,12 @@ pub enum CommitMenu {
 	/// goes on with a change that is there, which only jj does
 	Edit,
 	Describe,
+	Squash,
 	Rebase,
 	Merge,
 	Abandon,
 	Duplicate,
+	Evolution,
 	CheckOut,
 	Reset,
 	Revert,
@@ -49,8 +60,8 @@ pub enum Chosen {
 	Ask(Box<Question>),
 	/// the description of this change stands in fields from then on
 	Describe(String),
-	/// shows what a push of it brings, before anything goes
-	Push(PushWanted),
+	/// something takes the place of the views
+	Show(Topic),
 	/// asks which remote branch gets this commit and what is below it
 	PushTo(String),
 	/// asks before some branches of mine go
@@ -72,8 +83,8 @@ impl Chosen {
 			Self::Describe(commit) => {
 				session.update(cx, |_, cx| cx.emit(DescribeWanted(commit))).ok();
 			}
-			Self::Push(wanted) => {
-				session.update(cx, |_, cx| cx.emit(wanted)).ok();
+			Self::Show(topic) => {
+				session.update(cx, |_, cx| cx.emit(ScreenWanted(topic))).ok();
 			}
 			Self::PushTo(commit) => Session::ask_to_push_to(session, commit, window, cx),
 			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
@@ -93,11 +104,12 @@ impl CommitMenu {
 		&[Self::CreateBranch, Self::CreateTag],
 		&[Self::Push],
 	];
-	const OF_JJ: [&'static [Self]; 6] = [
+	const OF_JJ: [&'static [Self]; 7] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
 		&[Self::New, Self::Edit],
-		&[Self::Describe, Self::Rebase, Self::Merge, Self::Abandon],
+		&[Self::Describe, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
+		&[Self::Evolution],
 		&[Self::CreateBranch, Self::CreateTag],
 		&[Self::Push],
 	];
@@ -121,10 +133,12 @@ impl CommitMenu {
 			Self::New => String::from("New Change on Top"),
 			Self::Edit => of_change("Edit"),
 			Self::Describe => format!("{}\u{2026}", of_change("Describe")),
+			Self::Squash => format!("{}\u{2026}", of_change("Squash")),
 			Self::Rebase => format!("{}\u{2026}", of_change("Rebase")),
 			Self::Merge => format!("{} into the Current Change", of_change("Merge")),
 			Self::Abandon => of_change("Abandon"),
 			Self::Duplicate => format!("{}\u{2026}", of_change("Duplicate")),
+			Self::Evolution => String::from("Evolution Log"),
 			Self::CheckOut => named("Check Out"),
 			Self::Reset => format!("{}\u{2026}", named(&format!("Reset {} to", BranchMenu::shortened(head)))),
 			// it is asked about in git alone, which can also leave it staged
@@ -150,6 +164,8 @@ impl CommitMenu {
 			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
 			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
 			Self::Describe => Chosen::Describe(commit.hash.clone()),
+			Self::Squash => Chosen::Show(Topic::Rewrite(Way::Squash, Self::target(commit))),
+			Self::Evolution => Chosen::Show(Topic::Evolution(Self::target(commit))),
 			Self::Rebase => {
 				let what = format!("\u{201c}{}\u{201d} and everything on top of it", Self::short(commit));
 				Chosen::Ask(Box::new(Question::rebase_jj(jj::Moved::Source(Self::target(commit)), &what)))
@@ -168,7 +184,7 @@ impl CommitMenu {
 			Self::CreateBranch => Chosen::Ask(Box::new(Question::create_branch(&commit.hash))),
 			Self::CreateTag => Chosen::Ask(Box::new(Question::create_tag(&commit.hash))),
 			Self::Push if commit.revision.is_some() => {
-				Chosen::Push(PushWanted { change: Self::target(commit), picked: None })
+				Chosen::Show(Topic::Push(Some(PushWanted { change: Self::target(commit), picked: None })))
 			}
 			Self::Push => Chosen::PushTo(commit.hash.clone()),
 		}
@@ -205,7 +221,7 @@ impl CommitMenu {
 			// nothing of it is missing there, and the opposite of the current change would be undone by that very change
 			Self::Merge => commit.revision.as_ref().is_some_and(|revision| revision.is_below),
 			Self::Revert => commit.revision.is_some() && is_head(),
-			Self::Describe | Self::Rebase | Self::Abandon => is_immutable(),
+			Self::Describe | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
 			_ => false,
 		}
 	}
@@ -330,11 +346,13 @@ mod tests {
 				"New Change on Top",
 				edit,
 				describe,
+				"Squash \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Rebase \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Merge \u{201c}kkkkkkkk/1\u{201d} into the Current Change",
 				"Abandon \u{201c}kkkkkkkk/1\u{201d}",
 				"Revert \u{201c}kkkkkkkk/1\u{201d}",
 				"Duplicate \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Evolution Log",
 				"Create New Bookmark at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Create New Tag at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Push to Here\u{2026}",

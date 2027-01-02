@@ -530,7 +530,7 @@ pub struct History {
 
 impl History {
 	/// two lines of text
-	const ROW: f32 = 44.;
+	pub const ROW: f32 = 44.;
 	const AVATAR: Pixels = px(36.);
 
 	pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {

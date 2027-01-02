@@ -120,13 +120,9 @@ impl<'output> Changed<'output> {
 	/// the list of the files, each part of it with a zero byte behind it and one more at the end, and then all of their
 	/// lines as jj prints them for git
 	/// both are made from one answer, so they always tell of the same files in the same order
-	fn template(paths: &[&Path]) -> String {
-		let paths = paths.iter().map(|path| Repository::fileset(path)).collect::<Vec<_>>().join(" | ");
-		let paths = if paths.is_empty() { paths } else { Invocation::quoted(&paths) };
+	fn template(diff: &str) -> String {
 		let file = Repository::template(&Self::TEMPLATE);
-		format!(
-			"self.diff({paths}).files().map(|file| {file} ++ \"\\0\").join(\"\") ++ \"\\0\" ++ self.diff({paths}).git(3)"
-		)
+		format!("{diff}.files().map(|file| {file} ++ \"\\0\").join(\"\") ++ \"\\0\" ++ {diff}.git(3)")
 	}
 
 	fn parse(output: &'output [u8]) -> Option<Vec<FileDiff>> {
@@ -302,8 +298,18 @@ impl Repository {
 	}
 
 	async fn changed(&self, commit: Option<&OsStr>, paths: &[&Path]) -> Result<Vec<FileDiff>, Failure> {
-		let shown = self.shown(commit, Changed::template(paths)).await?;
-		Changed::parse(&shown).ok_or(Failure::Unreadable(Unreadable::Diff))
+		let paths = paths.iter().map(|path| Self::fileset(path)).collect::<Vec<_>>().join(" | ");
+		let paths = if paths.is_empty() { paths } else { Invocation::quoted(&paths) };
+		Self::parse_changed(&self.shown(commit, Changed::template(&format!("self.diff({paths})"))).await?)
+	}
+
+	/// a template for what a part of another one changed, whose answer `parse_changed` reads
+	pub(super) fn changed_template(diff: &str) -> String {
+		Changed::template(diff)
+	}
+
+	pub(super) fn parse_changed(shown: &[u8]) -> Result<Vec<FileDiff>, Failure> {
+		Changed::parse(shown).ok_or(Failure::Unreadable(Unreadable::Diff))
 	}
 
 	/// what the signature of each of some commits is worth, in the order they are named

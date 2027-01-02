@@ -149,6 +149,39 @@ impl DescribeArea {
 		&self.change
 	}
 
+	/// where a text waits that was typed for a change and that jj doesn't have yet
+	pub fn file(session: &Session, details: &Details) -> Option<DraftFile> {
+		let change = &details.revision.as_ref()?.change;
+		let target = change.target(&details.hash);
+		let name = if session.is_current(&target) { &change.letters } else { Self::name(&target) };
+		Some(session.repository.jj()?.draft(name))
+	}
+
+	/// that text, where `kept` is what the disk has of it
+	pub fn waiting(file: &DraftFile, kept: (String, String), cx: &App) -> Option<(String, String)> {
+		let typed = cx.try_global::<Typed>().and_then(|typed| typed.0.get(file));
+		Some(typed.cloned().unwrap_or(kept)).filter(|text| *text != Default::default())
+	}
+
+	/// lets go of it once it was made use of elsewhere, unless it is another one by now
+	pub fn forget(session: &Entity<Session>, file: DraftFile, text: (String, String), window: &mut Window, cx: &mut App) {
+		let area = session.read(cx).describing.as_ref().and_then(WeakEntity::upgrade);
+		if let Some(area) = area.filter(|area| area.read(cx).file == file) {
+			area.update(cx, |area, cx| {
+				if area.unwritten(cx) == text {
+					area.show_described(window, cx);
+					area.keep(cx);
+				}
+			});
+			return;
+		}
+		let typed = cx.default_global::<Typed>();
+		if typed.0.get(&file).is_none_or(|typed| *typed == text) {
+			typed.0.remove(&file);
+			cx.background_spawn(async move { file.keep(&text, &Default::default()) }).detach();
+		}
+	}
+
 	/// what a text for a change beside the current one is filed under
 	pub fn name(target: &Target) -> &str {
 		match target {

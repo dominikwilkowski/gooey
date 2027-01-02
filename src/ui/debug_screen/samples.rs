@@ -623,6 +623,7 @@ impl Samples {
 	/// one of each that only jj can make
 	pub fn jj_actions() -> Vec<jj::Action> {
 		let change = || jj::Target::Change(String::from("kxqpwlmoyzrsntuvkxqpwlmoyzrsntuv"));
+		let seen = || jj::Seen { target: change(), commit: String::from(Self::HASH) };
 		let topic = || Named::Bookmark("topic".into());
 		let push = |how| jj::Push { remote: "origin".into(), bookmark: "topic".into(), how };
 		let (was, message) = (|| String::from("The idea"), || String::from("A better idea"));
@@ -650,6 +651,12 @@ impl Samples {
 			jj::Action::Revert(_) => [jj::Action::Revert(change())],
 			jj::Action::Duplicate { .. } => [
 				jj::Action::Duplicate { target: change(), onto: jj::Target::Current },
+			],
+			jj::Action::Squash { .. } => [
+				jj::Action::Squash { from: seen(), into: seen(), message: message() },
+			],
+			jj::Action::RestoreVersion { .. } => [
+				jj::Action::RestoreVersion { target: change(), version: String::from(Self::HASH), when: String::from("noon") },
 			],
 			jj::Action::Name(_) => [
 				Naming::Create { name: topic(), target: change() },

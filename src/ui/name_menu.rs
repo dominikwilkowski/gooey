@@ -5,6 +5,7 @@ use {
 		push_view::PushWanted,
 		question::{Field, Question},
 		remote_questions::RemoteTask,
+		screen::Topic,
 		session::Session,
 		sidebar::{BranchKind, BranchRow},
 	},
@@ -162,7 +163,7 @@ impl NameMenu {
 				// jj pushes none that stands at two places
 				about.mine.filter(|mine| mine.also_at.is_none())?;
 				let picked = Some((name.clone(), about.usual(&about.tracked(name))));
-				Some(Chosen::Push(PushWanted { change: target()?, picked }))
+				Some(Chosen::Show(Topic::Push(Some(PushWanted { change: target()?, picked }))))
 			}
 			(Self::Push, BranchKind::Tag(name)) => ask(Question::push_tag_jj(name, &about.usual(&about.on(name)))),
 			(Self::Track, _) => {
@@ -407,7 +408,9 @@ mod tests {
 		assert_eq!(question.chosen(&[], &[]), Some(jj::Action::Name(moves).into()));
 		// a push of it shows what the remote gets and loses before anything goes
 		let push = NameMenu::Push.of_row(&BranchRow::listed("aside", &references), &references);
-		let Some(Chosen::Push(PushWanted { picked: Some(picked), .. })) = push else { panic!("the view: {push:?}") };
+		let Some(Chosen::Show(Topic::Push(Some(PushWanted { picked: Some(picked), .. })))) = push else {
+			panic!("the view: {push:?}")
+		};
 		assert_eq!(picked, (OsString::from("aside"), OsString::from("origin")));
 	}
 }

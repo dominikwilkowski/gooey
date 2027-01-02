@@ -27,14 +27,14 @@ impl Repository {
 	/// how many files one command gets, because a list of arguments has an end
 	const FILES_AT_ONCE: usize = git::Repository::PATHS_AT_ONCE;
 	/// how many operations are looked at to find an edit that was saved since a command was about to run
-	const LOOKS_BACK: usize = 50;
+	pub(super) const LOOKS_BACK: usize = 50;
 
 	fn filesets(asked: Invocation, files: &[PathBuf]) -> Result<Invocation, Failure> {
 		Ok(files.iter().try_fold(asked, |asked, file| asked.operand(Self::fileset(file)))?)
 	}
 
 	/// what some commands in a row did to these files, or to all of them, as one step back to where the first one began
-	async fn steps_since(
+	pub(super) async fn steps_since(
 		&self,
 		before: String,
 		own: Option<&[PathBuf]>,

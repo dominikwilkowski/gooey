@@ -38,14 +38,12 @@ use {
 type Names = SelectState<SearchableVec<Choice>>;
 
 /// what was picked in a menu to be pushed
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushWanted {
 	pub change: Target,
 	/// the bookmark that stands there and the remote that it most likely goes to, where it was a bookmark
 	pub picked: Option<(OsString, OsString)>,
 }
-
-impl EventEmitter<PushWanted> for Session {}
 
 /// one of the ways to push the bookmark that is chosen
 struct Way {
@@ -652,14 +650,24 @@ impl Render for PushView {
 mod tests {
 	use {
 		super::{PushView, PushWanted},
-		crate::{jj::Target, sandbox::Sandbox, ui::main_window::Shown},
+		crate::{
+			jj::Target,
+			sandbox::Sandbox,
+			ui::{
+				main_window::Shown,
+				screen::{Screen, ScreenWanted, Topic},
+			},
+		},
 		gpui::{Entity, Modifiers, TestAppContext},
 		std::{fs, path::Path},
 	};
 
 	impl Shown<'_> {
 		fn push_view(&mut self) -> Option<Entity<PushView>> {
-			self.main.read_with(self.cx, |main, _| main.push_view())
+			self.main.read_with(self.cx, |main, _| match main.screen() {
+				Some(Screen::Push(view)) => Some(view),
+				_ => None,
+			})
 		}
 
 		/// opens the view and waits until it knows what there is to push
@@ -740,7 +748,7 @@ mod tests {
 		for (remote, replaces) in [("origin", 1), ("second", 0)] {
 			let picked = Some(("work".into(), remote.into()));
 			let wanted = PushWanted { change: Target::Bookmark("work".into()), picked };
-			session.update(shown.cx, |_, cx| cx.emit(wanted));
+			session.update(shown.cx, |_, cx| cx.emit(ScreenWanted(Topic::Push(Some(wanted)))));
 			let view = shown.looked();
 			view.read_with(shown.cx, |view, _| {
 				assert_eq!((view.bookmark.as_deref(), &*view.remote), (Some("work".as_ref()), remote.as_ref()));
@@ -764,7 +772,8 @@ mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
 		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
-		session.update(shown.cx, |_, cx| cx.emit(PushWanted { change: Target::Commit(one.clone()), picked: None }));
+		let wanted = PushWanted { change: Target::Commit(one.clone()), picked: None };
+		session.update(shown.cx, |_, cx| cx.emit(ScreenWanted(Topic::Push(Some(wanted)))));
 		let view = shown.looked();
 		assert_eq!(shown.told(&view).1, ["one"]);
 		shown.click("push bookmark", Modifiers::none());

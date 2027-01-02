@@ -3,6 +3,7 @@ mod beginning;
 mod blame;
 mod browsing;
 mod details;
+mod evolution;
 mod files;
 mod history;
 mod names;
@@ -11,6 +12,7 @@ mod operations;
 mod pushing;
 mod reading;
 mod revsets;
+mod rewriting;
 
 use {
 	crate::{
@@ -30,12 +32,14 @@ use {
 };
 pub use {
 	action::{Action, Moved, Target},
+	evolution::Evolved,
 	files::Restored,
 	naming::{Named, Naming, Remoting},
 	operations::{Operation, Step},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
 	revsets::{Revset, Revsets},
+	rewriting::{Seen, Squashing},
 };
 
 /// one repository of jj on disk and everything the app asks jj about it

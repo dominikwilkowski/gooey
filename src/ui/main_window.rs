@@ -22,13 +22,13 @@ use {
 		browser::{CommitWanted, FileHistoryWanted},
 		changeset::Changeset,
 		commit_area::Unsent,
+		commit_menu::{Chosen, CommitMenu},
 		copied::CopiedLine,
 		dragged::{Dragged, DropPlace, Target},
 		gh_warning::GhWarning,
 		git_notice::GitNotice,
 		history::{History, RevsetWanted},
 		open_menu::OpenMenu,
-		push_view::{Closed, PushView, PushWanted},
 		question::Question,
 		quitting::Quitting,
 		related::Related,
@@ -36,8 +36,9 @@ use {
 			CloneRepository, CreateRepository, FolderPicker, OpenQuickly, RepositoriesView, ShowRepositories, Wanted,
 		},
 		repository_settings::RepositorySettings,
-		revset_view::RevsetView,
+		rewrite_view::Way,
 		row_menu::{Outline, RowMenu},
+		screen::{Screen, ScreenWanted, Topic},
 		session::{Deleted, Loaded, NowWaits, Refreshed, Refused, Renamed, Session},
 		sidebar::{BranchKind, BranchRow, Mark},
 		signatures::Signatures,
@@ -57,10 +58,10 @@ use {
 	},
 	branches::{BranchList, Line},
 	gpui::{
-		AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
-		IntoElement, ListSizingBehavior, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Pixels, Render,
-		RenderOnce, Role, SharedString, Stateful, Styled, Subscription, Task, Text, Window, div, prelude::*, px, rgb, size,
-		transparent_black, white,
+		AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight,
+		Hsla, IntoElement, ListSizingBehavior, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Pixels,
+		Render, RenderOnce, Role, SharedString, Stateful, Styled, Subscription, Task, Text, Window, div, prelude::*, px,
+		rgb, size, transparent_black, white,
 	},
 	gpui_base::{ScrollBounce, TextSelection},
 	gpui_component::{
@@ -321,12 +322,10 @@ struct Open {
 	settings: Entity<RepositorySettings>,
 	/// whether to ask if jj should be used here
 	hints_at_jj: bool,
-	/// what is about to be pushed in jj, in place of the view
-	pushing: Option<(Entity<PushView>, Subscription)>,
-	/// a revset of jj that is new or edited, in place of the view
-	revising: Option<(Entity<RevsetView>, Subscription)>,
-	/// the last one that something was typed into, while another view is in sight
-	put_aside: Option<(Entity<RevsetView>, Subscription)>,
+	/// what shows in place of the view until it is done, which only jj has
+	screen: Option<(Screen, Subscription)>,
+	/// the ones that i left with my words in them, which are there again when i ask for the same
+	left: Vec<(Screen, Subscription)>,
 	/// the view that it was left in, where it is put aside
 	section: Section,
 }
@@ -618,7 +617,7 @@ impl MainWindow {
 			// asked for wherever files or lines show, and shown in the history
 			cx.subscribe_in(&session, window, Self::show_wanted).detach();
 			cx.subscribe_in(&session, window, Self::show_file_history).detach();
-			cx.subscribe_in(&session, window, Self::show_push_wanted).detach();
+			cx.subscribe_in(&session, window, Self::screen_wanted).detach();
 			let lines_unasked = self.settings.lines_unasked;
 			// one of jj has no place for it, so it waits until this is one of git again
 			let draft = has_index.then(|| self.drafts.remove(&folder)).flatten();
@@ -654,9 +653,8 @@ impl MainWindow {
 				were_picked: BTreeSet::new(),
 				trees: OnceCell::new(),
 				hints_at_jj: false,
-				pushing: None,
-				revising: None,
-				put_aside: None,
+				screen: None,
+				left: Vec::new(),
 				section,
 			}
 		});
@@ -740,8 +738,7 @@ impl MainWindow {
 	fn bring(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
 		self.section = section;
 		if let Some(Loaded::Ready(open)) = &mut self.open {
-			open.pushing = None;
-			open.put_revset_aside(cx);
+			open.left.extend(open.screen.take().filter(|(screen, _)| screen.leave(cx)));
 		}
 		if let Some(open) = self.ready() {
 			open.related.update(cx, |related, _| related.picked = None);
@@ -1104,48 +1101,88 @@ impl MainWindow {
 					Session::ask_to_push(&open.session.downgrade(), window, cx);
 				}
 			}
-			Tool::Jj => self.show_push(None, window, cx),
+			Tool::Jj => self.show_screen(Topic::Push(None), window, cx),
 		}
 	}
 
 	#[cfg(test)]
-	pub fn push_view(&self) -> Option<Entity<PushView>> {
-		self.ready()?.pushing.as_ref().map(|(view, _)| view.clone())
+	pub fn screen(&self) -> Option<Screen> {
+		self.ready()?.screen.as_ref().map(|(screen, _)| screen.clone())
 	}
 
-	fn show_push_wanted(
+	fn screen_wanted(
 		&mut self,
-		_: &Entity<Session>,
-		wanted: &PushWanted,
+		session: &Entity<Session>,
+		ScreenWanted(topic): &ScreenWanted,
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) {
-		self.show_push(Some(wanted.clone()), window, cx);
+		// the menu can be of a repository that this window has left since
+		if self.session() == Some(session) {
+			self.show_screen(topic.clone(), window, cx);
+		}
 	}
 
-	/// shows what would be pushed of a change of jj, or of my latest one, in place of the view until that is over
-	fn show_push(&mut self, wanted: Option<PushWanted>, window: &mut Window, cx: &mut Context<Self>) {
+	/// shows what is about to be done in place of the view until that is over
+	fn show_screen(&mut self, topic: Topic, window: &mut Window, cx: &mut Context<Self>) {
 		let Some(Loaded::Ready(open)) = &mut self.open else {
 			return;
 		};
-		// a push that is on its way keeps its view
-		if open.pushing.as_ref().is_some_and(|(view, _)| view.read(cx).is_sending()) {
+		// what is on its way keeps its view
+		if open.screen.as_ref().is_some_and(|(screen, _)| screen.is_sending(cx) || screen.is_for(&topic, cx)) {
 			return;
 		}
 		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
+		open.left.extend(open.screen.take().filter(|(screen, _)| screen.leave(cx)));
 		let session = open.session.clone();
-		let view = cx.new(|cx| PushView::new(session.clone(), wanted, window, cx));
-		let closed = cx.subscribe_in(&view, window, |this, over, _: &Closed, window, cx| {
-			// another repository can be in sight by now, with a push of its own
-			if this.ready().and_then(|open| open.pushing.as_ref()).is_some_and(|(view, _)| view == over) {
-				this.bring(this.section, window, cx);
-			}
-		});
-		open.pushing = Some((view, closed));
-		open.put_revset_aside(cx);
+		let left = open.left.iter().position(|(screen, _)| screen.is_for(&topic, cx)).map(|place| open.left.remove(place));
+		open.screen = Some(left.unwrap_or_else(|| {
+			let screen = Screen::new(topic, session.clone(), window, cx);
+			let closed = screen.on_closed(window, cx, Self::screen_closed);
+			(screen, closed)
+		}));
+		open.related.update(cx, |related, _| related.picked = None);
+		if let Some((Screen::Rewrite(view), _)) = &open.screen {
+			view.update(cx, |view, cx| view.resume(window, cx));
+		}
 		// a file can have been edited since the last look
 		session.update(cx, Session::refresh);
 		cx.notify();
+	}
+
+	/// goes back to the view that was there, while a screen that i left is only let go of
+	fn screen_closed(&mut self, closed: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+		let all = self.open.iter_mut().filter_map(|open| match open {
+			Loaded::Ready(open) => Some(open),
+			_ => None,
+		});
+		// another repository can be in sight by now, with a screen of its own
+		for open in all.chain(&mut self.kept) {
+			open.left.retain(|(screen, _)| screen.id() != closed);
+		}
+		if let Some(Loaded::Ready(open)) = &mut self.open
+			&& let Some((screen, _)) = open.screen.take_if(|(screen, _)| screen.id() == closed)
+		{
+			// what was written there is shown right away
+			match screen.written(cx) {
+				Some(revset) => self.show_revset(&revset, window, cx),
+				None => self.bring(self.section, window, cx),
+			}
+		}
+	}
+
+	/// the change that a button of the toolbar is about, which is the one that is selected in the history or else the
+	/// current one, and nothing where jj would refuse to rewrite it
+	fn rewritten(&self, cx: &App) -> Option<jj::Target> {
+		let open = self.ready()?;
+		let selected = (self.section == Section::History).then(|| open.history.read(cx).selected_commit()).flatten();
+		match selected {
+			Some(commit) => {
+				let is_mutable = commit.revision.as_ref().is_some_and(|revision| revision.immutable.is_none());
+				is_mutable.then(|| CommitMenu::of_change(commit).0)
+			}
+			None => Some(jj::Target::Current),
+		}
 	}
 
 	fn quick_push(&mut self, _: &QuickPush, window: &mut Window, cx: &mut Context<Self>) {
@@ -1435,6 +1472,13 @@ impl MainWindow {
 				Session::begin(session, jj::Action::New(jj::Target::Current), window, cx);
 			}
 		});
+		let (rewritten, current) = (self.rewritten(cx), self.session().map(Entity::downgrade));
+		let has_target = rewritten.is_some();
+		let squash = ToolbarButton::new("Squash", IconName::Combine, move |_, window, cx| {
+			if let (Some(change), Some(session)) = (&rewritten, &current) {
+				Chosen::Show(Topic::Rewrite(Way::Squash, change.clone())).follow(session, window, cx);
+			}
+		});
 		let session = self.ready();
 		let session = session.map(|open| open.session.read(cx));
 		let has_badge =
@@ -1489,8 +1533,11 @@ impl MainWindow {
 					fetch.enabled(self.can_fetch(cx)),
 					going("Push", IconName::ArrowUpFromLine, Box::new(Push)).enabled(self.can_push(cx)),
 				],
-				vec![new.enabled(self.ready().is_some())],
-				vec![going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx))],
+				vec![
+					new.enabled(self.ready().is_some()),
+					squash.enabled(has_target),
+					going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx)),
+				],
 				vec![finder, terminal, activity, undo],
 			],
 		};
@@ -1616,7 +1663,9 @@ impl MainWindow {
 		}
 		let open = self.ready();
 		let is_typing = open.is_some_and(|open| {
-			open.working_copy.read(cx).is_typing(window, cx) || open.history.read(cx).is_typing(window, cx)
+			open.working_copy.read(cx).is_typing(window, cx)
+				|| open.history.read(cx).is_typing(window, cx)
+				|| open.screen.as_ref().is_some_and(|(screen, _)| screen.is_typing(window, cx))
 		});
 		let undoable = self.undoable(cx).filter(|_| !is_typing);
 		let in_menu = (format!("Undo {}", undoable.unwrap_or_default()), self.tool(cx));
@@ -1921,7 +1970,7 @@ impl MainWindow {
 			sign: None,
 			arrives: false,
 			selected: self.section == section
-				&& open.pushing.is_none()
+				&& open.screen.is_none()
 				&& !self.is_any_revset_lit(open, cx)
 				&& self.picked(open, cx).is_none()
 				&& open.related.read(cx).picked.is_none(),
@@ -2009,11 +2058,8 @@ impl MainWindow {
 	}
 
 	fn content(&self, open: &Open) -> AnyElement {
-		if let Some((push, _)) = &open.pushing {
-			return push.clone().into_any_element();
-		}
-		if let Some((revset, _)) = &open.revising {
-			return revset.clone().into_any_element();
+		if let Some((screen, _)) = &open.screen {
+			return screen.element();
 		}
 		match self.section {
 			Section::WorkingCopy => open.working_copy.clone().into_any_element(),
@@ -6570,7 +6616,7 @@ mod tests {
 			"toolbar Push",
 			"toolbar Rebase",
 		];
-		for name in of_both {
+		for name in of_both.into_iter().chain(["toolbar Squash"]) {
 			shown.place(name);
 		}
 		let of_git = ["toolbar Pull", "toolbar Merge"];
