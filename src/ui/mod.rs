@@ -55,6 +55,7 @@ mod openssh_choice;
 mod own_settings;
 mod palette;
 mod preferences;
+mod push_view;
 mod question;
 mod quitting;
 mod related;
@@ -365,6 +366,10 @@ impl Gooey {
 			MenuItem::separator(),
 			MenuItem::action("Refresh", Refresh),
 		]);
+		let push = match tool {
+			Tool::Git => "Push HEAD…",
+			Tool::Jj => "Push Bookmark…",
+		};
 		[
 			Menu::new("Gooey").items([
 				MenuItem::action("About Gooey", ShowAbout),
@@ -396,7 +401,7 @@ impl Gooey {
 				MenuItem::action("Pull…", Pull),
 				MenuItem::action("Quick Pull", QuickPull),
 				MenuItem::separator(),
-				MenuItem::action("Push HEAD…", Push),
+				MenuItem::action(push, Push),
 				MenuItem::action("Quick Push HEAD", QuickPush),
 				MenuItem::action("Push Tag…", PublishTag),
 				MenuItem::separator(),

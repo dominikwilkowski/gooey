@@ -26,6 +26,7 @@ use {
 		git_notice::GitNotice,
 		history::History,
 		open_menu::OpenMenu,
+		push_view::{Closed, PushView},
 		question::Question,
 		quitting::Quitting,
 		related::Related,
@@ -312,6 +313,8 @@ struct Open {
 	/// what the sidebar lists, made once for each answer of git
 	trees: OnceCell<[Tree; 3]>,
 	settings: Entity<RepositorySettings>,
+	/// what is about to be pushed in jj, in place of the view
+	pushing: Option<(Entity<PushView>, Subscription)>,
 	/// the view that it was left in, where it is put aside
 	section: Section,
 }
@@ -632,6 +635,7 @@ impl MainWindow {
 				made: BTreeSet::new(),
 				were_picked: BTreeSet::new(),
 				trees: OnceCell::new(),
+				pushing: None,
 				section,
 			}
 		});
@@ -714,6 +718,9 @@ impl MainWindow {
 	/// brings a view on screen as it was left, and has the others stop reading
 	fn bring(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
 		self.section = section;
+		if let Some(Loaded::Ready(open)) = &mut self.open {
+			open.pushing = None;
+		}
 		if let Some(open) = self.ready() {
 			open.related.update(cx, |related, _| related.picked = None);
 			open.history.update(cx, |history, cx| history.set_visible(section == Section::History, window, cx));
@@ -1060,10 +1067,52 @@ impl MainWindow {
 		}
 	}
 
-	fn push(&mut self, _: &Push, window: &mut Window, cx: &mut Context<Self>) {
-		if let Some(open) = self.ready() {
-			Session::ask_to_push(&open.session.downgrade(), window, cx);
+	/// git says itself what there is without a remote
+	fn can_push(&self, cx: &Context<Self>) -> bool {
+		match self.tool(cx) {
+			Tool::Git => self.knows_head(cx),
+			Tool::Jj => !self.remotes(cx).is_empty(),
 		}
+	}
+
+	fn push(&mut self, _: &Push, window: &mut Window, cx: &mut Context<Self>) {
+		match self.tool(cx) {
+			Tool::Git => {
+				if let Some(open) = self.ready() {
+					Session::ask_to_push(&open.session.downgrade(), window, cx);
+				}
+			}
+			Tool::Jj => self.show_push(None, window, cx),
+		}
+	}
+
+	#[cfg(test)]
+	pub fn push_view(&self) -> Option<Entity<PushView>> {
+		self.ready()?.pushing.as_ref().map(|(view, _)| view.clone())
+	}
+
+	/// shows what would be pushed of a change of jj, or of my latest one, in place of the view until that is over
+	fn show_push(&mut self, change: Option<jj::Target>, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(Loaded::Ready(open)) = &mut self.open else {
+			return;
+		};
+		// a push that is on its way keeps its view
+		if open.pushing.as_ref().is_some_and(|(view, _)| view.read(cx).is_sending()) {
+			return;
+		}
+		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
+		let session = open.session.clone();
+		let view = cx.new(|cx| PushView::new(session.clone(), change, window, cx));
+		let closed = cx.subscribe_in(&view, window, |this, over, _: &Closed, window, cx| {
+			// another repository can be in sight by now, with a push of its own
+			if this.ready().and_then(|open| open.pushing.as_ref()).is_some_and(|(view, _)| view == over) {
+				this.bring(this.section, window, cx);
+			}
+		});
+		open.pushing = Some((view, closed));
+		// a file can have been edited since the last look
+		session.update(cx, Session::refresh);
+		cx.notify();
 	}
 
 	fn quick_push(&mut self, _: &QuickPush, window: &mut Window, cx: &mut Context<Self>) {
@@ -1400,7 +1449,10 @@ impl MainWindow {
 			],
 			Tool::Jj => vec![
 				vec![open],
-				vec![fetch.enabled(self.can_fetch(cx))],
+				vec![
+					fetch.enabled(self.can_fetch(cx)),
+					going("Push", IconName::ArrowUpFromLine, Box::new(Push)).enabled(self.can_push(cx)),
+				],
 				vec![new.enabled(self.ready().is_some())],
 				vec![finder, terminal, activity, undo],
 			],
@@ -1820,7 +1872,10 @@ impl MainWindow {
 			marks: Vec::from_iter(mark),
 			sign: None,
 			arrives: false,
-			selected: self.section == section && self.picked(open, cx).is_none() && open.related.read(cx).picked.is_none(),
+			selected: self.section == section
+				&& open.pushing.is_none()
+				&& self.picked(open, cx).is_none()
+				&& open.related.read(cx).picked.is_none(),
 			on_click: Some(Box::new(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))),
 			drags: None,
 			takes: takes_changes.then(|| Self::drop_place(Target::WorkingCopy, open, cx)),
@@ -1905,6 +1960,9 @@ impl MainWindow {
 	}
 
 	fn content(&self, open: &Open) -> AnyElement {
+		if let Some((push, _)) = &open.pushing {
+			return push.clone().into_any_element();
+		}
 		match self.section {
 			Section::WorkingCopy => open.working_copy.clone().into_any_element(),
 			Section::History => open.history.clone().into_any_element(),
@@ -2010,7 +2068,7 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::rebase))
 					.on_action(cx.listener(Self::quick_rebase))
 			})
-			.when(is_git && self.knows_head(cx), |window| window.on_action(cx.listener(Self::push)))
+			.when(self.can_push(cx), |window| window.on_action(cx.listener(Self::push)))
 			.when(is_git && self.ready().is_some(), |window| {
 				window
 					.on_action(cx.listener(Self::pull))
@@ -6375,7 +6433,7 @@ mod tests {
 				on.map(|(name, _)| name).collect::<Vec<_>>()
 			})
 		};
-		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Describe\u{2026}"].map(String::from);
+		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Push Bookmark\u{2026}", "Describe\u{2026}"].map(String::from);
 		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
 		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
@@ -6419,7 +6477,7 @@ mod tests {
 			let of_git = of_git.filter(|(_, action)| !window.is_action_available(&**action, cx));
 			of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>()
 		});
-		assert!(keys.len() > 10, "{keys:?}");
+		assert!(keys.len() > 9, "{keys:?}");
 		for key in keys.iter().map(String::as_str).chain(["cmd-0"]) {
 			shown.cx.simulate_keystrokes(key);
 			shown.cx.run_until_parked();
@@ -6437,11 +6495,12 @@ mod tests {
 		let (folder, _) = sandbox.jj_clone();
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
-		let of_both = ["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo", "toolbar Fetch"];
+		let of_both =
+			["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo", "toolbar Fetch", "toolbar Push"];
 		for name in of_both {
 			shown.place(name);
 		}
-		let of_git = ["toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase"];
+		let of_git = ["toolbar Pull", "toolbar Merge", "toolbar Rebase"];
 		for name in of_git {
 			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
 		}

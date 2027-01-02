@@ -60,6 +60,13 @@ impl<Value> Loaded<Value> {
 			Self::Loading | Self::Failed(_) => None,
 		}
 	}
+
+	pub fn failure(&self) -> Option<&Failure> {
+		match self {
+			Self::Failed(failure) => Some(failure),
+			Self::Loading | Self::Ready(_) => None,
+		}
+	}
 }
 
 /// a change that i asked for, for the part of the sidebar that says what goes on

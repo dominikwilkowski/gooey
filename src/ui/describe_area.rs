@@ -178,7 +178,7 @@ impl DescribeArea {
 		}
 	}
 
-	fn is_edited(&self, cx: &App) -> bool {
+	pub fn is_edited(&self, cx: &App) -> bool {
 		self.text(cx) != self.described
 	}
 

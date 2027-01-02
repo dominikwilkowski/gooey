@@ -106,9 +106,17 @@ impl Display for Field {
 
 /// one of the names in a field to choose from, where two that look alike can still mean different things
 #[derive(Clone)]
-struct Choice {
+pub(super) struct Choice {
 	shown: SharedString,
 	means: SharedString,
+}
+
+impl Choice {
+	/// a name that is shown as it is
+	pub fn new(name: impl Into<SharedString>) -> Self {
+		let shown = name.into();
+		Self { means: shown.clone(), shown }
+	}
 }
 
 impl SearchableListItem for Choice {
