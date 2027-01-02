@@ -1563,7 +1563,7 @@ impl MainWindow {
 				],
 				vec![
 					// what goes into the change that it ends is only in sight there
-					new.enabled(self.ready().is_some() && self.section == Section::WorkingCopy),
+					new.enabled(self.shows_files()),
 					rewrites("Split", IconName::Scissors, Way::Split),
 					rewrites("Squash", IconName::Combine, Way::Squash),
 					going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx)),
@@ -6799,6 +6799,16 @@ mod tests {
 		shown.cx.simulate_keystrokes("cmd-2");
 		shown.click("toolbar New", Modifiers::none());
 		shown.until("a new change", |_| (sandbox.jj_id(&folder, "@-") == start).then_some(()));
+		// nor does a screen that covers the files
+		fs::write(folder.join("edit"), "1\n").expect("written");
+		shown.settle();
+		let current = sandbox.jj_change(&folder, "@");
+		shown.click("toolbar Split", Modifiers::none());
+		shown.place("cancel rewrite");
+		shown.click("toolbar New", Modifiers::none());
+		shown.settle();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current);
+		shown.click("cancel rewrite", Modifiers::none());
 		shown.open(&sandbox.root().join("beside"));
 		shown.place("toolbar Fetch");
 		assert!(shown.cx.debug_bounds("toolbar New").is_none());
