@@ -1,0 +1,225 @@
+name: New version of jj
+
+# crates/jj-revset-table knows which functions a revset can have and what they
+# take, with a table for every version of jj. Once a week this looks for a new
+# release of jj. If there is no table for it yet, it runs the generator with
+# that jj and opens a pull request with the table, the list in src/tables.rs
+# and the raised version of the crate, also in Cargo.lock. While one is open
+# for the same version of jj it does nothing.
+#
+# Started by hand it does the same for any version from 0.35 on.
+#
+# The job that runs jj can't change anything here. It hands the files over as
+# text, and the job that opens the pull request runs none of them.
+#
+# It needs the setting "Allow GitHub Actions to create and approve pull
+# requests", under Actions, General in the settings of the repository.
+
+on:
+  schedule:
+    # Fridays, and not on the hour, when GitHub has the most to do. jj
+    # comes out on the first Wednesday or Thursday of a month.
+    - cron: "41 5 * * 5"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of jj, such as 0.47.1. Empty for the newest one.
+        type: string
+
+# Nothing is allowed unless a job asks for it.
+permissions: {}
+
+concurrency:
+  group: new-jj
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CRATE: crates/jj-revset-table
+
+jobs:
+  generate:
+    name: Make the table
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      jj: ${{ steps.find.outputs.jj }}
+      raised: ${{ steps.table.outputs.raised }}
+      table: ${{ steps.table.outputs.table }}
+      list: ${{ steps.table.outputs.list }}
+      manifest: ${{ steps.table.outputs.manifest }}
+      body: ${{ steps.table.outputs.body }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for a version without a table
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WANTED: ${{ inputs.version }}
+        run: |
+          jj=${WANTED:-$(gh api repos/jj-vcs/jj/releases/latest --jq .tag_name)}
+          jj=${jj#v}
+          if ! [[ "$jj" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::This isn't a version of jj"
+            exit 1
+          fi
+          if [ -e "$CRATE/tables/$jj.tsv" ]; then
+            echo "::notice::There is a table for jj $jj"
+            exit 0
+          fi
+          # Anybody can name a branch of a fork like this one, so only those of
+          # this repository count.
+          export PREFIX="jj-$jj-"
+          url=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[]
+            | select(.head.repo.full_name == env.REPO and (.head.ref | startswith(env.PREFIX)))
+            | .html_url')
+          if [ -n "$url" ]; then
+            echo "::notice::Already open: $url"
+            exit 0
+          fi
+          echo "jj=$jj" >> "$GITHUB_OUTPUT"
+
+      - name: Download that version
+        if: steps.find.outputs.jj != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JJ: ${{ steps.find.outputs.jj }}
+        run: |
+          cd "$RUNNER_TEMP"
+          export ASSET="jj-v$JJ-x86_64-unknown-linux-musl.tar.gz"
+          gh api "repos/jj-vcs/jj/releases/tags/v$JJ" --jq '.assets[]
+            | select(.name == env.ASSET) | [.browser_download_url, .digest // ""] | @tsv' > asset.tsv
+          IFS=$'\t' read -r url digest < asset.tsv || true
+          # GitHub works the digest out itself when a file is uploaded, and has
+          # it for every release since 0.30.
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::GitHub has no $ASSET with a digest"
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --retry 3 --output jj.tar.gz "$url"
+          echo "${digest#sha256:}  jj.tar.gz" | sha256sum --check
+          mkdir jj
+          tar -xzf jj.tar.gz -C jj ./jj
+
+      - name: Make the table
+        id: table
+        if: steps.find.outputs.jj != ''
+        env:
+          JJ: ${{ steps.find.outputs.jj }}
+        run: |
+          cd "$CRATE"
+          cargo run --quiet --example generate -- "$RUNNER_TEMP/jj/jj" > "$RUNNER_TEMP/unknown.txt"
+          # Fails if the program isn't the version that it was released as.
+          test -e "tables/$JJ.tsv"
+
+          # The version of the crate is the one of jj, unless it's already past
+          # that. Then only its last number goes up.
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          raised=$(printf '%s\n' "$current" "$JJ" | sort -V | tail -n 1)
+          if [ "$raised" = "$current" ]; then
+            raised="${current%.*}.$((${current##*.} + 1))"
+          fi
+          sed -i "s/^version = \".*\"$/version = \"$raised\"/" Cargo.toml
+          cargo test --quiet
+
+          older=$(find tables -name '*.tsv' -printf '%f\n' | sort -V | sed "/^$JJ\.tsv$/,\$d" | tail -n 1)
+          {
+            echo "The table for jj $JJ, made by \`examples/generate.rs\` with the release from https://github.com/jj-vcs/jj/releases/tag/v$JJ. It raises the version from $current to $raised."
+            echo
+            if [ -s "$RUNNER_TEMP/unknown.txt" ]; then
+              echo "**The generator couldn't tell what these take.** Maybe they need a new kind of name."
+              echo
+              sed 's/^/- /' "$RUNNER_TEMP/unknown.txt"
+              echo
+            fi
+            if [ -n "$older" ]; then
+              echo "What is different from ${older%.tsv}:"
+              echo
+              echo "~~~~diff"
+              diff --unified=0 "tables/$older" "tables/$JJ.tsv" | tail -n +3 | head -c 40000 || true
+              echo "~~~~"
+              echo
+            fi
+            echo "The tests of the crate passed with it. Start the ones of Gooey with \"Approve workflows to run\" below. GitHub waits for that on a pull request that a workflow opened."
+          } > "$RUNNER_TEMP/body.md"
+
+          {
+            echo "raised=$raised"
+            echo "table=$(base64 -w 0 "tables/$JJ.tsv")"
+            echo "list=$(base64 -w 0 src/tables.rs)"
+            echo "manifest=$(base64 -w 0 Cargo.toml)"
+            echo "body=$(base64 -w 0 "$RUNNER_TEMP/body.md")"
+          } >> "$GITHUB_OUTPUT"
+
+  propose:
+    name: Open a pull request
+    needs: generate
+    if: needs.generate.outputs.jj != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      # Making the branch with the new table.
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      JJ: ${{ needs.generate.outputs.jj }}
+      RAISED: ${{ needs.generate.outputs.raised }}
+      TABLE: ${{ needs.generate.outputs.table }}
+      LIST: ${{ needs.generate.outputs.list }}
+      MANIFEST: ${{ needs.generate.outputs.manifest }}
+      BODY: ${{ needs.generate.outputs.body }}
+    steps:
+      - name: Open a pull request with the files
+        run: |
+          cd "$RUNNER_TEMP"
+          upload() {
+            gh api "repos/$REPO/git/blobs" -F content=@- -f encoding=base64 --jq .sha
+          }
+          if ! [[ "$RAISED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::This isn't a version of the crate"
+            exit 1
+          fi
+
+          # Gooey is built with --locked, so the version has to be in there too.
+          # It's too large to get here as text from the other job.
+          gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/Cargo.lock?ref=$GITHUB_SHA" > ours.lock
+          sed "/^name = \"jj-revset-table\"$/{n;s/^version = .*/version = \"$RAISED\"/;}" ours.lock > new.lock
+          if cmp --silent ours.lock new.lock; then
+            echo "::error::Cargo.lock has no version of the crate that this workflow knows"
+            exit 1
+          fi
+
+          # The branch is named after what is in it and made last, so one that
+          # is already there is complete and nothing on it is ever written over.
+          branch="jj-$JJ-$(printf %s "$TABLE$LIST$MANIFEST" | sha256sum | cut -c 1-12)"
+          if ! gh api "repos/$REPO/git/ref/heads/$branch" > /dev/null 2>&1; then
+            table=$(printf %s "$TABLE" | upload)
+            list=$(printf %s "$LIST" | upload)
+            manifest=$(printf %s "$MANIFEST" | upload)
+            lock=$(base64 -w 0 < new.lock | upload)
+            base=$(gh api "repos/$REPO/git/commits/$GITHUB_SHA" --jq .tree.sha)
+            tree=$(gh api "repos/$REPO/git/trees" -f base_tree="$base" \
+              -f "tree[][path]=$CRATE/tables/$JJ.tsv" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$table" \
+              -f "tree[][path]=$CRATE/src/tables.rs" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$list" \
+              -f "tree[][path]=$CRATE/Cargo.toml" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$manifest" \
+              -f "tree[][path]=Cargo.lock" -f "tree[][mode]=100644" -f "tree[][type]=blob" -f "tree[][sha]=$lock" --jq .sha)
+            commit=$(gh api "repos/$REPO/git/commits" -f message="Add the revset table for jj $JJ" \
+              -f tree="$tree" -f "parents[]=$GITHUB_SHA" --jq .sha)
+            gh api "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent
+          fi
+          printf %s "$BODY" | base64 --decode > body.md
+          gh api "repos/$REPO/pulls" -f title="Add the revset table for jj $JJ" \
+            -f head="$branch" -f base=main -F body=@body.md --jq .html_url
