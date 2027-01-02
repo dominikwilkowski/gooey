@@ -483,27 +483,36 @@ mod tests {
 
 	#[test]
 	fn step_test_no_undo_of_a_fetch_past_a_push_leaves_a_bookmark_behind_its_remote() {
-		let sandbox = Sandbox::new();
-		let (folder, elsewhere) = sandbox.jj_clone();
-		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
-		sandbox.jj_apply(&folder, Action::Fetch(vec![OsString::from("origin")])).expect("fetched");
-		// with nothing pushed since it goes back whole
-		assert!(sandbox.jj_step(&folder).title.starts_with("Fetch"));
-		let fetched = sandbox.jj_id(&folder, "main");
-		sandbox.jj_commit(&folder, "mine");
-		sandbox.jj(&folder, &["bookmark", "create", "new", "--revision=@-"]);
-		sandbox.jj_push(&folder, Push::of("new", How::AsItIs)).expect("pushed");
-		let button = || smol::block_on(sandbox.open_jj(&folder).reading(false)).undoable.step;
-		let mut titles = Vec::new();
-		while let Some(step) = button() {
-			titles.push(step.title.clone());
-			assert!(titles.len() < 9, "{titles:?}");
-			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+		// what git fetches in the terminal comes in like a commit that it makes there
+		for (is_git, starts_with) in [(false, "Fetch"), (true, "Import git refs")] {
+			let sandbox = Sandbox::new();
+			let (folder, elsewhere) = sandbox.jj_clone();
+			sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+			match is_git {
+				true => drop(sandbox.git(&folder, &["fetch", "--quiet"])),
+				false => {
+					let fetch = Action::Fetch(vec![OsString::from("origin")]);
+					sandbox.jj_apply(&folder, fetch).expect("fetched");
+				}
+			}
+			// with nothing pushed since it goes back whole
+			assert!(sandbox.jj_step(&folder).title.starts_with(starts_with));
+			let fetched = sandbox.jj_id(&folder, "main");
+			sandbox.jj_commit(&folder, "mine");
+			sandbox.jj(&folder, &["bookmark", "create", "new", "--revision=@-"]);
+			sandbox.jj_push(&folder, Push::of("new", How::AsItIs)).expect("pushed");
+			let button = || smol::block_on(sandbox.open_jj(&folder).reading(false)).undoable.step;
+			let mut titles = Vec::new();
+			while let Some(step) = button() {
+				titles.push(step.title.clone());
+				assert!(titles.len() < 9, "{titles:?}");
+				sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+			}
+			assert!(!titles.is_empty() && titles.iter().all(|title| !title.starts_with(starts_with)), "{titles:?}");
+			assert_eq!(sandbox.jj_id(&folder, "main"), fetched);
+			let (past, _) = smol::block_on(sandbox.open_jj(&folder).past(200)).expect("a log");
+			let fetch = past.iter().position(|past| past.title.starts_with(starts_with)).expect("the fetch");
+			assert!(past[fetch..].iter().all(|past| past.step.is_none()));
 		}
-		assert!(!titles.is_empty() && titles.iter().all(|title| !title.starts_with("Fetch")), "{titles:?}");
-		assert_eq!(sandbox.jj_id(&folder, "main"), fetched);
-		let (past, _) = smol::block_on(sandbox.open_jj(&folder).past(200)).expect("a log");
-		let fetch = past.iter().position(|past| past.title.starts_with("Fetch")).expect("the fetch");
-		assert!(past[fetch..].iter().all(|past| past.step.is_none()));
 	}
 }

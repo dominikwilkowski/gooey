@@ -31,6 +31,17 @@ pub struct Operation {
 	pub description: String,
 	/// what was typed or run
 	pub command: String,
+	pub moves: Moves,
+}
+
+/// what an operation moved: something here, what jj knows of a remote, or both
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moves {
+	Here,
+	Remote,
+	/// an undo that leaves the remotes as they are would have a bookmark here be behind what the remote is known to
+	/// have, as if its changes were dropped
+	Both,
 }
 
 /// what one undo takes back, or the redo of it
@@ -47,6 +58,12 @@ pub struct Step {
 	/// the remote has it by now, and a state from before that would have the next fetch delete a bookmark here that the
 	/// push deleted there
 	pub keeps_remotes: bool,
+}
+
+impl Moves {
+	fn of(description: &str) -> Self {
+		if description.starts_with("fetch from git remote") { Self::Both } else { Self::Here }
+	}
 }
 
 impl Operation {
@@ -66,13 +83,15 @@ impl Operation {
 		};
 		let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
 		let parents = parents.split(|byte| *byte == b',').filter(|parent| !parent.is_empty());
+		let description = text(description);
 		Some(Self {
 			id: Field::hash(id)?,
 			parents: parents.map(Field::hash).collect::<Option<_>>()?,
 			ended: Field::number(ended)?.try_into().ok()?,
 			is_save: *is_save == b"+",
 			workspace: text(workspace),
-			description: text(description),
+			moves: Moves::of(&description),
+			description,
 			command: text(command),
 		})
 	}
@@ -198,10 +217,10 @@ impl Operation {
 		tracked.is_some_and(|tracked| tracked == self.description)
 	}
 
-	/// whether it brought what is new on a remote
-	/// without that a bookmark here would be behind what the remote is known to have, as if its changes were dropped
-	fn fetched(&self) -> bool {
-		self.description.starts_with("fetch from git remote")
+	/// whether only the bookmarks before and after it tell what it moved
+	/// a fetch of git in the terminal looks like a commit of git there
+	fn has_to_be_asked(&self) -> bool {
+		self.description == "import git refs"
 	}
 
 	/// whether nothing here changed but what jj knows of a remote, so that there is nothing to take back
@@ -252,7 +271,7 @@ impl Step {
 		let count = Operation::together(&operations[step..])?;
 		let oldest = &operations[step + count - 1];
 		let keeps_remotes = operations[..step + count].iter().any(Operation::only_pushed);
-		let to = oldest.before().filter(|_| oldest.is_of(workspace) && !(keeps_remotes && newest.fetched()));
+		let to = oldest.before().filter(|_| oldest.is_of(workspace) && !(keeps_remotes && newest.moves == Moves::Both));
 		Some(to.map(|to| Self {
 			title: newest.title(),
 			leaves: newest.leaves(),
@@ -295,7 +314,7 @@ impl Past {
 			leaves = leaves.or(newest.leaves());
 			only_pushed &= newest.only_pushed() || newer.iter().any(|push| newest.made_way_for(push));
 			keeps_remotes |= newest.only_pushed();
-			has_fetched |= newest.fetched();
+			has_fetched |= newest.moves == Moves::Both;
 			is_one_line &= oldest.before().is_some() && oldest.is_of(workspace);
 			let title = newest.title();
 			let step =
@@ -347,6 +366,56 @@ impl Repository {
 		operations.collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::Log))
 	}
 
+	/// the same, where each one also knows what it moved
+	/// that only matters below a push, and jj has to be asked for every one of them, so it is kept
+	async fn operations_that_moved(&self, at: &str, count: usize) -> Result<Vec<Operation>, Failure> {
+		let mut operations = self.operations(at, count).await?;
+		let push = operations.iter().position(Operation::only_pushed).unwrap_or(operations.len());
+		for operation in operations[push..].iter_mut().filter(|operation| operation.has_to_be_asked()) {
+			let Some(before) = operation.before() else {
+				continue;
+			};
+			let known = self.moves().get(&operation.id).copied();
+			let moves = match known {
+				Some(moves) => moves,
+				None => self.moved_by(operation, before).await?,
+			};
+			self.moves().insert(operation.id.clone(), moves);
+			operation.moves = moves;
+		}
+		Ok(operations)
+	}
+
+	async fn moved_by(&self, operation: &Operation, before: &str) -> Result<Moves, Failure> {
+		let targets = |which: &str| format!("{which}_targets.map(|target| target.commit_id()).join(\",\")");
+		let parts = [String::from("if(remote, remote)"), String::from("name"), targets("added"), targets("removed")];
+		let template = Self::template(&parts.each_ref().map(|part| &**part));
+		let list = |at: &str| {
+			let (at, template) = (String::from(at), template.clone());
+			self.ask(move |folder| {
+				let list = Invocation::jj(Effect::Reads, folder, &["bookmark", "list", "--all-remotes"]);
+				list.option("--at-operation", at).option("--template", format!("{template} ++ \"\\0\""))
+			})
+		};
+		let (before, after) = future::zip(list(before), list(&operation.id)).await;
+		let (before, after) = (before?, after?);
+		let differ = |is_wanted: fn(&[u8]) -> bool| {
+			let of = |listed| Self::fields(listed, 4).filter(move |fields| is_wanted(fields[0]));
+			!of(&before).eq(of(&after))
+		};
+		// what git has here is no remote
+		let is_about_a_remote = differ(|remote| !remote.is_empty() && remote != b"git");
+		Ok(match (is_about_a_remote, differ(<[u8]>::is_empty)) {
+			(true, true) => Moves::Both,
+			(true, false) => Moves::Remote,
+			(false, _) => Moves::Here,
+		})
+	}
+
+	fn moves(&self) -> MutexGuard<'_, BTreeMap<String, Moves>> {
+		self.moves.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	/// the name of this workspace as an operation has it
 	async fn workspace(&self, at: &str) -> Result<String, Failure> {
 		let name = ["workspace", "list", "--template=if(current_workspace, name ++ \"@\")"];
@@ -359,7 +428,7 @@ impl Repository {
 		let latest = self.latest_operation().await?;
 		let workspace = self.workspace(&latest).await?;
 		loop {
-			let operations = self.operations(&latest, count).await?;
+			let operations = self.operations_that_moved(&latest, count).await?;
 			let has_more = operations.len() == count;
 			let past = Past::of_operations(&operations, &workspace, has_more);
 			// so many saves in a row can be one action that no end is in sight
@@ -409,7 +478,7 @@ impl Repository {
 	/// what an undo takes back in one state of the repository
 	pub(super) async fn step(&self, at: &str) -> Result<Option<Step>, Failure> {
 		let mut count = Self::OPERATIONS;
-		let (workspace, operations) = future::zip(self.workspace(at), self.operations(at, count)).await;
+		let (workspace, operations) = future::zip(self.workspace(at), self.operations_that_moved(at, count)).await;
 		let (workspace, mut operations) = (workspace?, operations?);
 		loop {
 			match Step::of(&operations, &workspace, &self.made()) {
@@ -417,7 +486,7 @@ impl Repository {
 				None if operations.len() < count => return Ok(None),
 				None => count *= 10,
 			}
-			operations = self.operations(at, count).await?;
+			operations = self.operations_that_moved(at, count).await?;
 		}
 	}
 }
@@ -425,7 +494,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Operation, Step},
+		super::{Moves, Operation, Step},
 		crate::{
 			jj::Action,
 			sandbox::Sandbox,
@@ -460,6 +529,7 @@ mod tests {
 				workspace: String::new(),
 				description: String::from("add workspace 'default'"),
 				command: String::new(),
+				moves: Moves::Here,
 			};
 			let mut all = vec![first];
 			for description in descriptions {
@@ -477,6 +547,7 @@ mod tests {
 				workspace: String::from("default@"),
 				description: String::from(description),
 				command: String::from("args: jj"),
+				moves: Moves::of(description),
 			};
 			all.insert(0, next);
 		}

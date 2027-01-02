@@ -28,9 +28,11 @@ use {
 		vcs::{DraftFile, Failure, Field, Tool},
 	},
 	history::Listed,
+	operations::Moves,
 	reading::LastSave,
 	smol::{fs, future},
 	std::{
+		collections::BTreeMap,
 		ffi::OsStr,
 		os::unix::ffi::OsStrExt,
 		path::{Path, PathBuf},
@@ -67,6 +69,8 @@ pub struct Repository {
 	last_save: Arc<Mutex<Option<LastSave>>>,
 	/// the ways back of what was done here, because jj knows the commands of an action only one by one
 	made: Arc<Mutex<Vec<Step>>>,
+	/// what operations moved, as far as jj had to be asked
+	moves: Arc<Mutex<BTreeMap<String, Moves>>>,
 }
 
 impl Repository {
@@ -96,6 +100,7 @@ impl Repository {
 			listed: Arc::default(),
 			last_save: Arc::default(),
 			made: Arc::default(),
+			moves: Arc::default(),
 		})
 	}
 

@@ -113,7 +113,13 @@ impl Repository {
 			return Err(Failure::NotColocated(folder.to_path_buf()));
 		}
 		let git = self.git.linked(folder).await?;
-		Ok(Self { git, listed: Arc::default(), last_save: Arc::<Mutex<_>>::default(), made: Arc::default() })
+		Ok(Self {
+			git,
+			listed: Arc::default(),
+			last_save: Arc::<Mutex<_>>::default(),
+			made: Arc::default(),
+			moves: Arc::default(),
+		})
 	}
 
 	/// the file that says where a workspace was that the app removed, by its change, because jj forgets that
