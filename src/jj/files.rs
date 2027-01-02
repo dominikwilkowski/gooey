@@ -1,5 +1,5 @@
 use {
-	super::{LeftOut, Repository, Step, Target},
+	super::{LeftOut, Repository, Step, Target, operations::Operation},
 	crate::{
 		command::{Effect, Invocation, Passage},
 		git::{self, NewPattern, PatternFile},
@@ -29,8 +29,6 @@ pub struct Restored {
 /// the files that the way to another state takes off the disk, each with a second name that nothing takes away
 pub(super) struct Held {
 	files: Vec<PathBuf>,
-	/// the ones that i had jj track, which it wouldn't by itself
-	tracked: BTreeSet<PathBuf>,
 	passage: Passage,
 }
 
@@ -202,21 +200,41 @@ impl Repository {
 		in_the_way.into_iter().find(is_untracked).map_or(Ok(()), |file| Err(Failure::NotTrackedInTheWay(file)))
 	}
 
-	/// holds on to the files that the current change has and doesn't have in the state at an operation
-	/// jj deletes them on the way there, also where that state only stopped tracking them
-	pub(super) async fn hold(&self, to: &str) -> Result<Option<Held>, Failure> {
-		let then = format!("at_operation({to}, @)");
-		let changes = |folder: &Path| Self::log_of(folder, "change_id ++ \"\\0\"", format!("@ | {then}"));
-		let changes = Self::names(&self.ask(changes).await?);
-		// what another change lacks was never in it
-		if changes.iter().any(|change| *change != changes[0]) {
-			return Ok(None);
+	/// the files that the operations between here and where a step leads tracked or untracked by name
+	/// any other file came with a change, and goes with it
+	pub(super) async fn tracked_by_name(&self, step: &Step) -> Result<BTreeSet<PathBuf>, Failure> {
+		let mut count = Self::OPERATIONS;
+		let mut operations = self.operations(&step.seen, count).await?;
+		while operations.len() == count && Operation::apart(&operations, &step.to).is_none() {
+			count *= 10;
+			operations = self.operations(&step.seen, count).await?;
 		}
-		let files = self.names_between(["@", &then], "DR", "source").await?;
+		let apart = Operation::apart(&operations, &step.to).unwrap_or_else(|| [operations.iter().collect(), Vec::new()]);
+		let mut files = BTreeSet::new();
+		for led in apart {
+			for (place, operation) in led.iter().enumerate().filter(|(_, operation)| operation.tracks_by_name()) {
+				// what jj is to track only gets into the change with the next save
+				let save = led[..place].iter().rfind(|newer| newer.is_save && operation.tracks());
+				if let Some(before) = operation.before() {
+					let states = [before, &save.unwrap_or(operation).id].map(|id| format!("at_operation({id}, @)"));
+					files.extend(self.names_between([&states[0], &states[1]], "AD", "target").await?);
+				}
+			}
+		}
+		Ok(files)
+	}
+
+	/// holds on to the files that a step takes off the disk although it only changes whether jj tracks them
+	pub(super) async fn hold(&self, step: &Step) -> Result<Option<Held>, Failure> {
+		let then = format!("at_operation({}, @)", step.to);
+		let mut files = self.names_between(["@", &then], "DR", "source").await?;
+		if !files.is_empty() {
+			let tracked = self.tracked_by_name(step).await?;
+			files.retain(|file| tracked.contains(file));
+		}
 		if files.is_empty() {
 			return Ok(None);
 		}
-		let tracked = self.tracked_by_hand(&files).await?;
 		let passage = self.git.runner().passage().map_err(Failure::unwritable)?;
 		for (number, file) in files.iter().enumerate() {
 			match Self::same_file(&self.folder().join(file), &passage.folder().join(number.to_string())).await {
@@ -224,47 +242,17 @@ impl Repository {
 				held => held.map_err(Failure::unwritable)?,
 			}
 		}
-		Ok(Some(Held { files, tracked, passage }))
+		Ok(Some(Held { files, passage }))
 	}
 
-	/// the files among some of the current change that the settings would have kept out of it, had i not asked for them
-	async fn tracked_by_hand(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
-		let limit = self.configured(Self::NEW_FILES).await?;
-		let (number, unit) = limit.split_at(limit.find(|sign: char| !sign.is_ascii_digit()).unwrap_or(limit.len()));
-		let shift = ["K", "M", "G", "T"].iter().position(|own| unit.trim().starts_with(own)).map_or(0, |place| place + 1);
-		// without a limit it says 0
-		let limit =
-			number.parse::<u64>().ok().filter(|limit| *limit > 0).map(|limit| limit.saturating_mul(1 << (10 * shift)));
-		let pattern = self.configured(Self::AUTO_TRACK).await?;
-		let list = ["file", "list", "--template", "path ++ \"\\0\""];
-		let by_itself = match &pattern[..] {
-			Self::ALL_FILES => None,
-			_ => {
-				let list = Invocation::jj(Effect::Reads, self.folder(), &list).operand(&pattern)?;
-				Some(Self::names(&self.ask(|_| list.clone()).await?))
-			}
-		};
-		let mut tracked = BTreeSet::new();
-		for file in files {
-			let bytes = fs::symlink_metadata(self.folder().join(file)).await.map_or(0, |about| about.len());
-			if limit.is_some_and(|limit| bytes > limit) || by_itself.as_ref().is_some_and(|own| !own.contains(file)) {
-				tracked.insert(file.clone());
-			}
-		}
-		Ok(tracked)
-	}
-
-	/// gives the files back that were held and that jj doesn't track by itself, and lets go of the others
+	/// gives the files back that were held, where nothing else stands by now
 	pub(super) async fn let_go(&self, held: Option<Held>) -> Result<(), Failure> {
-		let Some(Held { files, tracked, passage }) = held else {
+		let Some(Held { files, passage }) = held else {
 			return Ok(());
 		};
-		// by the patterns as they are now
-		let ignored = self.git.ignored_among(&files).await?;
 		for (number, file) in files.iter().enumerate() {
 			let (from, to) = (passage.folder().join(number.to_string()), self.folder().join(file));
-			let stays = ignored.contains(file) || tracked.contains(file);
-			if !stays || fs::symlink_metadata(&from).await.is_err() || fs::symlink_metadata(&to).await.is_ok() {
+			if fs::symlink_metadata(&from).await.is_err() || fs::symlink_metadata(&to).await.is_ok() {
 				continue;
 			}
 			if let Some(around) = to.parent() {
@@ -304,7 +292,7 @@ mod tests {
 	use {
 		super::*,
 		crate::{
-			jj::Action,
+			jj::{Action, Moved},
 			sandbox::Sandbox,
 			vcs::{FileStatus, Status},
 		},
@@ -544,5 +532,66 @@ mod tests {
 		assert_eq!(fs::metadata(folder.join("large")).expect("still there").len(), 2_000_000);
 		assert_eq!(sandbox.jj_file(&folder, "@", "large"), None);
 		assert!(fs::read_dir(sandbox.root().join("downloads")).is_ok_and(|mut left| left.next().is_none()));
+	}
+
+	#[test]
+	fn hold_test_file_that_a_rebase_brought_goes_with_its_undo_also_where_jj_would_not_track_it_by_itself() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("beside");
+		fs::write(folder.join(".gitignore"), "*.log\n").expect("written");
+		sandbox.jj_commit(&folder, "base");
+		for (name, bytes) in [("large", 2_000_000), ("a.log", 1)] {
+			fs::write(folder.join(name), vec![b'x'; bytes]).expect("written");
+		}
+		sandbox.jj(&folder, &["file", "track", "--include-ignored", "."]);
+		sandbox.jj_commit(&folder, "side");
+		sandbox.jj(&folder, &["new", "subject(base)"]);
+		let [moved, onto] = ["@", "subject(side)"].map(|revset| Target::Change(sandbox.jj_change(&folder, revset)));
+		let are_there = || ["large", "a.log"].map(|name| folder.join(name).exists());
+		let done = sandbox.jj_apply(&folder, Action::Rebase { moved: Moved::Source(moved), onto }).expect("rebased");
+		assert_eq!(are_there(), [true; 2]);
+		sandbox.jj_apply(&folder, Action::Undo(done.back())).expect("undone");
+		assert_eq!(are_there(), [false; 2]);
+	}
+
+	#[test]
+	fn hold_test_file_that_i_ignored_or_had_tracked_stays_when_a_commit_goes_along() {
+		let ignore = Action::Ignore(NewPattern::File(PathBuf::from("mine")), PatternFile::Gitignore);
+		let track = Action::Track(PathBuf::from("mine"));
+		for (action, title, bytes) in [(ignore, "Untrack paths", 6), (track, "Track paths", 2_000_000)] {
+			let sandbox = Sandbox::new();
+			let folder = sandbox.jj_repository("along");
+			fs::write(folder.join("mine"), vec![b'x'; bytes]).expect("written");
+			sandbox.jj(&folder, &["util", "snapshot"]);
+			sandbox.jj_apply(&folder, action).expect("done");
+			sandbox.jj_commit(&folder, "later");
+			let (past, _) = smol::block_on(sandbox.open_jj(&folder).past(200)).expect("a log");
+			let row = past.into_iter().find(|past| past.title == title).expect("its row");
+			let is_whole = || fs::metadata(folder.join("mine")).is_ok_and(|about| about.len() == bytes as u64);
+			let undone = sandbox.jj_apply(&folder, Action::Undo(row.step.expect("a step")));
+			let Ok(Done::SteppedBack(redo)) = undone else { panic!("{undone:?}") };
+			assert!(is_whole(), "{title}");
+			let redone = sandbox.jj_apply(&folder, Action::Redo(redo));
+			assert!(matches!(redone, Ok(Done::SteppedForward(_))) && is_whole(), "{title} {redone:?}");
+		}
+	}
+
+	#[test]
+	fn hold_test_file_that_came_with_an_edit_goes_with_it_once_its_ignore_is_undone() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("before");
+		sandbox.jj_commit(&folder, "base");
+		fs::write(folder.join("mine"), "1").expect("written");
+		sandbox.jj(&folder, &["util", "snapshot"]);
+		let ignore = Action::Ignore(NewPattern::File(PathBuf::from("mine")), PatternFile::Gitignore);
+		let done = sandbox.jj_apply(&folder, ignore).expect("ignored");
+		sandbox.jj_apply(&folder, Action::Undo(done.back())).expect("undone");
+		assert!(folder.join("mine").exists());
+		let edit = sandbox.jj_step(&folder);
+		assert_eq!(edit.title, "File edits");
+		sandbox.jj_apply(&folder, Action::Undo(edit)).expect("undone");
+		assert!(!folder.join("mine").exists());
+		// left behind it would come in with the next save, and the button would never get any further
+		assert!(sandbox.jj_step(&folder).title.starts_with("Commit"));
 	}
 }

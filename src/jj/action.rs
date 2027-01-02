@@ -608,8 +608,8 @@ impl Repository {
 			true => &["operation", "restore", "--what=repo"],
 			false => &["operation", "restore"],
 		};
-		let held = self.hold(&step.to).await?;
-		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(step.to)?;
+		let held = self.hold(&step).await?;
+		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(&step.to)?;
 		let done = self.run_on_files(asked, alone).await;
 		self.let_go(held).await?;
 		match done {

@@ -134,11 +134,43 @@ impl Operation {
 
 	/// the operation that an undo of this one goes back to, which is none for the one that made the repository, and
 	/// for two that were done at the same time
-	fn before(&self) -> Option<&str> {
+	pub(super) fn before(&self) -> Option<&str> {
 		match &self.parents[..] {
 			[before] if !Repository::is_root(before) => Some(before),
 			_ => None,
 		}
+	}
+
+	/// whether i had jj track or no longer track files by their names, which leaves them on the disk
+	pub(super) fn tracks_by_name(&self) -> bool {
+		self.tracks() || self.description == "untrack paths"
+	}
+
+	pub(super) fn tracks(&self) -> bool {
+		self.description == "track paths"
+	}
+
+	/// what led to the newest state and to the one at another operation since they were the same, each with the newest
+	/// first and with the last one that both have at its end, and nothing where these don't go back that far
+	/// what an undo took back led to neither of them
+	pub(super) fn apart<'log>(operations: &'log [Self], to: &str) -> Option<[Vec<&'log Self>; 2]> {
+		let place = |id: &str| operations.iter().position(|operation| operation.id == id);
+		let led_to = |mut at: usize| {
+			let mut led = Vec::new();
+			while let Some(operation) = operations.get(at) {
+				match operation.brought_back() {
+					Some(earlier) => at = place(earlier)?,
+					None => {
+						led.push(at);
+						at += 1;
+					}
+				}
+			}
+			Some(led)
+		};
+		let (now, then) = (led_to(0)?, led_to(place(to)?)?);
+		let both = now.iter().find(|at| then.contains(at))?;
+		Some([&now, &then].map(|led| led.iter().take_while(|at| *at <= both).map(|at| &operations[*at]).collect()))
 	}
 
 	/// whether it was done in the workspace with this name, where an old jj never wrote it down
