@@ -6,12 +6,13 @@ use {
 		preferences::Preferences,
 		push_view::Closed,
 		question::Choice,
+		revset_functions::Category,
+		revset_help::Help,
 		revset_names::{Names, Suggestions},
 		session::{Loaded, Refreshed, Session},
 	},
 	crate::{
 		jj::{self, Revset, Revsets},
-		query::Query,
 		vcs::{Commit, Failure},
 	},
 	gpui::{
@@ -23,8 +24,7 @@ use {
 		ActiveTheme, Icon, ResizableState, Sizable,
 		button::{Button, ButtonVariants},
 		h_flex, h_resizable,
-		input::{IndentInline, Input, InputEvent, InputState},
-		list::ListState,
+		input::{Input, InputEvent, InputState},
 		resizable_panel,
 		scroll::ScrollableElement,
 		searchable_list::SearchableVec,
@@ -64,15 +64,19 @@ pub struct RevsetView {
 	before: Option<Revset>,
 	presets: Option<Entity<Presets>>,
 	name: Entity<InputState>,
-	text: Entity<InputState>,
-	suggestions: Entity<ListState<Suggestions>>,
+	pub(super) text: Entity<InputState>,
+	suggestions: Entity<Suggestions>,
 	/// looks for a function on the right
-	search: Entity<InputState>,
+	pub(super) search: Entity<InputState>,
+	/// the ones on the right that are open
+	pub(super) categories: BTreeSet<Category>,
 	/// the jj that is installed, by its version
 	version: Option<String>,
-	table: Option<&'static Table>,
+	pub(super) table: Option<&'static Table>,
 	people: BTreeSet<String>,
 	files: Arc<Vec<String>>,
+	/// what an id can be finished to
+	nameable: Arc<Vec<Commit>>,
 	/// what jj says about the text, which is what it warns about where it takes it
 	said: Option<Result<String, Failure>>,
 	/// what the text finds right now, and how many there are
@@ -90,6 +94,7 @@ pub struct RevsetView {
 	scroll: UniformListScrollHandle,
 	split: Entity<ResizableState>,
 	_asking: Task<()>,
+	_naming: Option<Task<()>>,
 	_checking: Option<Task<()>>,
 	_restoring: Option<Task<()>>,
 	_hearing: Vec<Subscription>,
@@ -102,23 +107,24 @@ impl RevsetView {
 	/// how long the keys have to rest before jj is asked
 	pub const PAUSE: Duration = Duration::from_millis(300);
 	/// what many want, with what it is for
-	const PRESETS: [(&'static str, &'static str, &'static str); 2] = [
+	const PRESETS: [(&'static str, &'static str, &'static str); 9] = [
+		("stack", "reachable(@, mutable())", "What you're working on right now, and everything above and below it"),
+		("open", "mine() ~ ::trunk()", "Everything of yours that isn't in your main bookmark yet"),
 		(
 			"team",
 			"trunk()..remote_bookmarks()",
 			"Everything that's pushed and isn't in your main bookmark yet, also from others",
 		),
+		("unpushed", "remote_bookmarks()..", "Everything that no remote has yet"),
+		("last-week", "mine() & committer_date(after:\"1 week ago\")", "What you changed in the last seven days"),
+		(
+			"undescribed",
+			"mutable() & description(exact:\"\") ~ empty()",
+			"Changes with files in them that still need a description",
+		),
+		("conflicted", "conflicts()", "Changes with a conflict to resolve"),
+		("named", "bookmarks() | remote_bookmarks() | tags()", "Only what has a bookmark or a tag"),
 		("everything", "all()", "Every change, back to the very first one"),
-	];
-	/// what is written most, with what goes in front of the cursor, what behind it, and what it finds
-	const COMMON: [(&'static str, &'static str, &'static str); 7] = [
-		("mine()", "", "Changes you made"),
-		("trunk()..", "", "Everything that isn't in your main bookmark yet"),
-		("bookmarks(", ")", "Changes with a bookmark"),
-		("remote_bookmarks(", ")", "Changes with a bookmark on a remote"),
-		("conflicts()", "", "Changes with a conflict"),
-		("files(", ")", "Changes to a file or a folder"),
-		("author(", ")", "Changes somebody made"),
 	];
 
 	pub fn new(
@@ -132,7 +138,7 @@ impl RevsetView {
 		let named = before.as_ref().and_then(|before| before.name.clone()).unwrap_or_default();
 		let name = cx.new(|cx| InputState::new(window, cx).default_value(named));
 		let text = cx.new(|cx| InputState::new(window, cx).default_value(holds).placeholder("mine() & trunk().."));
-		let suggestions = cx.new(|cx| ListState::new(Suggestions::new(text.clone()), window, cx));
+		let suggestions = cx.new(|cx| Suggestions::new(text.clone(), window, cx));
 		let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
 		let presets = before.is_none().then(|| {
 			let presets = Self::PRESETS.iter().map(|(name, ..)| Choice::new(*name)).collect::<Vec<_>>();
@@ -141,15 +147,11 @@ impl RevsetView {
 		let mut hearing = vec![
 			cx.subscribe_in(&session, window, |this, _, _: &Refreshed, _, cx| this.refreshed(cx)),
 			cx.subscribe_in(&name, window, Self::name_changed),
-			cx.subscribe(&text, |this, _, event: &InputEvent, cx| match event {
-				InputEvent::Change => {
+			cx.subscribe(&text, |this, _, event: &InputEvent, cx| {
+				if matches!(event, InputEvent::Change) {
 					this.keep_soon(cx);
 					this.look(cx);
 				}
-				InputEvent::Blur | InputEvent::PressEnter { .. } => {
-					this.suggestions.update(cx, |list, _| list.delegate_mut().close());
-				}
-				InputEvent::Focus => {}
 			}),
 			cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
 		];
@@ -179,10 +181,12 @@ impl RevsetView {
 			text,
 			suggestions,
 			search,
+			categories: BTreeSet::from(Category::OPEN),
 			version: None,
 			table: None,
 			people,
 			files: Arc::default(),
+			nameable: Arc::default(),
 			said: None,
 			found: Loaded::Loading,
 			operation: None,
@@ -194,6 +198,7 @@ impl RevsetView {
 			scroll: UniformListScrollHandle::new(),
 			split: cx.new(|_| ResizableState::default()),
 			_checking: None,
+			_naming: None,
 			_restoring: None,
 			_hearing: hearing,
 		};
@@ -304,9 +309,26 @@ impl RevsetView {
 	fn name_all(&mut self, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);
 		let (revsets, references) = (session.revsets.as_ref(), session.references.ready());
-		let names = Arc::new(Names::new(self.table, revsets, references, &self.people, &self.files));
-		self.suggestions.update(cx, |list, _| list.delegate_mut().names = names);
+		let names = Names::new(self.table, revsets, references, &self.people, &self.files, &self.nameable);
+		self.suggestions.update(cx, |list, cx| list.know(names, cx));
 		cx.notify();
+	}
+
+	fn find_nameable(&mut self, cx: &mut Context<Self>) {
+		let Some(repository) = self.session.read(cx).repository.jj().cloned() else {
+			return;
+		};
+		self._naming = Some(cx.spawn(async move |this, cx| {
+			// without them only the ids aren't finished
+			let changes = repository.nameable().await.unwrap_or_default();
+			// the view may be closed by now
+			this
+				.update(cx, |this, cx| {
+					this.nameable = Arc::new(changes);
+					this.name_all(cx);
+				})
+				.ok();
+		}));
 	}
 
 	/// the repository was read again, in which the same text can find something else by now
@@ -318,6 +340,7 @@ impl RevsetView {
 			if !is_first {
 				self.look(cx);
 			}
+			self.find_nameable(cx);
 		}
 		self.name_all(cx);
 	}
@@ -533,7 +556,7 @@ impl RevsetView {
 	}
 
 	/// writes something where the cursor is, which then stands in front of the last part
-	fn insert(&mut self, before: &str, behind: &str, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn insert(&mut self, before: &str, behind: &str, window: &mut Window, cx: &mut Context<Self>) {
 		self.text.update(cx, |input, cx| {
 			input.replace(format!("{before}{behind}"), window, cx);
 			let cursor = input.cursor() - behind.len();
@@ -596,6 +619,8 @@ impl RevsetView {
 			None => String::from("Your installed jj says:"),
 		});
 		let color = if is_refused { theme.danger } else { theme.warning };
+		let missing = Help::missing(self.table, &self.typed(cx)).filter(|_| is_refused);
+		let missing = missing.map(|words| div().debug_selector(|| String::from("missing")).text_sm().child(words));
 		Some(
 			v_flex()
 				.debug_selector(move || String::from(if is_refused { "jj refuses" } else { "jj warns" }))
@@ -608,7 +633,8 @@ impl RevsetView {
 				.children(title.map(|title| div().text_sm().text_color(theme.muted_foreground).child(title)))
 				.child(div().id("said").max_h(px(180.)).overflow_scroll().child(
 					div().font_family(theme.mono_font_family.clone()).text_sm().child(Text::new("words".into(), words.into())),
-				)),
+				))
+				.children(missing),
 		)
 	}
 
@@ -636,16 +662,23 @@ impl RevsetView {
 				v_flex().gap_1().child(Self::field("Name:", input)).children(wrong).children(warning)
 			}
 		};
-		let text = Input::new(&self.text).list(&self.suggestions).aria_label("Revset").off(self.is_saving);
-		let text = div()
-			.font_family(theme.mono_font_family.clone())
-			// before the field hears of it, and where nothing is offered the key goes on to the next field
-			.capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-				if this.suggestions.update(cx, |list, cx| list.delegate_mut().take(window, cx)) {
-					cx.stop_propagation();
-				}
-			}))
-			.child(text);
+		let text = Input::new(&self.text).aria_label("Revset").off(self.is_saving);
+		let text = div().font_family(theme.mono_font_family.clone()).child(text);
+		Preferences::form(Self::save, Self::close, cx)
+			.track_focus(&self.focus)
+			.flex_none()
+			.p_3()
+			.gap_3()
+			.border_b_1()
+			.border_color(theme.border)
+			.children(presets)
+			.child(name)
+			.child(Self::field("Revset:", Suggestions::below(&self.suggestions, text)))
+			.children(self.said(cx))
+	}
+
+	/// they stand below everything else, where no list covers them and nothing that jj says moves them
+	fn buttons(&self, cx: &Context<Self>) -> Div {
 		let is_new = self.before.is_none();
 		let save = Button::new("save").debug_selector(|| String::from("save revset")).primary();
 		let save = save.label(if is_new { "Add Revset" } else { "Save" }).off(!self.can_save(cx)).loading(self.is_saving);
@@ -657,19 +690,8 @@ impl RevsetView {
 			let reset = reset.off(!before.is_mine || self.is_saving);
 			reset.mr_auto().on_click(cx.listener(|this, _, _, cx| this.reset(cx)))
 		});
-		Preferences::form(Self::save, Self::close, cx)
-			.track_focus(&self.focus)
-			.flex_none()
-			.p_3()
-			.gap_3()
-			.border_b_1()
-			.border_color(theme.border)
-			.children(presets)
-			.child(name)
-			.child(Self::field("Revset:", text))
-			.child(h_flex().justify_end().gap_2().children(reset).child(cancel).child(save))
-			// it comes and goes while i type, and below the buttons it moves none of them
-			.children(self.said(cx))
+		let buttons = h_flex().flex_none().p_3().gap_2().justify_end().border_t_1().border_color(cx.theme().border);
+		buttons.children(reset).child(cancel).child(save)
 	}
 
 	/// how many changes there are, in words
@@ -728,111 +750,6 @@ impl RevsetView {
 			.child(uniform_list("found", count, rows).track_scroll(&self.scroll).size_full())
 			.vertical_scrollbar(&self.scroll)
 	}
-
-	/// one thing that can be written, which a click puts where the cursor is
-	fn entry(
-		(name, before, behind): (&'static str, &'static str, &'static str),
-		about: String,
-		cx: &Context<Self>,
-	) -> impl IntoElement + use<> {
-		let theme = cx.theme();
-		v_flex()
-			.id(name)
-			.debug_selector(|| format!("write {name}"))
-			.px_2()
-			.py_1()
-			.rounded_md()
-			.hover(|row| row.bg(Gooey::hovered(cx)))
-			.on_click(cx.listener(move |this, _, window, cx| this.insert(before, behind, window, cx)))
-			.child(div().font_family(theme.mono_font_family.clone()).text_sm().child(
-				match behind.is_empty() || name.contains('(') {
-					true => SharedString::from(name),
-					false => format!("{name}()").into(),
-				},
-			))
-			.child(div().text_xs().text_color(theme.muted_foreground).child(about))
-	}
-
-	/// what can be written, the most common first and then everything that this jj knows
-	fn writable(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-		let theme = cx.theme();
-		let quiet = theme.muted_foreground;
-		let query = Query::new(&self.search.read(cx).value());
-		let title = |title: &'static str, count: Option<usize>| {
-			h_flex()
-				.pt_3()
-				.px_2()
-				.justify_between()
-				.text_xs()
-				.font_weight(FontWeight::SEMIBOLD)
-				.text_color(quiet)
-				.child(title)
-				.children(count.map(|count| count.to_string()))
-		};
-		let functions =
-			self.table.into_iter().flat_map(|table| &table.functions).filter(|function| {
-				query.is_empty() || query.is_in(&format!("{} {}", function.signature, function.description))
-			});
-		let functions = functions.map(|function| {
-			let start = function.signature.find('(').map_or(function.signature, |end| &function.signature[..=end]);
-			let (before, behind) = match function.arguments.is_empty() {
-				true => (function.signature, ""),
-				false => (start, ")"),
-			};
-			Self::entry((function.signature, before, behind), function.description.replace('`', ""), cx)
-		});
-		let functions = functions.collect::<Vec<_>>();
-		let common = query.is_empty().then(|| {
-			let common = Self::COMMON.into_iter().enumerate();
-			let common = common.map(|(place, (before, behind, about))| {
-				let name = match behind {
-					"" => before,
-					_ => before.trim_end_matches('('),
-				};
-				// the names of both sections are alike
-				div().id(("common", place)).child(Self::entry((name, before, behind), String::from(about), cx))
-			});
-			v_flex().child(title("Common", None)).children(common)
-		});
-		v_flex()
-			.size_full()
-			.child(
-				h_flex()
-					.flex_none()
-					.h(px(32.))
-					.px_3()
-					.border_b_1()
-					.border_color(theme.border)
-					.font_weight(FontWeight::MEDIUM)
-					.child("What You Can Write"),
-			)
-			.child(
-				v_flex()
-					.flex_none()
-					.p_3()
-					.pb_0()
-					.gap_2()
-					.child(Input::new(&self.search).small().aria_label("Search").cleanable(true))
-					.child(
-						div()
-							.text_sm()
-							.text_color(quiet)
-							.child("Click one to insert it. Combine them with & (and), | (or) and ~ (not)."),
-					),
-			)
-			.child(
-				v_flex()
-					.id("writable")
-					.flex_1()
-					.min_h_0()
-					.overflow_y_scroll()
-					.px_1()
-					.pb_3()
-					.children(common)
-					.child(title("All", Some(functions.len())))
-					.children(functions),
-			)
-	}
 }
 
 #[cfg(test)]
@@ -870,10 +787,29 @@ impl Render for RevsetView {
 			.text_color(theme.muted_foreground)
 			.child(div().truncate().child(self.counted()));
 		let left = v_flex().size_full().border_r_1().border_color(theme.border).child(self.heading(cx));
-		let left = left.child(self.form(cx)).child(counted).child(self.list(cx));
+		let left = left.child(self.form(cx)).child(counted).child(self.list(cx)).child(self.buttons(cx));
 		h_resizable("revset")
 			.with_state(&self.split)
 			.child(resizable_panel().child(left))
 			.child(resizable_panel().size(px(300.)).size_range(px(220.)..px(600.)).child(self.writable(cx)))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use {
+		super::RevsetView,
+		crate::{jj::Revsets, sandbox::Sandbox},
+	};
+
+	#[test]
+	fn presets_test_jj_takes_each_of_them_under_its_name() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("presets");
+		let repository = sandbox.open_jj(&folder);
+		for (name, text, _) in RevsetView::PRESETS {
+			assert!(Revsets::is_name(name), "{name}");
+			assert_eq!(smol::block_on(repository.check_revset(Some(name), text)), Ok(String::new()), "{name}");
+		}
 	}
 }

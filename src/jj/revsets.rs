@@ -8,6 +8,7 @@ use {
 	serde::Deserialize,
 	serde_json::Value,
 	std::{
+		cmp::Reverse,
 		ffi::OsStr,
 		os::unix::ffi::OsStrExt,
 		path::{Path, PathBuf},
@@ -209,6 +210,13 @@ impl Repository {
 			true => Ok(String::from(String::from_utf8_lossy(&outcome.errors).trim())),
 			false => Err(Failure::Refused(outcome)),
 		}
+	}
+
+	/// the changes that somebody may want to name, the latest first
+	pub async fn nameable(&self) -> Result<Vec<Commit>, Failure> {
+		let mut changes = self.changes("all() ~ root()", 1000).await?;
+		changes.sort_by_key(|change| Reverse(change.authored));
+		Ok(changes)
 	}
 
 	/// the first changes that a revset finds, and how many there are
@@ -489,6 +497,9 @@ mod tests {
 		let (changes, count) = block_on(repository.found_by("all()")).expect("changes");
 		assert_eq!((changes.iter().map(Commit::words).count(), count), (3, 3));
 		assert_eq!(block_on(repository.found_by("none()")), Ok((Vec::new(), 0)));
+		// the root has no time and nobody looks for it
+		let nameable = block_on(repository.nameable()).expect("changes");
+		assert_eq!(nameable.iter().map(Commit::words).collect::<Vec<_>>(), ["(empty) (no description set)", "one"]);
 		for _ in 0..Repository::SHOWN {
 			sandbox.jj(&folder, &["new", "--no-edit"]);
 		}

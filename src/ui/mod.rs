@@ -73,6 +73,8 @@ mod repository_settings;
 mod reset;
 mod resolve_view;
 mod resolving;
+mod revset_functions;
+mod revset_help;
 mod revset_names;
 mod revset_view;
 mod rewrite_view;

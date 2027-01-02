@@ -452,8 +452,10 @@ mod tests {
 		// what the repository becomes is counted too
 		sandbox.jj(&folder, &["new"]);
 		shown.settle();
-		shown.checked();
-		assert_eq!(view.read_with(shown.cx, |view, _| view.counted()), "Shows 5 changes right now");
+		shown.until("counted anew", |shown| {
+			shown.cx.executor().advance_clock(RevsetView::PAUSE);
+			view.read_with(shown.cx, |view, _| (view.counted() == "Shows 5 changes right now").then_some(()))
+		});
 	}
 
 	#[test]
@@ -565,7 +567,7 @@ mod tests {
 		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\")");
 		// the key took the name and did not save
 		assert!(shown.revset_view().is_some());
-		shown.cx.simulate_keystrokes("end");
+		// what comes next goes behind the function, which takes nothing else
 		shown.cx.simulate_input(" & auth");
 		shown.place("suggestion author()");
 		shown.cx.simulate_keystrokes("tab");
@@ -576,6 +578,89 @@ mod tests {
 		shown.place("suggestion topic");
 		shown.cx.simulate_keystrokes("escape tab shift-tab tab");
 		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\") & author() | top");
+	}
+
+	#[test]
+	fn follow_test_list_is_there_before_the_first_letter_and_again_inside_of_a_function() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let is_open = |shown: &mut Shown| {
+			shown.cx.run_until_parked();
+			shown.cx.debug_bounds("suggestions").is_some()
+		};
+		shown.click_on("Revsets New Revset");
+		assert!(!is_open(&mut shown));
+		// a field only tells that it has the keys in a window that is in front
+		shown.cx.update(|window, _| window.activate_window());
+		shown.cx.run_until_parked();
+		shown.cx.simulate_keystrokes("tab");
+		shown.place("suggestion @");
+		// nothing was typed, so the key for the next field stays that until an arrow picks something
+		let view = shown.revset_view().expect("the view");
+		assert!(shown.cx.debug_bounds("tab takes 0").is_none());
+		shown.cx.simulate_keystrokes("down down");
+		shown.place("tab takes 1");
+		assert!(shown.cx.debug_bounds("tab takes 0").is_none());
+		shown.cx.simulate_keystrokes("up enter");
+		assert_eq!(shown.typed_revset(&view), "@");
+		assert!(!is_open(&mut shown));
+		// a function says what goes into it, and the name that is put in ends that
+		shown.cx.simulate_input(" | ancestors(");
+		shown.place("expects x");
+		shown.cx.simulate_input("topi");
+		shown.click_on("suggestion topic");
+		assert_eq!(shown.typed_revset(&view).trim_end_matches(')'), "@ | ancestors(topic");
+		assert!(!is_open(&mut shown));
+		// it is back with the cursor, and gone with escape, which does not call off the revset
+		shown.cx.simulate_keystrokes("left");
+		shown.place("expects x");
+		shown.cx.simulate_keystrokes("escape");
+		assert!(!is_open(&mut shown));
+		assert!(shown.revset_view().is_some());
+		shown.cx.simulate_keystrokes("home");
+		assert!(!is_open(&mut shown));
+	}
+
+	#[test]
+	fn writable_test_categories_open_and_close_and_a_search_has_none() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.click_on("write mine()");
+		shown.click_on("category Common");
+		assert!(shown.cx.debug_bounds("write mine()").is_none());
+		shown.click_on("write x ~ y");
+		let view = shown.revset_view().expect("the view");
+		assert_eq!(view.read_with(shown.cx, |view, cx| view.text.read(cx).value()), "mine() ~ ");
+		shown.place("category State of a Change");
+		assert!(shown.cx.debug_bounds("write merges()").is_none());
+		let search = view.read_with(shown.cx, |view, _| view.search.clone());
+		search.update_in(shown.cx, |input, window, cx| input.replace_all("merge", window, cx));
+		shown.place("write merges()");
+		shown.place("docs merges()");
+		assert!(shown.cx.debug_bounds("category Common").is_none());
+	}
+
+	#[test]
+	fn said_test_function_without_what_it_needs_is_told_in_plain_words_below_the_error() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		let view = shown.revset_view().expect("the view");
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("trunk()..ancestors()", window, cx));
+		shown.checked();
+		shown.place("jj refuses");
+		shown.place("missing");
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("nosuch", window, cx));
+		shown.checked();
+		shown.place("jj refuses");
+		assert!(shown.cx.debug_bounds("missing").is_none());
 	}
 
 	#[test]

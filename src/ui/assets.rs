@@ -15,6 +15,7 @@ gpui_kit_assets::icon_assets!(
 		ArrowUpRight,
 		AtSign,
 		Bookmark,
+		Calendar,
 		CircleDashed,
 		CircleDashedCheck,
 		CloudDownload,
@@ -26,6 +27,7 @@ gpui_kit_assets::icon_assets!(
 		GitBranch,
 		GitCommitHorizontal,
 		GitMerge,
+		Hash,
 		Image,
 		ImageOff,
 		KeyRound,
@@ -41,6 +43,7 @@ gpui_kit_assets::icon_assets!(
 		Server,
 		SquareFunction,
 		Tag,
+		TextQuote,
 		Users
 	]
 );
