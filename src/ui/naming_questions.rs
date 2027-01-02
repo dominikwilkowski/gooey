@@ -61,9 +61,13 @@ impl Question {
 			Named::Bookmark(_) => ("Delete Bookmark", "Delete Bookmark"),
 			Named::Tag(_) => ("Delete Tag", "Delete Tag"),
 		};
-		let stays = match remotes.is_empty() {
-			true => "Its changes stay.",
-			false => "Its changes stay, and so does the one on the remote until you push the deletion.",
+		let stays = match (&name, remotes.is_empty()) {
+			(_, false) => "Its changes stay, and so does the one on the remote until you push the deletion.",
+			(Named::Bookmark(_), true) => "Its changes stay.",
+			// one that came with git instead of jj can be on a remote without jj knowing of it
+			(Named::Tag(_), true) => {
+				"Its changes stay. jj doesn't know of this tag on any remote. If one has it anyway, it stays there."
+			}
 		};
 		let text = format!("Deletes the {} \u{201c}{}\u{201d}. {stays}", name.kind(), name.name().display());
 		Self::plain(title, text, confirm, jj::Action::Name(Naming::Delete { name, remotes }))
