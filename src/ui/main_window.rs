@@ -1562,7 +1562,8 @@ impl MainWindow {
 					going("Push", IconName::ArrowUpFromLine, Box::new(Push)).enabled(self.can_push(cx)),
 				],
 				vec![
-					new.enabled(self.ready().is_some()),
+					// what goes into the change that it ends is only in sight there
+					new.enabled(self.ready().is_some() && self.section == Section::WorkingCopy),
 					rewrites("Split", IconName::Scissors, Way::Split),
 					rewrites("Squash", IconName::Combine, Way::Squash),
 					going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx)),
@@ -6729,6 +6730,7 @@ mod tests {
 				report.filter(|report| report.words == words)
 			});
 		};
+		shown.cx.simulate_keystrokes("cmd-2");
 		let new = shown.place("toolbar New");
 		shown.cx.simulate_click(new, Modifiers::none());
 		names(&mut shown, "Undo New empty commit");
@@ -6783,39 +6785,37 @@ mod tests {
 	}
 
 	#[test]
-	fn toolbar_test_jj_has_new_and_git_does_not() {
+	fn toolbar_test_new_is_for_jj_and_for_where_the_files_show() {
 		let sandbox = Sandbox::new();
 		let (folder, _) = sandbox.jj_clone();
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
-		let mut on_top_of = sandbox.jj_id(&folder, "@");
-		// the one in the details is for the change that shows there, which is the current one here as well
-		for button in ["toolbar New", "details New"] {
-			let place = shown.place(button);
-			shown.cx.simulate_click(place, Modifiers::none());
-			shown.until("a new change", |shown| {
-				let current = shown.session(|session| match &session.status.ready()?.head {
-					Head::Change { commit, .. } => Some(commit.clone()),
-					_ => None,
-				});
-				current.filter(|current| *current != on_top_of)
-			});
-			assert_eq!(sandbox.jj_id(&folder, "@-"), on_top_of, "{button}");
-			assert_eq!(shown.main.read_with(shown.cx, |main, _| main.section), Section::History);
-			let commit = sandbox.jj_id(&folder, "@");
-			let history = shown.main.read_with(shown.cx, |main, _| main.ready().expect("open").history.clone());
-			history.update_in(shown.cx, |history, window, cx| history.show_commit(&commit, window, cx));
-			shown.until("the details of it", |shown| {
-				let shows = |history: &History, cx: &App| history.changeset().read(cx).commit() == Some(&commit[..]);
-				history.read_with(shown.cx, shows).then_some(())
-			});
-			on_top_of = commit;
-		}
+		let start = sandbox.jj_id(&folder, "@");
+		// the history doesn't show what would go into the change
+		shown.click("toolbar New", Modifiers::none());
+		shown.settle();
+		assert_eq!(sandbox.jj_id(&folder, "@"), start);
+		assert!(shown.cx.debug_bounds("details New").is_none());
+		shown.cx.simulate_keystrokes("cmd-2");
+		shown.click("toolbar New", Modifiers::none());
+		shown.until("a new change", |_| (sandbox.jj_id(&folder, "@-") == start).then_some(()));
 		shown.open(&sandbox.root().join("beside"));
 		shown.place("toolbar Fetch");
-		for name in ["toolbar New", "details New"] {
-			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
-		}
+		assert!(shown.cx.debug_bounds("toolbar New").is_none());
+	}
+
+	#[test]
+	fn evolution_log_test_button_beside_describe_is_in_the_smallest_window_and_opens_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_resize(size(px(800.), px(500.)));
+		shown.place("details Evolution Log");
+		let button = shown.cx.debug_bounds("details Evolution Log").expect("drawn");
+		assert!(button.right() <= px(800.), "{button:?}");
+		shown.click("details Evolution Log", Modifiers::none());
+		shown.place("close evolution");
 	}
 
 	impl Shown<'_> {

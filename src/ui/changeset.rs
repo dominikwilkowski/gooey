@@ -4,6 +4,7 @@ use {
 		avatars::Avatars,
 		browser::{BlameWindow, Browser, FileHistoryWanted},
 		changed_image::{ChangedImage, ImageChange},
+		commit_menu::Chosen,
 		copied::{Copied, CopiedHash},
 		describe_area::{DescribeArea, Ended},
 		diff_colors::{ColoredRows, DiffedFile},
@@ -1418,21 +1419,22 @@ impl Render for Changeset {
 			// jj says the change only with everything else
 			Tool::Jj => Some(CopiedHash::change(content?.change.as_ref()?, true)),
 		});
-		// one on top of a version would bring that one back beside the change
-		let new = self.shown.as_ref().filter(|_| !self.of_versions).and_then(|shown| {
-			let target = content?.change.as_ref()?.target(&shown.commit);
-			let session = self.session.downgrade();
-			let button = Button::new("new-change").debug_selector(|| String::from("details New")).label("New").small();
-			Some(button.on_click(move |_, window, cx| {
-				Session::begin(&session, jj::Action::New(target.clone()), window, cx);
-			}))
-		});
 		let describe = self.shown.as_ref().and_then(|shown| {
 			self.afterwards.as_ref().and(content?.change.as_ref())?;
 			let (commit, is_off) = (shown.commit.clone(), content?.describes.is_none() || self.area.is_some());
 			let button = Button::new("describe-change").debug_selector(|| String::from("details Describe"));
 			let button = button.label("Describe").small().off(is_off);
 			Some(button.on_click(cx.listener(move |this, _, _, cx| this.describe(commit.clone(), cx))))
+		});
+		let evolution = self.shown.as_ref().and_then(|shown| {
+			let change = self.afterwards.as_ref().and(content?.change.as_ref())?;
+			let (target, session) = (change.target(&shown.commit), self.session.downgrade());
+			let button = Button::new("evolution-log").debug_selector(|| String::from("details Evolution Log"));
+			// nobody made the first change of all
+			let button = button.label("Evolution Log").small().off(change.is_root());
+			Some(button.on_click(move |_, window, cx| {
+				Chosen::Show(Topic::Evolution(target.clone())).follow(&session, window, cx);
+			}))
 		});
 		let shown = self.shown.as_ref().filter(|_| content.is_some());
 		let signatures = self.session.read(cx).signatures.clone();
@@ -1466,8 +1468,8 @@ impl Render for Changeset {
 					.children(id),
 			)
 			.child(div().flex_1())
-			.children(new)
 			.children(describe)
+			.children(evolution)
 			// the message with its images is out of sight while the files show
 			.children(self.tree.is_none().then(|| shown.images.clone()))
 			// a stash is spread over several commits, and none of them has all of its files

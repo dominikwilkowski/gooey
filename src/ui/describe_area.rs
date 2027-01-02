@@ -898,7 +898,10 @@ mod tests {
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
 		shown.described(["half a th", ""]);
 		let refuses = |shown: &mut Shown| {
-			shown.click("toolbar New", Modifiers::none());
+			shown.main.clone().update_in(shown.cx, |main, window, cx| {
+				let session = main.session().expect("open").downgrade();
+				Session::begin(&session, jj::Action::New(Target::Current), window, cx);
+			});
 			shown.settle();
 			assert!(shown.session(|session| matches!(session.report, Some(Err(Failure::DescribedSince)))));
 			assert_eq!(sandbox.described(&folder, "@"), "real words\n");
@@ -912,7 +915,10 @@ mod tests {
 		sandbox.jj(&folder, &["describe", "--message=real words"]);
 		sandbox.jj(&folder, &["describe", "--message=half a th\n\nbody"]);
 		shown.settle();
-		shown.click("toolbar New", Modifiers::none());
+		shown.main.clone().update_in(shown.cx, |main, window, cx| {
+			let session = main.session().expect("open").downgrade();
+			Session::begin(&session, jj::Action::New(Target::Current), window, cx);
+		});
 		shown.settle();
 		assert_eq!(sandbox.described(&folder, "@"), "half a th\n\nbody\n");
 		// once they were there, they are mine to replace
