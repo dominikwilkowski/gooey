@@ -1,7 +1,7 @@
 use {
 	super::{
 		commit_menu::{Chosen, CommitMenu},
-		dragged::{DropPlace, Held, Target},
+		dragged::{DropPlace, Held, HeldLabel, Target},
 		push_view::PushWanted,
 		question::Question,
 		screen::Topic,
@@ -118,6 +118,8 @@ enum Meant {
 
 /// the words beside the pointer
 struct Words {
+	does: Option<&'static str>,
+	/// what it is done with
 	title: String,
 	hint: Option<String>,
 	/// whether a drop does what they say
@@ -186,18 +188,27 @@ impl Carried {
 		}
 	}
 
+	fn does(way: Way) -> &'static str {
+		match way {
+			Way::Rebase => "Rebase",
+			Way::Merge => "Merge",
+			Way::Move => "Move",
+		}
+	}
+
 	/// what a drop onto `onto` does, by what jj said, and until it did only what the keys stand for
 	fn words(&self, dropped: &Dropped, onto: &str, forces: bool, landing: Option<&Result<Landing, Failure>>) -> Words {
 		let name = &self.spot.name;
-		let not = |reason: String| Words { title: name.clone(), hint: Some(reason), fits: false };
+		let not = |reason: String| Words { does: None, title: name.clone(), hint: Some(reason), fits: false };
 		let along = match landing {
 			None => {
 				let title = match dropped.way {
-					Way::Rebase => format!("Rebase {name} onto {onto}"),
-					Way::Merge => format!("Merge {name} and {onto}"),
-					Way::Move => format!("Move {name} to {onto}"),
+					Way::Rebase => format!("{name} onto {onto}"),
+					Way::Merge => format!("{name} and {onto}"),
+					Way::Move => format!("{name} to {onto}"),
 				};
-				return Words { title, hint: Some(String::from("Asking jj\u{2026}")), fits: false };
+				let hint = Some(String::from("Asking jj\u{2026}"));
+				return Words { does: Some(Self::does(dropped.way)), title, hint, fits: false };
 			}
 			Some(Err(failure)) => return not(failure.to_string()),
 			// a bookmark that stands right at the change
@@ -224,22 +235,20 @@ impl Carried {
 		};
 		let (title, hint) = match (dropped.way, landing) {
 			(Way::Rebase, Some(Ok(Landing::Fits { is_immutable: true, .. }))) => {
-				(format!("Rebase {name}{more} onto {onto}"), "It's immutable. You'll be asked first")
+				(format!("{name}{more} onto {onto}"), "It's immutable. You'll be asked first")
 			}
 			(Way::Rebase, _) if self.spot.is_bookmark() => {
-				(format!("Rebase {name}{more} onto {onto}"), "All of its changes. Hold Option to merge instead")
+				(format!("{name}{more} onto {onto}"), "All of its changes. Hold Option to merge instead")
 			}
-			(Way::Rebase, _) if forces => {
-				(format!("Rebase {name}{more} onto {onto}"), "Hold Option alone to merge them instead")
-			}
-			(Way::Rebase, _) => (format!("Rebase {name}{more} onto {onto}"), "Hold Option to merge them instead"),
-			(Way::Merge, _) => (format!("Merge {name} and {onto}"), "In a new change on top of both"),
+			(Way::Rebase, _) if forces => (format!("{name}{more} onto {onto}"), "Hold Option alone to merge them instead"),
+			(Way::Rebase, _) => (format!("{name}{more} onto {onto}"), "Hold Option to merge them instead"),
+			(Way::Merge, _) => (format!("{name} and {onto}"), "In a new change on top of both"),
 			(Way::Move, Some(Ok(Landing::Sideways))) => {
-				(format!("Move {name} to {onto}"), "It leaves changes behind. You'll be asked first")
+				(format!("{name} to {onto}"), "It leaves changes behind. You'll be asked first")
 			}
-			(Way::Move, _) => (format!("Move {name} to {onto}"), "Only the bookmark moves"),
+			(Way::Move, _) => (format!("{name} to {onto}"), "Only the bookmark moves"),
 		};
-		Words { title, hint: Some(String::from(hint)), fits: true }
+		Words { does: Some(Self::does(dropped.way)), title, hint: Some(String::from(hint)), fits: true }
 	}
 
 	/// does what the words said, after another look at the repository, because that can have changed since the last one
@@ -320,12 +329,7 @@ impl Carried {
 impl Held {
 	/// what a drop of something of jj does where the pointer is, or why it does nothing, and jj is asked about it
 	/// whenever that is another place, another key or another state of the repository than the last time
-	pub(super) fn words_in_jj(
-		&mut self,
-		carried: &Carried,
-		window: &mut Window,
-		cx: &mut Context<Self>,
-	) -> (IconName, SharedString, Option<SharedString>) {
+	pub(super) fn words_in_jj(&mut self, carried: &Carried, window: &mut Window, cx: &mut Context<Self>) -> HeldLabel {
 		let over = DropPlace::take_over(cx);
 		let meant = over.as_ref().map_or(Meant::Nothing, |over| carried.meant_at(over, cx));
 		let icon = match &meant {
@@ -336,10 +340,11 @@ impl Held {
 		};
 		let name = &carried.spot.name;
 		let words = match meant {
-			Meant::Nothing => Words { title: name.clone(), hint: None, fits: false },
-			Meant::Not(reason) => Words { title: name.clone(), hint: Some(reason), fits: false },
+			Meant::Nothing => Words { does: None, title: name.clone(), hint: None, fits: false },
+			Meant::Not(reason) => Words { does: None, title: name.clone(), hint: Some(reason), fits: false },
 			Meant::Push(_, remote) => Words {
-				title: format!("Push {name} to {}", remote.display()),
+				does: Some("Push"),
+				title: format!("{name} to {}", remote.display()),
 				hint: Some(String::from("You'll see what goes out first")),
 				fits: true,
 			},
@@ -354,7 +359,7 @@ impl Held {
 			}
 		};
 		DropPlace::light(over.filter(|_| words.fits), window, cx);
-		(icon, words.title.into(), words.hint.map(SharedString::from))
+		HeldLabel { icon, does: words.does, name: words.title.into(), hint: words.hint.map(SharedString::from) }
 	}
 
 	fn look_at(&mut self, carried: &Carried, dropped: &Dropped, window: &mut Window, cx: &mut Context<Self>) {

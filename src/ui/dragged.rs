@@ -314,6 +314,17 @@ impl EdgeScroll {
 	}
 }
 
+/// the words beside the pointer
+#[derive(Clone)]
+pub struct HeldLabel {
+	pub icon: IconName,
+	/// what a drop does here
+	pub does: Option<&'static str>,
+	pub name: SharedString,
+	/// a second line that says more about it
+	pub hint: Option<SharedString>,
+}
+
 /// what is dragged, as it follows the pointer
 pub struct Held {
 	dragged: Dragged,
@@ -322,25 +333,28 @@ pub struct Held {
 }
 
 impl Held {
-	/// the name of what is dragged, just beside the pointer that took hold of its row at this place
+	/// the words just beside the pointer that took hold of a row at this place
 	/// a row can be as wide as the window, so it stays where it is
-	pub fn beside_pointer(icon: IconName, name: SharedString, place: Point<Pixels>, cx: &App) -> Div {
-		Self::with_hint(icon, name, None, place, cx)
-	}
-
-	/// the same with a second line that says more about it
-	pub fn with_hint(
-		icon: IconName,
-		name: SharedString,
-		hint: Option<SharedString>,
-		place: Point<Pixels>,
-		cx: &App,
-	) -> Div {
+	pub fn beside_pointer(label: HeldLabel, place: Point<Pixels>, cx: &App) -> Div {
 		let theme = cx.theme();
+		let HeldLabel { icon, does, name, hint } = label;
+		let said = does.iter().map(|does| SharedString::from(*does)).chain([name.clone()]).collect::<Vec<_>>().join(" ");
+		let does = does.map(|does| {
+			div()
+				.flex_none()
+				.px_1p5()
+				.rounded_sm()
+				.border_1()
+				.border_color(theme.muted_foreground.opacity(0.4))
+				.bg(theme.muted_foreground.opacity(0.15))
+				.text_xs()
+				.font_weight(FontWeight::SEMIBOLD)
+				.child(does)
+		});
 		let words = div().min_w_0().truncate().when(hint.is_some(), |words| words.font_weight(FontWeight::SEMIBOLD));
 		div().pl(place.x + px(12.)).pt(place.y + px(4.)).child(
 			v_flex()
-				.debug_selector(|| format!("held {name}"))
+				.debug_selector(|| format!("held {said}"))
 				.justify_center()
 				.px_2()
 				.map(|label| match hint {
@@ -355,7 +369,11 @@ impl Held {
 				.text_size(theme.font_size)
 				.shadow_md()
 				.child(
-					h_flex().gap_1p5().child(Icon::new(icon).small().text_color(theme.muted_foreground)).child(words.child(name)),
+					h_flex()
+						.gap_1p5()
+						.child(Icon::new(icon).small().text_color(theme.muted_foreground))
+						.children(does)
+						.child(words.child(name)),
 				)
 				.children(hint.map(|hint| {
 					let line = div().debug_selector(|| format!("hint {hint}")).truncate().text_xs();
@@ -369,8 +387,8 @@ impl Render for Held {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let (icon, name) = match &self.dragged {
 			Dragged::InJj(carried) => {
-				let (icon, title, hint) = self.words_in_jj(&carried.clone(), window, cx);
-				return Self::with_hint(icon, title, hint, self.place, cx);
+				let label = self.words_in_jj(&carried.clone(), window, cx);
+				return Self::beside_pointer(label, self.place, cx);
 			}
 			Dragged::Row(row) => match row.kind {
 				BranchKind::Tag(_) => (IconName::Tag, row.name.clone()),
@@ -387,11 +405,8 @@ impl Render for Held {
 		let (question, lit) = over.unzip();
 		DropPlace::light(lit, window, cx);
 		// what a drop does here, in the word of the dialog that it opens
-		let name = match question {
-			Some(question) => format!("{}: {name}", question.title),
-			None => name,
-		};
-		Self::beside_pointer(icon, name.into(), self.place, cx)
+		let does = question.map(|question| question.title);
+		Self::beside_pointer(HeldLabel { icon, does, name: name.into(), hint: None }, self.place, cx)
 	}
 }
 

@@ -2,7 +2,7 @@ use {
 	super::{
 		DeleteStash, Gooey, SelectNext, SelectPrevious,
 		changeset::Changeset,
-		dragged::{DropPlace, Held, Target},
+		dragged::{DropPlace, Held, HeldLabel, Target},
 		history::{History, When},
 		question::Question,
 		row_menu::{Outline, RowMenu},
@@ -112,7 +112,8 @@ impl Render for DraggedStash {
 			Some(_) => IconName::File,
 			None => IconName::Archive,
 		};
-		Held::beside_pointer(icon, self.words.clone(), self.place, cx)
+		let label = HeldLabel { icon, does: None, name: self.words.clone(), hint: None };
+		Held::beside_pointer(label, self.place, cx)
 	}
 }
 

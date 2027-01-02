@@ -2333,7 +2333,7 @@ pub(super) mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.click("Workspace History", Modifiers::none());
-		for (from, to, held) in [("Branches other", "Branches main", "held Merge: other"), ("commit 0", "heading Tags", "")]
+		for (from, to, held) in [("Branches other", "Branches main", "held Merge other"), ("commit 0", "heading Tags", "")]
 		{
 			for modifiers in [Modifiers::none(), OPTION] {
 				shown.carry(from, to, modifiers);
@@ -2390,7 +2390,7 @@ pub(super) mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		let held = |shown: &mut Shown| {
-			let words = ["held other", "held Merge: other", "held Rebase: other"];
+			let words = ["held other", "held Merge other", "held Rebase other"];
 			let words = words.into_iter();
 			let words = words.filter(|words| shown.cx.debug_bounds(words).is_some());
 			words.collect::<Vec<_>>()
@@ -2402,10 +2402,10 @@ pub(super) mod tests {
 		shown.carry("Branches other", "Branches topic", Modifiers::none());
 		// the pointer rests from here on
 		for (modifiers, words) in [
-			(Modifiers::none(), "held Merge: other"),
-			(OPTION, "held Rebase: other"),
-			(Modifiers::none(), "held Merge: other"),
-			(OPTION, "held Rebase: other"),
+			(Modifiers::none(), "held Merge other"),
+			(OPTION, "held Rebase other"),
+			(Modifiers::none(), "held Merge other"),
+			(OPTION, "held Rebase other"),
 		] {
 			shown.cx.simulate_modifiers_change(modifiers);
 			shown.cx.run_until_parked();
@@ -2420,10 +2420,10 @@ pub(super) mod tests {
 		shown.settle();
 		// held before the drag began, and let go at the end of it
 		shown.carry("Branches other", "Branches topic", OPTION);
-		assert_eq!(held(&mut shown), ["held Rebase: other"]);
+		assert_eq!(held(&mut shown), ["held Rebase other"]);
 		shown.cx.simulate_modifiers_change(Modifiers::none());
 		shown.cx.run_until_parked();
-		assert_eq!(held(&mut shown), ["held Merge: other"]);
+		assert_eq!(held(&mut shown), ["held Merge other"]);
 		// out of the window, where nothing takes it
 		shown.cx.simulate_event(MouseMoveEvent {
 			position: point(px(-50.), px(-50.)),
@@ -2445,7 +2445,7 @@ pub(super) mod tests {
 		let rests_at = shown.place("Branches topic");
 		let tip = |name: &'static str| sandbox.text(&folder, &["rev-parse", name]);
 		for (before, after, words) in
-			[(Modifiers::none(), OPTION, "held Rebase: other"), (OPTION, Modifiers::none(), "held Merge: other")]
+			[(Modifiers::none(), OPTION, "held Rebase other"), (OPTION, Modifiers::none(), "held Merge other")]
 		{
 			shown.carry("Branches other", "Branches topic", before);
 			shown.cx.simulate_modifiers_change(after);
@@ -2461,7 +2461,7 @@ pub(super) mod tests {
 			}
 			// a merge has two parents, and a rebase puts the commit of the branch on top of the other one
 			let expected = match words {
-				"held Merge: other" => ["topic", "other"].map(tip).join(" "),
+				"held Merge other" => ["topic", "other"].map(tip).join(" "),
 				_ => tip("other"),
 			};
 			shown.drop("Branches topic", before);
@@ -2491,7 +2491,7 @@ pub(super) mod tests {
 		// window with option held it leaves out that option was let go
 		// a move with other keys than the move before is then the only word of it
 		for (before, after, words) in
-			[(Modifiers::none(), OPTION, "held Rebase: other"), (OPTION, Modifiers::none(), "held Merge: other")]
+			[(Modifiers::none(), OPTION, "held Rebase other"), (OPTION, Modifiers::none(), "held Merge other")]
 		{
 			shown.carry("Branches other", "Branches main", before);
 			for step in [1., 2.] {
@@ -2600,7 +2600,7 @@ pub(super) mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.carry("Branches other", "Branches main", Modifiers::none());
-		assert!(shown.cx.debug_bounds("held Merge: other").is_some());
+		assert!(shown.cx.debug_bounds("held Merge other").is_some());
 		// a terminal checks out another branch, so nothing can be merged into this one here
 		sandbox.git(&folder, &["checkout", "--quiet", "third"]);
 		shown.settle();
@@ -2722,7 +2722,7 @@ pub(super) mod tests {
 			modifiers: Modifiers::none(),
 		});
 		shown.cx.run_until_parked();
-		let picks = format!("held Cherry-Pick Commit: {name}").leak();
+		let picks = format!("held Cherry-Pick Commit {name}").leak();
 		assert_eq!(shown.cx.debug_bounds(picks), None);
 		assert!(shown.cx.debug_bounds(format!("held {name}").leak()).is_some());
 	}
