@@ -514,7 +514,7 @@ mod tests {
 		}
 
 		/// lets everything that waits for a pause in the typing go on
-		fn pause(&mut self) {
+		pub(in crate::ui) fn pause(&mut self) {
 			self.cx.executor().advance_clock(Draft::TYPED);
 			self.cx.run_until_parked();
 		}
@@ -528,7 +528,7 @@ mod tests {
 		}
 
 		/// what the disk has for the fields of a change
-		fn drafted(&self, folder: &Path, letters: &str) -> (String, String) {
+		pub(in crate::ui) fn drafted(&self, folder: &Path, letters: &str) -> (String, String) {
 			self.open_jj(folder).draft(letters).read()
 		}
 	}

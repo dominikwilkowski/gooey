@@ -1,6 +1,7 @@
 use {
 	super::{
 		Gooey,
+		draft::{Draft, Typing},
 		off::Off,
 		preferences::Preferences,
 		push_view::Closed,
@@ -39,6 +40,23 @@ type Presets = SelectState<SearchableVec<Choice>>;
 
 impl EventEmitter<Closed> for RevsetView {}
 
+impl Typing for RevsetView {
+	fn draft(&mut self) -> &mut Option<Draft> {
+		&mut self.draft
+	}
+
+	fn unwritten(&self, cx: &App) -> (String, String) {
+		match self.is_unsaved(cx) {
+			true => (self.named(cx).unwrap_or_default(), self.typed(cx)),
+			false => Default::default(),
+		}
+	}
+
+	fn sending(&self) -> Option<(u64, Entity<Session>)> {
+		None
+	}
+}
+
 /// a new revset or one that is changed, in place of the other views until it is saved or called off
 pub struct RevsetView {
 	session: Entity<Session>,
@@ -64,6 +82,8 @@ pub struct RevsetView {
 	operation: Option<String>,
 	is_looking: bool,
 	is_saving: bool,
+	/// what isn't saved yet, under the name of the revset
+	draft: Option<Draft>,
 	/// the name that it was saved under, where the default log has none
 	saved: Option<Option<String>>,
 	focus: FocusHandle,
@@ -71,6 +91,7 @@ pub struct RevsetView {
 	split: Entity<ResizableState>,
 	_asking: Task<()>,
 	_checking: Option<Task<()>>,
+	_restoring: Option<Task<()>>,
 	_hearing: Vec<Subscription>,
 }
 
@@ -121,7 +142,10 @@ impl RevsetView {
 			cx.subscribe_in(&session, window, |this, _, _: &Refreshed, _, cx| this.refreshed(cx)),
 			cx.subscribe_in(&name, window, Self::name_changed),
 			cx.subscribe(&text, |this, _, event: &InputEvent, cx| match event {
-				InputEvent::Change => this.look(cx),
+				InputEvent::Change => {
+					this.keep_soon(cx);
+					this.look(cx);
+				}
 				InputEvent::Blur | InputEvent::PressEnter { .. } => {
 					this.suggestions.update(cx, |list, _| list.delegate_mut().close());
 				}
@@ -142,6 +166,7 @@ impl RevsetView {
 				}
 			}));
 		}
+		hearing.extend(Self::outlive(cx));
 		// the name of a new one comes first, and of one that is there the text is what changes
 		let first = if before.is_some() { &text } else { &name };
 		first.update(cx, |input, cx| input.focus(window, cx));
@@ -163,16 +188,57 @@ impl RevsetView {
 			operation: None,
 			is_looking: false,
 			is_saving: false,
+			draft: None,
 			saved: None,
 			focus: cx.focus_handle(),
 			scroll: UniformListScrollHandle::new(),
 			split: cx.new(|_| ResizableState::default()),
 			_checking: None,
+			_restoring: None,
 			_hearing: hearing,
 		};
+		view.begin_draft(window, cx);
 		view.refreshed(cx);
 		view.look(cx);
 		view
+	}
+
+	/// asks the disk for what wasn't saved the last time, which has to be typed over where nothing was typed since
+	fn begin_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let name = match &self.before {
+			None => String::from("new-revset"),
+			Some(Revset { name: None, .. }) => String::from("default-log"),
+			Some(Revset { name: Some(name), .. }) if Revsets::is_name(name) => format!("revset-{name}"),
+			// the settings can hold names that are no names of files
+			Some(_) => return,
+		};
+		let Some(file) = self.session.read(cx).repository.jj().map(|repository| repository.draft(&name)) else {
+			return;
+		};
+		let (draft, restored) = Draft::new(file, cx);
+		self.draft = Some(draft);
+		self._restoring = Some(cx.spawn_in(window, async move |this, cx| {
+			let Ok((name, text)) = restored.recv().await else {
+				return;
+			};
+			// the view may be closed by now
+			this
+				.update_in(cx, |this, window, cx| {
+					let Some(draft) = &mut this.draft else {
+						return;
+					};
+					draft.is_restored = true;
+					if (name.is_empty() && text.is_empty()) || this.is_unsaved(cx) {
+						return;
+					}
+					// the fields go back to what is saved with their own undo
+					if !this.is_default_log() {
+						this.name.update(cx, |input, cx| input.replace_all(name, window, cx));
+					}
+					this.text.update(cx, |input, cx| input.replace_all(text, window, cx));
+				})
+				.ok();
+		}));
 	}
 
 	/// a field has one line, and a revset in the settings can have several, where a line feed is a space
@@ -278,6 +344,7 @@ impl RevsetView {
 				input.set_selected_range(cursor..cursor, cx);
 			});
 		}
+		self.keep_soon(cx);
 		// a text that names itself is only wrong under that name
 		self.look(cx);
 	}

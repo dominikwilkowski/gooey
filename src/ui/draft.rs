@@ -1,7 +1,10 @@
 use {
-	super::session::{Finished, Session},
+	super::{
+		push_view::Closed,
+		session::{Finished, Session},
+	},
 	crate::vcs::DraftFile,
-	gpui::{App, AppContext, Context, Entity, Task},
+	gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Task},
 	smol::channel::{self, Receiver},
 	std::{mem, time::Duration},
 };
@@ -121,5 +124,66 @@ impl Draft {
 			// a write that has begun is not called off by the next key
 			this.update(cx, keep).ok();
 		}));
+	}
+}
+
+/// a screen whose words are there again after the app ended, until they were made use of or called off
+pub trait Typing: EventEmitter<Closed> + Sized + 'static {
+	/// what it writes down, which is nothing before it is known what the words are for and once it is over
+	fn draft(&mut self) -> &mut Option<Draft>;
+
+	/// what is to outlive the screen, and nothing where nothing was typed
+	fn unwritten(&self, cx: &App) -> (String, String);
+
+	/// the change of the session that makes use of the words right now
+	fn sending(&self) -> Option<(u64, Entity<Session>)>;
+
+	/// has the words outlive the screen where that goes away without being over
+	fn outlive(cx: &mut Context<Self>) -> [Subscription; 3] {
+		[
+			cx.subscribe_self(|this: &mut Self, _: &Closed, cx| {
+				// what i never got to see is no text that i called off
+				if let Some(mut draft) = this.draft().take_if(|draft| draft.is_restored) {
+					draft.keep_the_last(Default::default(), true, cx).detach();
+				}
+			}),
+			cx.on_release(|this, cx| {
+				let Some((file, last)) = this.keep_the_last(cx) else {
+					return;
+				};
+				match this.sending() {
+					Some((ticket, session)) => {
+						Draft::forget_after(file, last, ticket, &session, |_, finished, _| finished.result.is_ok(), cx);
+					}
+					None => last.detach(),
+				}
+			}),
+			cx.on_app_quit(|this, cx| {
+				let last = this.keep_the_last(cx);
+				async move {
+					if let Some((_, last)) = last {
+						last.await;
+					}
+				}
+			}),
+		]
+	}
+
+	fn keep_the_last(&mut self, cx: &mut App) -> Option<(DraftFile, Task<(String, String)>)> {
+		let now = self.unwritten(cx);
+		let mut draft = self.draft().take()?;
+		Some((draft.file.clone(), draft.keep_the_last(now, draft.is_restored, cx)))
+	}
+
+	/// writes the words down once nothing was typed for a moment
+	fn keep_soon(&mut self, cx: &mut Context<Self>) {
+		if let Some(draft) = self.draft() {
+			draft.keep_soon(cx, |this: &mut Self, cx| {
+				let now = this.unwritten(cx);
+				if let Some(draft) = this.draft() {
+					draft.keep(now, cx);
+				}
+			});
+		}
 	}
 }

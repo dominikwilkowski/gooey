@@ -658,7 +658,9 @@ pub(super) mod tests {
 
 		/// a window that goes from a repository of git to one of jj
 		pub fn with_jj(sandbox: &Sandbox, folder: &Path, app: &'app mut TestAppContext) -> Self {
-			let beside = sandbox.repository("beside");
+			// a test that starts the app once more has it already
+			let beside = Some(sandbox.root().join("beside")).filter(|beside| beside.exists());
+			let beside = beside.unwrap_or_else(|| sandbox.repository("beside"));
 			let mut shown = Self::new(sandbox, &beside, app);
 			shown.place("Workspace Stashes");
 			shown.main.update_in(shown.cx, |main, window, cx| main.open(folder.to_path_buf(), window, cx));

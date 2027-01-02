@@ -3,8 +3,8 @@ use {
 		Commit,
 		changeset::Changeset,
 		describe_area::DescribeArea,
-		draft::Draft,
-		message_editor::MessageEditor,
+		draft::{Draft, Typing},
+		message_editor::{Edited, MessageEditor},
 		off::Off,
 		parts_picker::PartsPicker,
 		push_view::Closed,
@@ -29,6 +29,7 @@ use {
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
+	smol::channel::Receiver,
 	std::mem,
 };
 
@@ -70,15 +71,32 @@ pub struct RewriteView {
 	/// those that went into the fields, which nobody needs anymore once it is done
 	used: [Option<Waiting>; 2],
 	pub(super) picker: PartsPicker,
+	/// what i wrote myself, under the name of the change
+	draft: Option<Draft>,
 	sending: Option<u64>,
 	/// whether something else is in its place, until i come back to it
 	is_left: bool,
 	split: Entity<ResizableState>,
 	_reading: Option<Task<()>>,
-	_hearing: [Subscription; 3],
+	_hearing: [Subscription; 4],
+	_outliving: [Subscription; 3],
 }
 
 impl EventEmitter<Closed> for RewriteView {}
+
+impl Typing for RewriteView {
+	fn draft(&mut self) -> &mut Option<Draft> {
+		&mut self.draft
+	}
+
+	fn unwritten(&self, cx: &App) -> (String, String) {
+		if self.is_edited(cx) { self.editor.read(cx).typed(cx) } else { Default::default() }
+	}
+
+	fn sending(&self) -> Option<(u64, Entity<Session>)> {
+		Some((self.sending?, self.session.clone()))
+	}
+}
 
 impl RewriteView {
 	/// how many changes a list has before it gets a field to search them
@@ -96,6 +114,7 @@ impl RewriteView {
 			}),
 			cx.subscribe_in(&session, window, |this, _, finished: &Finished, window, cx| this.finished(finished, window, cx)),
 			cx.observe(&editor, |_, _, cx| cx.notify()),
+			cx.subscribe(&editor, |this, _, _: &Edited, cx| this.keep_soon(cx)),
 		];
 		Self {
 			picker: PartsPicker::new(cx),
@@ -113,11 +132,13 @@ impl RewriteView {
 			texts: Default::default(),
 			waiting: [None, None],
 			used: [None, None],
+			draft: None,
 			sending: None,
 			is_left: false,
 			split: cx.new(|_| ResizableState::default()),
 			_reading: None,
 			_hearing: hearing,
+			_outliving: Self::outlive(cx),
 		}
 	}
 
@@ -165,19 +186,25 @@ impl RewriteView {
 				Way::Split => repository.splitting(&change).await,
 			};
 			let files = this.update(cx, |this, cx| {
+				let mine = known.as_ref().ok().and_then(|known| this.begin_draft(&known.change, cx));
 				let changes = known.iter().map(|known| [known.into.as_ref(), Some(&known.change)]);
-				changes.map(|changes| changes.map(|one| DescribeArea::file(this.session.read(cx), one?))).next()
+				let files = changes.map(|changes| changes.map(|one| DescribeArea::file(this.session.read(cx), one?))).next();
+				(files, mine)
 			});
-			let Ok(files) = files else {
+			let Ok((files, mine)) = files else {
 				// the view was closed
 				return;
 			};
 			let diffs = known.as_mut().map(|known| mem::take(&mut known.files)).unwrap_or_default();
 			let read = async move {
 				let kept = files.unwrap_or_default().map(|file| file.map(|file| (file.clone(), file.read())));
-				(kept, PartsPicker::drawn(&diffs), diffs)
+				let mine = match mine {
+					Some(mine) => mine.recv().await.ok(),
+					None => None,
+				};
+				(kept, mine, PartsPicker::drawn(&diffs), diffs)
 			};
-			let (kept, drawn, diffs) = cx.background_spawn(read).await;
+			let (kept, mine, drawn, diffs) = cx.background_spawn(read).await;
 			this
 				.update_in(cx, |this, window, cx| {
 					this.is_looking = false;
@@ -185,6 +212,9 @@ impl RewriteView {
 						Ok(known) => {
 							this.take_files(diffs, drawn, this.way == Way::Squash, cx);
 							this.take_in(known, kept, window, cx);
+							if let Some(mine) = mine {
+								this.restore(&mine, window, cx);
+							}
 						}
 						// what i wrote is still in the fields
 						Err(failure) => this.known = Loaded::Failed(failure),
@@ -193,6 +223,31 @@ impl RewriteView {
 				})
 				.ok();
 		}));
+	}
+
+	/// asks the disk for what i wrote here the last time, as soon as it is known for which change
+	fn begin_draft(&mut self, change: &Details, cx: &App) -> Option<Receiver<(String, String)>> {
+		// one that was asked for and never got here is asked for again
+		if self.draft.as_ref().is_some_and(|draft| draft.is_restored) {
+			return None;
+		}
+		let (name, target) = (self.label().to_lowercase(), Seen::of(change)?.target);
+		let file = self.session.read(cx).repository.jj()?.draft(&format!("{name}-{}", DescribeArea::name(&target)));
+		let (draft, restored) = Draft::new(file, cx);
+		self.draft = Some(draft);
+		Some(restored)
+	}
+
+	/// puts what i wrote the last time into the fields, behind what i typed before the disk had it ready
+	fn restore(&mut self, mine: &(String, String), window: &mut Window, cx: &mut Context<Self>) {
+		let Some(draft) = &mut self.draft else {
+			return;
+		};
+		draft.is_restored = true;
+		if *mine != Default::default() {
+			let typed = Draft::joined(&self.unwritten(cx), mine);
+			self.editor.update(cx, |editor, cx| editor.fill_up(&typed, window, cx));
+		}
 	}
 
 	/// shows what jj said, where a text that was typed for one of the changes takes the place of what jj has
@@ -594,6 +649,39 @@ mod tests {
 		shown.until("refused", |shown| view.read_with(shown.cx, |view, _| !view.is_sending()).then_some(()));
 		shown.place("report");
 		assert_eq!((sandbox.jj_id(&folder, "@-"), shown.typed(&view)), (before, Sandbox::draft("my words", "")));
+	}
+
+	#[test]
+	fn restore_test_words_outlast_the_app_until_they_are_used_or_called_off() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_edited();
+		let change = sandbox.jj_change(&folder, "@");
+		let drafted = |way: &str| sandbox.drafted(&folder, &format!("{way}-{change}"));
+		{
+			let mut app = TestAppContext::single();
+			let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+			for (button, way) in [("toolbar Squash", "squash"), ("toolbar Split", "split")] {
+				let view = shown.rewrite(button);
+				shown.pause();
+				assert_eq!(drafted(way), Default::default(), "{way}");
+				shown.write(&view, way, "my words");
+				shown.pause();
+				shown.until("kept", |_| (drafted(way) == Sandbox::draft(way, "my words")).then_some(()));
+			}
+			// a jj that still runs would keep the one of the next app waiting, as both are in this process
+			shown.settle();
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.rewrite("toolbar Split");
+		assert_eq!(shown.typed(&view), Sandbox::draft("split", "my words"));
+		shown.click("cancel rewrite", Modifiers::none());
+		shown.until("called off", |_| (drafted("split") == Default::default()).then_some(()));
+		let view = shown.rewrite("toolbar Squash");
+		assert_eq!(shown.typed(&view), Sandbox::draft("squash", "my words"));
+		shown.click("rewrite", Modifiers::none());
+		shown.until("used", |_| (drafted("squash") == Default::default()).then_some(()));
+		assert_eq!(sandbox.jj_id(&folder, "@- & description(exact:\"squash\\n\\nmy words\\n\")").len(), 40);
 	}
 
 	#[test]

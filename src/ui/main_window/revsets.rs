@@ -357,6 +357,53 @@ mod tests {
 	}
 
 	#[test]
+	fn restore_test_what_is_not_saved_outlasts_the_app_until_it_is_called_off() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "team", "mine()");
+		let revset = smol::block_on(sandbox.open_jj(&folder).revsets()).expect("revsets").find(Some("team")).cloned();
+		let change = |shown: &mut Shown| {
+			shown.main.update_in(shown.cx, |main, window, cx| main.write_revset(revset.clone(), window, cx));
+			shown.cx.run_until_parked();
+		};
+		let drafted = |name| sandbox.drafted(&folder, name);
+		{
+			let mut app = TestAppContext::single();
+			let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+			shown.click_on("Revsets New Revset");
+			shown.cx.simulate_input("my own");
+			shown.cx.simulate_keystrokes("tab");
+			shown.cx.simulate_input("topic |");
+			shown.pause();
+			shown.until("kept", |_| (drafted("new-revset") == Sandbox::draft("my-own", "topic |")).then_some(()));
+			change(&mut shown);
+			shown.cx.simulate_keystrokes("end");
+			shown.cx.simulate_input(" & x");
+			shown.pause();
+			shown.until("kept", |_| (drafted("revset-team") == Sandbox::draft("team", "mine() & x")).then_some(()));
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		for (name, text) in [("new-revset", "topic |"), ("revset-team", "mine() & x")] {
+			for is_called_off in [false, true] {
+				match name {
+					"new-revset" => shown.click_on("Revsets New Revset"),
+					_ => change(&mut shown),
+				}
+				let view = shown.checked();
+				let expected = match (is_called_off, name) {
+					(false, _) => text,
+					(true, "new-revset") => "",
+					(true, _) => "mine()",
+				};
+				shown.until(name, |shown| (shown.typed_revset(&view) == expected).then_some(()));
+				shown.click_on("cancel revset");
+				shown.until("called off", |_| (drafted(name) == Default::default()).then_some(()));
+			}
+		}
+	}
+
+	#[test]
 	fn write_revset_test_refused_text_stays_and_cannot_be_saved_over_another_name() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_revsets();

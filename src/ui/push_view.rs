@@ -2,6 +2,9 @@ use {
 	super::{
 		Gooey, SelectNext, SelectPrevious,
 		changeset::Changeset,
+		commit_menu::CommitMenu,
+		describe_area::DescribeArea,
+		draft::{Draft, Typing},
 		off::Off,
 		open_menu::OpenMenu,
 		preferences::Preferences,
@@ -59,6 +62,23 @@ pub struct Closed;
 
 impl EventEmitter<Closed> for PushView {}
 
+impl Typing for PushView {
+	fn draft(&mut self) -> &mut Option<Draft> {
+		&mut self.draft
+	}
+
+	/// the name of a new bookmark, unless it is the one that jj thought of
+	fn unwritten(&self, cx: &App) -> (String, String) {
+		let name = String::from(self.name.read(cx).value());
+		let is_mine = self.offer.ready().is_some_and(|offer| offer.name != name);
+		(if is_mine { name } else { String::new() }, String::new())
+	}
+
+	fn sending(&self) -> Option<(u64, Entity<Session>)> {
+		Some((self.sending?, self.session.clone()))
+	}
+}
+
 /// what goes to a remote and under which bookmark, in place of the other views until it is pushed or called off
 pub struct PushView {
 	session: Entity<Session>,
@@ -89,6 +109,8 @@ pub struct PushView {
 	/// the commit whose files are in sight
 	picked: Option<String>,
 	changeset: Entity<Changeset>,
+	/// the name that i gave to a new bookmark, under the change that it is for
+	draft: Option<Draft>,
 	sending: Option<u64>,
 	focus: FocusHandle,
 	list_focus: FocusHandle,
@@ -96,7 +118,9 @@ pub struct PushView {
 	split: Entity<ResizableState>,
 	_reading: Option<Task<()>>,
 	_looking: Option<Task<()>>,
+	_restoring: Option<Task<()>>,
 	_hearing: [Subscription; 3],
+	_outliving: [Subscription; 3],
 	_choosing: Vec<Subscription>,
 }
 
@@ -121,7 +145,12 @@ impl PushView {
 			cx.subscribe_in(&session, window, |this, _, _: &Refreshed, window, cx| this.read(window, cx)),
 			cx.subscribe(&session, |this, _, finished: &Finished, cx| this.finished(finished, cx)),
 			// what the name is changes nothing about the changes that go with it
-			cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify()),
+			cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
+				if matches!(event, InputEvent::Change) {
+					this.keep_soon(cx);
+				}
+				cx.notify();
+			}),
 		];
 		let focus = cx.focus_handle();
 		focus.focus(window, cx);
@@ -144,6 +173,7 @@ impl PushView {
 			leaves: None,
 			picked: None,
 			changeset,
+			draft: None,
 			sending: None,
 			focus,
 			list_focus: cx.focus_handle(),
@@ -151,7 +181,9 @@ impl PushView {
 			split: cx.new(|_| ResizableState::default()),
 			_reading: None,
 			_looking: None,
+			_restoring: None,
 			_hearing: hearing,
+			_outliving: Self::outlive(cx),
 			_choosing: Vec::new(),
 		};
 		view.read(window, cx);
@@ -219,7 +251,44 @@ impl PushView {
 			(self.bookmarks, self.remotes) = (bookmarks, remotes);
 			self.fill_lists(window, cx);
 		}
+		self.begin_draft(window, cx);
 		self.look(cx);
+	}
+
+	/// asks the disk for the name that i typed the last time, which is for a new bookmark again
+	fn begin_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let change = self.offer.ready().map(|offer| CommitMenu::of_change(&offer.change).0);
+		let repository = self.session.read(cx).repository.jj();
+		let (None, Some(change), Some(repository)) = (&self.draft, change, repository) else {
+			return;
+		};
+		let file = repository.draft(&format!("push-{}", DescribeArea::name(&change)));
+		let (draft, restored) = Draft::new(file, cx);
+		self.draft = Some(draft);
+		self._restoring = Some(cx.spawn_in(window, async move |this, cx| {
+			let Ok((name, _)) = restored.recv().await else {
+				return;
+			};
+			// the view may be closed by now
+			this
+				.update_in(cx, |this, window, cx| {
+					let Some(draft) = &mut this.draft else {
+						return;
+					};
+					draft.is_restored = true;
+					if name.is_empty() || this.unwritten(cx) != Default::default() {
+						return;
+					}
+					this.name.update(cx, |input, cx| input.set_value(name, window, cx));
+					// a bookmark that i picked in a menu stays the one that is meant
+					if this.wanted.as_ref().is_none_or(|wanted| wanted.picked.is_none()) {
+						(this.bookmark, this.way, this.leaves) = (None, 0, None);
+						this.fill_lists(window, cx);
+						this.look(cx);
+					}
+				})
+				.ok();
+		}));
 	}
 
 	fn fill_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -686,7 +755,7 @@ mod tests {
 			},
 		},
 		gpui::{Entity, Modifiers, TestAppContext},
-		std::{fs, path::Path},
+		std::{ffi::OsStr, fs, path::Path},
 	};
 
 	impl Shown<'_> {
@@ -970,6 +1039,42 @@ mod tests {
 		let said = String::from_utf8_lossy(&said).into_owned();
 		let is_open = shown.push_view().is_some();
 		assert_eq!(sandbox.jj_change(&folder, "@"), current, "push open: {is_open}, the change below says {said:?}");
+	}
+
+	#[test]
+	fn restore_test_name_outlasts_the_app_until_it_is_called_off() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("clone");
+		sandbox.with_remote("names");
+		sandbox.jj(&folder, &["git", "remote", "add", "origin", "../names.git"]);
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj_bookmark(&folder, "below", "@-");
+		sandbox.jj_commit(&folder, "two");
+		let drafted = || sandbox.drafted(&folder, &format!("push-{}", sandbox.jj_change(&folder, "@-"))).0;
+		{
+			let mut app = TestAppContext::single();
+			let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+			let view = shown.open_push();
+			shown.pause();
+			assert_eq!(drafted(), "");
+			view.update_in(shown.cx, |view, window, cx| {
+				view.name.update(cx, |name, cx| name.replace_all("my-name", window, cx));
+			});
+			shown.pause();
+			shown.until("kept", |_| (drafted() == "my-name").then_some(()));
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.open_push();
+		let view = shown.looked();
+		shown.until("the name", |shown| {
+			view.read_with(shown.cx, |view, cx| (view.name.read(cx).value() == "my-name").then_some(()))
+		});
+		view.read_with(shown.cx, |view, _| assert!(view.bookmark.is_none()));
+		shown.cx.simulate_keystrokes("escape");
+		shown.until("called off", |_| drafted().is_empty().then_some(()));
+		let view = shown.open_push();
+		view.read_with(shown.cx, |view, _| assert_eq!(view.bookmark.as_deref(), Some(OsStr::new("below"))));
 	}
 
 	#[test]
