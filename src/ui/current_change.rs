@@ -76,7 +76,7 @@ impl CurrentChange {
 						if let Some(area) = &self.area {
 							area.update(cx, |area, cx| area.leave(window, cx));
 						}
-						self.area = DescribeArea::new(&self.session, details, self.afterwards.clone(), window, cx);
+						self.area = DescribeArea::new(&self.session, details, true, self.afterwards.clone(), window, cx);
 						let area = self.area.as_ref().map(Entity::downgrade);
 						self.session.update(cx, |session, _| session.describing = area);
 					}

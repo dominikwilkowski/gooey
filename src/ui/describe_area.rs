@@ -1,5 +1,6 @@
 use {
 	super::{
+		Commit,
 		draft::Draft,
 		message_editor::{Edited, MessageEditor},
 		off::Off,
@@ -10,8 +11,8 @@ use {
 		vcs::{Details, DraftFile, Person},
 	},
 	gpui::{
-		App, AppContext, Context, Entity, FocusHandle, Global, IntoElement, ParentElement, Render, SharedString, Styled,
-		Subscription, Task, WeakEntity, Window, div, prelude::*,
+		App, AppContext, Context, Entity, EventEmitter, FocusHandle, Global, IntoElement, ParentElement, Render,
+		SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::*,
 	},
 	gpui_component::{
 		ActiveTheme, Icon, Sizable,
@@ -29,12 +30,26 @@ struct Typed(BTreeMap<DraftFile, (String, String)>);
 
 impl Global for Typed {}
 
+/// the description of this change is to be written, for the view that has the change
+pub struct DescribeWanted(pub String);
+
+impl EventEmitter<DescribeWanted> for Session {}
+
+/// jj has the description or i called it off, for the view that showed the fields for it
+pub struct Ended;
+
+impl EventEmitter<Ended> for DescribeArea {}
+
 /// the description of one change of jj in fields, which belong to that change for as long as they are there
 pub struct DescribeArea {
 	session: Entity<Session>,
 	/// the letters of the change
 	change: String,
+	/// the version of it that is known
+	commit: String,
 	target: Target,
+	/// whether the files on the disk belong to it, which has its fields for as long as that is so
+	is_current: bool,
 	author: Person,
 	/// what jj has, which the fields began with
 	described: String,
@@ -61,6 +76,7 @@ impl DescribeArea {
 	pub fn new(
 		session: &Entity<Session>,
 		details: &Details,
+		is_current: bool,
 		afterwards: FocusHandle,
 		window: &mut Window,
 		cx: &mut App,
@@ -68,7 +84,11 @@ impl DescribeArea {
 		let change = &details.revision.as_ref()?.change;
 		let (letters, target) = (change.letters.clone(), change.target(&details.hash));
 		let repository = session.read(cx).repository.clone();
-		let file = repository.jj()?.draft(&letters);
+		// the current one stays the current one while every edit gives it another hash
+		let file = match is_current {
+			true => repository.jj()?.draft(&letters),
+			false => repository.jj()?.draft(Self::name(&target)),
+		};
 		let described = String::from_utf8_lossy(&details.message).into_owned();
 		let (session, author) = (session.clone(), details.author.clone());
 		Some(cx.new(|cx| {
@@ -106,7 +126,9 @@ impl DescribeArea {
 				],
 				session,
 				change: letters,
+				commit: details.hash.clone(),
 				target,
+				is_current,
 				author,
 				described,
 				seen: String::new(),
@@ -125,6 +147,25 @@ impl DescribeArea {
 	/// the letters of the change that the text is for
 	pub fn change(&self) -> &str {
 		&self.change
+	}
+
+	/// what a text for a change beside the current one is filed under
+	pub fn name(target: &Target) -> &str {
+		match target {
+			Target::Current => "@",
+			Target::Change(name) | Target::Commit(name) => name,
+		}
+	}
+
+	/// whether these are the fields for exactly this version, also where the change came to have others since
+	pub fn is_for(&self, target: &Target, commit: &str) -> bool {
+		self.target == *target || self.commit == commit
+	}
+
+	/// whether a text waits for its fields, where `kept` is what the disk has of it
+	pub fn has_text(file: &DraftFile, kept: bool, cx: &App) -> bool {
+		let typed = cx.try_global::<Typed>().and_then(|typed| typed.0.get(file));
+		typed.map_or(kept, |typed| *typed != Default::default())
 	}
 
 	/// the description that the fields stand for, which is the one of jj to the letter where nothing was typed
@@ -208,6 +249,10 @@ impl DescribeArea {
 		if let Some(revision) = &details.revision {
 			self.target = revision.change.target(&details.hash);
 		}
+		if self.commit == details.hash {
+			return;
+		}
+		self.commit.clone_from(&details.hash);
 		self.author = details.author.clone();
 		let described = String::from_utf8_lossy(&details.message).into_owned();
 		if described != self.described {
@@ -278,6 +323,13 @@ impl DescribeArea {
 		}
 	}
 
+	/// leaves the description as it is, and nothing of what was typed comes back
+	fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.show_described(window, cx);
+		self.keep(cx);
+		cx.emit(Ended);
+	}
+
 	fn send(&mut self, action: jj::Action, message: String, cx: &mut Context<Self>) {
 		let ticket = self.session.update(cx, |session, cx| session.act(action, cx));
 		self.sending = Some((ticket, message));
@@ -299,6 +351,10 @@ impl DescribeArea {
 			});
 			// at once, so that a description that jj has never comes back as a draft
 			self.keep(cx);
+			// what i went on typing meanwhile keeps its fields
+			if !self.is_current && !self.is_edited(cx) {
+				cx.emit(Ended);
+			}
 		}
 		cx.notify();
 	}
@@ -315,7 +371,7 @@ impl DescribeArea {
 
 impl Render for DescribeArea {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-		let is_open = self.editor.read(cx).is_open(window, cx);
+		let is_open = !self.is_current || self.editor.read(cx).is_open(window, cx);
 		let fields = self.editor.update(cx, |editor, cx| editor.form(is_open, cx));
 		let (is_edited, is_sending) = (self.is_edited(cx), self.sending.is_some());
 		let describe = Button::new("describe")
@@ -323,12 +379,19 @@ impl Render for DescribeArea {
 			.label("Describe")
 			.off(!is_edited || is_sending)
 			.on_click(cx.listener(|this, _, _, cx| this.describe(cx)));
-		let new = Button::new("new-on-top")
-			.debug_selector(|| String::from("new change"))
-			.label("New Change")
-			.primary()
-			.off(is_sending)
-			.on_click(cx.listener(|this, _, window, cx| this.new_change(window, cx)));
+		let buttons = h_flex().justify_end().gap_2();
+		let buttons = match self.is_current {
+			true => {
+				let new = Button::new("new-on-top").debug_selector(|| String::from("new change")).label("New Change");
+				let new = new.primary().off(is_sending);
+				buttons.child(describe).child(new.on_click(cx.listener(|this, _, window, cx| this.new_change(window, cx))))
+			}
+			false => {
+				let cancel = Button::new("cancel").debug_selector(|| String::from("cancel describe")).label("Cancel");
+				let cancel = cancel.off(is_sending).on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
+				buttons.child(cancel).child(describe.primary())
+			}
+		};
 		self.seen.clone_from(&self.described);
 		let theme = cx.theme();
 		let told = (self.is_told && is_edited).then(|| {
@@ -343,13 +406,17 @@ impl Render for DescribeArea {
 				.child(div().min_w_0().truncate().child(format!("jj has \u{201c}{first}\u{201d}{below}")))
 				.child(take.xsmall().on_click(cx.listener(|this, _, window, cx| this.show_described(window, cx))))
 		});
-		let (name, email) = (self.author.name.to_string_lossy(), self.author.email.to_string_lossy());
-		let author = h_flex()
-			.gap_1p5()
-			.child(Icon::new(IconName::CircleUser).small())
-			.child(div().min_w_0().truncate().child(SharedString::from(format!("{name} <{email}>"))));
+		// the details of any other change say it already
+		let author = self.is_current.then(|| {
+			let (name, email) = (self.author.name.to_string_lossy(), self.author.email.to_string_lossy());
+			h_flex()
+				.gap_1p5()
+				.child(Icon::new(IconName::CircleUser).small())
+				.child(div().min_w_0().truncate().child(SharedString::from(format!("{name} <{email}>"))))
+		});
 		v_flex()
 			.debug_selector(|| String::from("description"))
+			.when(!self.is_current, |area| area.on_action(cx.listener(|this, _: &Commit, _, cx| this.describe(cx))))
 			.flex_none()
 			.p_3()
 			.gap_2()
@@ -357,8 +424,8 @@ impl Render for DescribeArea {
 			.border_color(theme.border)
 			.child(fields)
 			.children(told)
-			.child(author)
-			.child(h_flex().justify_end().gap_2().child(describe).child(new))
+			.children(author)
+			.child(buttons)
 	}
 }
 
@@ -374,7 +441,12 @@ mod tests {
 			vcs::Failure,
 		},
 		gpui::{Entity, Modifiers, TestAppContext},
-		std::{fs, path::Path},
+		std::{
+			fs,
+			path::Path,
+			thread,
+			time::{Duration, Instant},
+		},
 	};
 
 	impl Shown<'_> {
@@ -625,6 +697,154 @@ mod tests {
 		assert_eq!(sandbox.jj_states(&folder), states);
 	}
 
+	impl Shown<'_> {
+		/// the fields beside the history, where they show
+		fn beside(&mut self) -> Option<Entity<DescribeArea>> {
+			let history = self.main.read_with(self.cx, |main, cx| main.history(cx));
+			history.read_with(self.cx, |history, cx| history.describe_area(cx))
+		}
+
+		/// shows a change in the history, where it stands in a row by the words of its description
+		fn show_change(&mut self, sandbox: &Sandbox, folder: &Path, revset: &str) {
+			let hash = sandbox.jj_id(folder, revset);
+			let history = self.main.read_with(self.cx, |main, cx| main.history(cx));
+			history.update_in(self.cx, |history, window, cx| history.show_commit(&hash, window, cx));
+			self.until("read", |shown| shown.cx.debug_bounds("details Describe").map(drop));
+			self.cx.run_until_parked();
+		}
+
+		/// another look at a repository that something else has written to
+		fn in_history(&mut self) {
+			self.cx.simulate_keystrokes("cmd-1");
+			self.settle();
+		}
+	}
+
+	#[test]
+	fn describe_test_change_below_the_current_one_gets_its_text_and_keeps_its_place() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let places = || ["@", "@-", "@--"].map(|revset| sandbox.jj_change(&folder, revset));
+		let before = places();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "@--");
+		assert!(shown.beside().is_none());
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		// the cursor is in them, and an undo of the menu means the text
+		shown.cx.simulate_input(" and more");
+		shown.cx.simulate_keystrokes("cmd-z");
+		shown.cx.simulate_input("!");
+		assert_eq!(places(), before);
+		shown.cx.simulate_keystrokes("cmd-enter");
+		shown.until("described", |_| (sandbox.described(&folder, "@--") == "one!\n").then_some(()));
+		shown.until("gone", |shown| shown.beside().is_none().then_some(()));
+		assert_eq!(places(), before);
+		shown.settle();
+		shown.pause();
+		assert_eq!(sandbox.drafted(&folder, &before[2]), Default::default());
+		// the list has the keyboard again
+		let history = shown.main.read_with(shown.cx, |main, cx| main.history(cx));
+		let selected = history.read_with(shown.cx, |history, _| history.selected().map(String::from));
+		shown.cx.simulate_keystrokes("up");
+		assert_ne!(history.read_with(shown.cx, |history, _| history.selected().map(String::from)), selected);
+	}
+
+	#[test]
+	fn cancel_test_text_is_gone_and_leaving_keeps_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let one = sandbox.jj_change(&folder, "@--");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "@--");
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		shown.cx.simulate_input("?");
+		// another one has none, and the text is there again with its change, also after a start of the app
+		shown.show_change(&sandbox, &folder, "@-");
+		shown.until("other", |shown| shown.beside().is_none().then_some(()));
+		for starts_anew in [false, true] {
+			if starts_anew {
+				shown.until("kept", |_| (sandbox.drafted(&folder, &one).0 == "one?").then_some(()));
+				shown.cx.update(|_, cx| cx.default_global::<Typed>().0.clear());
+			}
+			shown.show_change(&sandbox, &folder, "@--");
+			let found = |shown: &mut Shown| {
+				let area = shown.beside()?;
+				let typed = area.read_with(shown.cx, |area, cx| area.editor.read(cx).typed(cx));
+				(typed.0 == "one?").then_some(())
+			};
+			shown.until("the text", found);
+			shown.show_change(&sandbox, &folder, "@-");
+		}
+		shown.show_change(&sandbox, &folder, "@--");
+		shown.click("cancel describe", Modifiers::none());
+		shown.until("gone", |shown| shown.beside().is_none().then_some(()));
+		shown.until("removed", |_| (sandbox.drafted(&folder, &one) == Default::default()).then_some(()));
+		shown.show_change(&sandbox, &folder, "@-");
+		shown.show_change(&sandbox, &folder, "@--");
+		shown.settle();
+		assert!(shown.beside().is_none());
+		assert_eq!(sandbox.described(&folder, "@--"), "one\n");
+	}
+
+	#[test]
+	fn describe_test_current_change_leads_to_the_working_copy() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		let one = sandbox.jj_change(&folder, "@-");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "@");
+		shown.click("details Describe", Modifiers::none());
+		shown.place("new change");
+		shown.cx.simulate_input("here");
+		shown.described(["here", ""]);
+		// fields that are open beside a change go to the working copy with it
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "@-");
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		shown.cx.simulate_input(" way");
+		sandbox.jj(&folder, &["edit", "@-"]);
+		shown.settle();
+		shown.until("gone", |shown| shown.beside().is_none().then_some(()));
+		shown.cx.simulate_keystrokes("cmd-2");
+		shown.described(["one way", ""]);
+		assert_eq!(sandbox.jj_change(&folder, "@"), one);
+	}
+
+	#[test]
+	fn describe_test_immutable_change_has_no_button() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "trunk()");
+		shown.click("details Describe", Modifiers::none());
+		// not even for a text that was typed before it was locked
+		let trunk = sandbox.jj_change(&folder, "trunk()");
+		let draft = (String::from("mine"), String::new());
+		sandbox.open_jj(&folder).draft(&trunk).keep(&Default::default(), &draft).expect("kept");
+		shown.show_change(&sandbox, &folder, "@");
+		shown.show_change(&sandbox, &folder, "trunk()");
+		shown.settle();
+		assert!(shown.beside().is_none());
+	}
+
 	#[test]
 	fn new_change_test_words_of_terminal_that_were_never_on_screen_are_not_written_over() {
 		let sandbox = Sandbox::new();
@@ -745,5 +965,82 @@ mod tests {
 		shown.until("gone", |_| (sandbox.drafted(&folder, &change) == Default::default()).then_some(()));
 		assert_eq!(sandbox.described(&folder, "@-"), "one\n");
 		drop(session);
+	}
+
+	#[test]
+	fn describe_test_version_of_a_divergent_change_has_a_text_of_its_own() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_divergent(&folder);
+		sandbox.jj(&folder, &["new", "trunk()"]);
+		let (here, there) = ("description(glob:\"here*\")", "description(substring:there)");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, here);
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		shown.cx.simulate_input(" and more");
+		shown.show_change(&sandbox, &folder, there);
+		shown.until("none", |shown| shown.beside().is_none().then_some(()));
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		shown.click("cancel describe", Modifiers::none());
+		shown.show_change(&sandbox, &folder, here);
+		shown.until("the text", |shown| {
+			let area = shown.beside()?;
+			let typed = area.read_with(shown.cx, |area, cx| area.editor.read(cx).typed(cx));
+			(typed.0 == "here and more").then_some(())
+		});
+	}
+
+	#[test]
+	fn take_in_test_key_while_the_change_is_read_anew_is_not_lost() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		sandbox.jj(&folder, &["edit", "@--"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		let two = sandbox.jj_change(&folder, "description(substring:two)");
+		shown.show_change(&sandbox, &folder, "description(substring:two)");
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		let before = sandbox.jj_id(&folder, "description(substring:two)");
+		// the save takes this into the change below, which writes this one anew
+		fs::write(folder.join("edit"), "1").expect("a file");
+		shown.main.update(shown.cx, |main, cx| main.session().expect("open").update(cx, Session::refresh));
+		let began = Instant::now();
+		let mut typed = String::from("two");
+		while shown.beside().expect("the fields").read_with(shown.cx, |area, _| area.commit == before) {
+			assert!(began.elapsed() < Duration::from_secs(60), "never read anew");
+			shown.cx.simulate_input("x");
+			typed.push('x');
+			thread::sleep(Duration::from_millis(2));
+		}
+		shown.cx.simulate_input("!");
+		let area = shown.beside().expect("the fields");
+		assert_eq!(area.read_with(shown.cx, |area, cx| area.editor.read(cx).typed(cx)).0, typed + "!");
+		assert_eq!(area.read_with(shown.cx, |area, _| area.change.clone()), two);
+	}
+
+	#[test]
+	fn settle_area_test_change_that_was_pushed_since_cannot_be_described_anymore() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.in_history();
+		shown.show_change(&sandbox, &folder, "@-");
+		shown.click("details Describe", Modifiers::none());
+		shown.until("fields", |shown| shown.beside().map(drop));
+		sandbox.jj(&folder, &["bookmark", "move", "main", "--to=@-"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=main"]);
+		shown.settle();
+		shown.until("gone", |shown| shown.beside().is_none().then_some(()));
 	}
 }

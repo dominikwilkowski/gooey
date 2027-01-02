@@ -4,6 +4,7 @@ use {
 		avatars::Avatars,
 		changeset::Changeset,
 		commit_menu::CommitMenu,
+		describe_area::DescribeWanted,
 		dragged::Dragged,
 		graph_cell::{GraphCell, Node},
 		open_menu::{DropdownMenu, OpenMenu},
@@ -508,7 +509,7 @@ pub struct History {
 	/// whether the history is on screen, because nothing is read for a list that nobody looks at
 	visible: bool,
 	reading: Option<Task<()>>,
-	_subscriptions: [Subscription; 4],
+	_subscriptions: [Subscription; 5],
 }
 
 impl History {
@@ -519,6 +520,7 @@ impl History {
 	pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
 		let tool = session.read(cx).repository.tool();
 		let words = cx.new(|cx| InputState::new(window, cx).placeholder(Self::placeholder(Kind::Message, tool)));
+		let focus = cx.focus_handle();
 		Self {
 			_subscriptions: [
 				cx.subscribe(&session, |this, _, _: &Refreshed, cx| {
@@ -526,11 +528,15 @@ impl History {
 						this.catch_up(cx);
 					}
 				}),
+				cx.subscribe_in(&session, window, |this, _, DescribeWanted(hash): &DescribeWanted, window, cx| {
+					this.show_commit(hash, window, cx);
+					this.changeset.update(cx, |changeset, cx| changeset.describe(hash.clone(), cx));
+				}),
 				cx.subscribe(&words, Self::typed),
 				cx.observe_global::<Avatars>(|_, cx| cx.notify()),
 				cx.observe(&session.read(cx).signatures.clone(), |_, _, cx| cx.notify()),
 			],
-			changeset: cx.new(|_| Changeset::new(session.clone())),
+			changeset: cx.new(|_| Changeset::of_history(session.clone(), focus.clone())),
 			session,
 			scope: Scope::Everything,
 			is_similar: false,
@@ -547,10 +553,15 @@ impl History {
 			scroll: UniformListScrollHandle::new(),
 			in_sight: 0..0,
 			split: cx.new(|_| ResizableState::default()),
-			focus: cx.focus_handle(),
+			focus,
 			visible: false,
 			reading: None,
 		}
+	}
+
+	/// whether the cursor is in a description, where an undo means what was typed
+	pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
+		self.changeset.read(cx).is_typing(window, cx)
 	}
 
 	/// a badge in the field says what any other kind looks for
@@ -758,7 +769,14 @@ impl History {
 				self.lanes = lanes;
 				// the newest commit shows until another one is chosen, and again where the list
 				// no longer holds the chosen one, as after an amend or in the history of a file
-				if skip == 0 && self.selected_row().is_none() {
+				if skip == 0
+					&& let Some(row) = self.selected_row()
+				{
+					// a push or a fetch can have locked the change, or given it another version, with the same hash
+					if self.commits[row].commit.revision.is_some() {
+						self.show_selected(cx);
+					}
+				} else if skip == 0 {
 					self.selected = None;
 					let mut commits = self.commits.iter();
 					let same = change.and_then(|change| commits.position(|listed| listed.commit.change() == Some(&change)));
@@ -865,7 +883,8 @@ impl History {
 		let selected = self.selected.clone();
 		let badges = selected.as_deref().map(|commit| self.badges.at(commit));
 		let badges = badges.unwrap_or_default().to_vec();
-		self.changeset.update(cx, |changeset, cx| changeset.show(selected, badges, cx));
+		let revision = self.selected_row().and_then(|row| self.commits[row].commit.revision.clone());
+		self.changeset.update(cx, |changeset, cx| changeset.show_revision(selected, revision, badges, cx));
 	}
 
 	fn commit_row(&self, listed: &Listed, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1189,7 +1208,7 @@ mod tests {
 			command::{Effect, Invocation},
 			git::Allowed,
 			sandbox::{Random, Sandbox},
-			ui::signatures::Signatures,
+			ui::{describe_area::DescribeArea, signatures::Signatures},
 			vcs::{ChangeId, Commit, Failure, Head, Search, Tool},
 		},
 		gpui::{
@@ -1210,6 +1229,10 @@ mod tests {
 	};
 
 	impl History {
+		pub fn describe_area(&self, cx: &App) -> Option<Entity<DescribeArea>> {
+			self.changeset.read(cx).describe_area()
+		}
+
 		pub fn search_committers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 			self.search_by(Kind::Committer, window, cx);
 		}

@@ -77,7 +77,8 @@ impl Repository {
 		&self.git
 	}
 
-	/// the description of a change that jj doesn't have yet
+	/// the description of a change that jj doesn't have yet, by all of its letters, or of one version by its hash where
+	/// the change has several
 	pub fn draft(&self, change: &str) -> DraftFile {
 		DraftFile::new(self.git.git_directory(), &format!("draft-{change}"))
 	}

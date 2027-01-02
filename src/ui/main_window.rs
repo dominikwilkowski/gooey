@@ -1494,7 +1494,9 @@ impl MainWindow {
 			return;
 		}
 		let open = self.ready();
-		let is_typing = open.is_some_and(|open| open.working_copy.read(cx).is_typing(window, cx));
+		let is_typing = open.is_some_and(|open| {
+			open.working_copy.read(cx).is_typing(window, cx) || open.history.read(cx).is_typing(window, cx)
+		});
 		let undoable = self.undoable(cx).filter(|_| !is_typing);
 		let in_menu = (format!("Undo {}", undoable.unwrap_or_default()), self.tool(cx));
 		if self.in_menu.as_ref() != Some(&in_menu) {
@@ -4840,6 +4842,10 @@ mod tests {
 				Loaded::Failed(Failure::NamesPrograms(asked)) => Some(asked.clone()),
 				_ => None,
 			}
+		}
+
+		pub fn history(&self, _: &App) -> Entity<History> {
+			self.ready().expect("open").history.clone()
 		}
 
 		fn commit_area(&self, cx: &App) -> Entity<CommitArea> {

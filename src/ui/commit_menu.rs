@@ -1,7 +1,7 @@
 use {
 	super::{
-		branch_menu::BranchMenu, history::When, off::Off, question::Question, remote_questions::RemoteTask,
-		session::Session, worktree_sheet::WorktreeSheet,
+		branch_menu::BranchMenu, describe_area::DescribeWanted, history::When, off::Off, question::Question,
+		remote_questions::RemoteTask, session::Session, worktree_sheet::WorktreeSheet,
 	},
 	crate::{
 		git::Action,
@@ -25,6 +25,7 @@ pub enum CommitMenu {
 	New,
 	/// goes on with a change that is there, which only jj does
 	Edit,
+	Describe,
 	CheckOut,
 	Reset,
 	Revert,
@@ -40,6 +41,8 @@ pub enum Chosen {
 	Act(vcs::Action),
 	/// nothing changes before the dialog was answered
 	Ask(Box<Question>),
+	/// the description of this change stands in fields from then on
+	Describe(String),
 	/// asks before some branches of mine go
 	Delete(Vec<OsString>),
 	/// asks for a worktree that has to do with a branch
@@ -56,6 +59,9 @@ impl Chosen {
 			Self::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
 			Self::Act(action) => Session::begin(session, action, window, cx),
 			Self::Ask(question) => Session::ask(session, *question, window, cx),
+			Self::Describe(commit) => {
+				session.update(cx, |_, cx| cx.emit(DescribeWanted(commit))).ok();
+			}
 			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
 			Self::Worktree(branch) => WorktreeSheet::ask(session, branch, window, cx),
 			Self::AboutRemote(task, name) => Session::ask_about_remote(session, task, name, window, cx),
@@ -72,7 +78,8 @@ impl CommitMenu {
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
 	];
-	const OF_JJ: [&'static [Self]; 2] = [&[Self::CopyChange, Self::CopyHash, Self::CopyInfo], &[Self::New, Self::Edit]];
+	const OF_JJ: [&'static [Self]; 2] =
+		[&[Self::CopyChange, Self::CopyHash, Self::CopyInfo], &[Self::New, Self::Edit, Self::Describe]];
 
 	fn groups(tool: Tool) -> &'static [&'static [Self]] {
 		match tool {
@@ -84,16 +91,18 @@ impl CommitMenu {
 	/// an entry that asks something first ends in three dots, as on a mac, and `head` is what is checked out
 	fn label(self, commit: &Commit, head: &str) -> String {
 		let named = |words: &str| format!("{words} \u{201c}{}\u{201d}", Commit::short(&commit.hash));
+		let of_change = |words: &str| {
+			let change = commit.revision.as_ref().map(|revision| revision.change.short().to_string());
+			format!("{words} \u{201c}{}\u{201d}", change.unwrap_or_default())
+		};
 		match self {
 			Self::CopyChange => String::from("Copy Change ID"),
 			Self::CopyHash if commit.revision.is_some() => String::from("Copy Commit ID"),
 			Self::CopyHash => String::from("Copy Commit Hash"),
 			Self::CopyInfo => String::from("Copy Commit Details"),
 			Self::New => String::from("New Change on Top"),
-			Self::Edit => {
-				let change = commit.revision.as_ref().map(|revision| revision.change.short().to_string());
-				format!("Edit \u{201c}{}\u{201d}", change.unwrap_or_default())
-			}
+			Self::Edit => of_change("Edit"),
+			Self::Describe => format!("{}\u{2026}", of_change("Describe")),
 			Self::CheckOut => named("Check Out"),
 			Self::Reset => format!("{}\u{2026}", named(&format!("Reset {} to", BranchMenu::shortened(head)))),
 			Self::Revert => format!("{}\u{2026}", named("Revert")),
@@ -111,6 +120,7 @@ impl CommitMenu {
 			Self::CopyInfo => Chosen::Copy(Self::info(commit, zone)),
 			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
 			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
+			Self::Describe => Chosen::Describe(commit.hash.clone()),
 			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash)).into()),
 			Self::Reset => Chosen::Ask(Box::new(Question::reset(&commit.hash))),
 			Self::Revert => Chosen::Ask(Box::new(Question::revert(&commit.hash))),
@@ -138,6 +148,7 @@ impl CommitMenu {
 		match self {
 			Self::Reset => moves_head,
 			Self::Edit => is_immutable() || is_head(),
+			Self::Describe => is_immutable(),
 			_ => false,
 		}
 	}
@@ -170,7 +181,7 @@ impl CommitMenu {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in group.iter().filter(|entry| !is_root || **entry != Self::Edit) {
+			for entry in group.iter().filter(|entry| !is_root || !matches!(entry, Self::Edit | Self::Describe)) {
 				let (commit, session) = (commit.clone(), session.clone());
 				let is_off = entry.is_off(&commit, checked_out, moves_head);
 				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(is_off);
@@ -246,7 +257,11 @@ mod tests {
 		let entries = CommitMenu::groups(Tool::Jj).concat();
 		let labels = entries.iter().map(|entry| entry.label(&commit, "")).collect::<Vec<_>>();
 		let edit = "Edit \u{201c}kkkkkkkk/1\u{201d}";
-		assert_eq!(labels, ["Copy Change ID", "Copy Commit ID", "Copy Commit Details", "New Change on Top", edit]);
+		let describe = "Describe \u{201c}kkkkkkkk/1\u{201d}\u{2026}";
+		assert_eq!(
+			labels,
+			["Copy Change ID", "Copy Commit ID", "Copy Commit Details", "New Change on Top", edit, describe]
+		);
 		let (copies, actions) = entries.split_at(3);
 		let version = || Target::Commit(commit.hash.clone());
 		for (entry, expected) in actions.iter().zip([jj::Action::New(version()), jj::Action::Edit(version())]) {

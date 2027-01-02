@@ -1,15 +1,17 @@
 use {
 	super::{
-		Gooey,
+		FocusCommit, Gooey,
 		avatars::Avatars,
 		browser::{BlameWindow, Browser, FileHistoryWanted},
 		changed_image::{ChangedImage, ImageChange},
 		copied::{Copied, CopiedHash},
+		describe_area::{DescribeArea, Ended},
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::DiffRow,
 		file_row::FileRow,
 		history::{Badge, BadgeKind, When},
 		hosted_signature::HostedSignatures,
+		message_editor::MessageEditor,
 		message_images::MessageImages,
 		message_view::MessageView,
 		off::Off,
@@ -26,13 +28,16 @@ use {
 	crate::{
 		git::StashedFile,
 		jj,
-		vcs::{Body, Change, ChangeId, Commit, Details, Failure, FileDiff, LineKind, Person, Tool},
+		vcs::{
+			self, Body, Change, ChangeId, Commit, Details, DraftFile, Failure, FileDiff, Immutable, LineKind, Person,
+			Revision, Tool,
+		},
 	},
 	gpui::{
-		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FontWeight, HitboxBehavior, Hsla,
-		IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-		Styled, Task, TextLayout, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
-		size,
+		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HitboxBehavior,
+		Hsla, IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+		SharedString, Styled, Subscription, Task, TextLayout, Window, canvas, div, linear_color_stop, linear_gradient,
+		point, prelude::*, px, relative, size,
 	},
 	gpui_base::{SelectableText, TextSelectionHandle},
 	gpui_component::{
@@ -171,6 +176,10 @@ impl Value {
 struct Content {
 	/// only jj has it
 	change: Option<ChangeId>,
+	/// what its description is written from, where jj lets me write one
+	describes: Option<Details>,
+	/// whether the disk has a text for it that jj doesn't have
+	has_draft: bool,
 	author: OsString,
 	fields: Vec<(&'static str, Value)>,
 	message: SharedString,
@@ -183,6 +192,8 @@ impl Content {
 	fn of(details: &Details, files: &[FileDiff], zone: &TimeZone) -> Self {
 		Self {
 			change: details.revision.as_ref().map(|revision| revision.change.clone()),
+			describes: details.revision.as_ref().filter(|revision| revision.immutable.is_none()).map(|_| details.clone()),
+			has_draft: false,
 			author: details.author.email.clone(),
 			fields: Self::fields(details, zone),
 			// the line feeds that end a message would only be an empty line below it
@@ -191,6 +202,13 @@ impl Content {
 			summary: SharedString::from(Self::summary(files)),
 			is_merge: details.parents.len() > 1,
 		}
+	}
+
+	/// where a description waits that jj doesn't have yet
+	fn draft(&self, repository: &vcs::Repository) -> Option<DraftFile> {
+		let details = self.describes.as_ref()?;
+		let target = details.revision.as_ref()?.change.target(&details.hash);
+		Some(repository.jj()?.draft(DescribeArea::name(&target)))
 	}
 
 	/// who made the commit, when, and under which hashes
@@ -259,6 +277,8 @@ impl Content {
 /// the commit that is shown, with everything that belongs to that one choice
 struct Shown {
 	commit: String,
+	/// what the list knew of the change, which can come to be locked or to have other versions with the same hash
+	revision: Option<Box<Revision>>,
 	/// the branches and tags that stand at the commit
 	badges: Vec<Badge>,
 	content: Loaded<Content>,
@@ -443,6 +463,12 @@ pub struct Changeset {
 	of_stashes: bool,
 	/// all files of the commit, while they show in the place of what it changed
 	tree: Option<Entity<Browser>>,
+	/// the description of the change in fields, for as long as i write it
+	area: Option<(Entity<DescribeArea>, Subscription)>,
+	/// the commit that is to get such fields as soon as it shows
+	to_describe: Option<String>,
+	/// where the keyboard goes once those fields are gone, which are only there beside a list
+	afterwards: Option<FocusHandle>,
 }
 
 impl Changeset {
@@ -464,7 +490,12 @@ impl Changeset {
 	}
 
 	pub fn new(session: Entity<Session>) -> Self {
-		Self { session, shown: None, of_stashes: false, tree: None }
+		Self { session, shown: None, of_stashes: false, tree: None, area: None, to_describe: None, afterwards: None }
+	}
+
+	/// the one beside a list that the keyboard goes back to
+	pub fn of_history(session: Entity<Session>, list: FocusHandle) -> Self {
+		Self { afterwards: Some(list), ..Self::new(session) }
 	}
 
 	pub fn of_stashes(session: Entity<Session>) -> Self {
@@ -475,13 +506,32 @@ impl Changeset {
 	/// a commit never changes, so the one that is shown already is only given the names that stand at it now,
 	/// unless it could not be read, which a second click tries again
 	pub fn show(&mut self, commit: Option<String>, badges: Vec<Badge>, cx: &mut Context<Self>) {
+		self.show_revision(commit, None, badges, cx);
+	}
+
+	/// the same with what the list knows of the change
+	pub fn show_revision(
+		&mut self,
+		commit: Option<String>,
+		revision: Option<Box<Revision>>,
+		badges: Vec<Badge>,
+		cx: &mut Context<Self>,
+	) {
 		cx.notify();
+		let change = revision.as_ref().map(|revision| &revision.change.letters[..]);
+		let is_same = self.shown.as_ref().is_some_and(|shown| Some(&shown.commit) == commit.as_ref());
+		// the fields of the same change stay while it is read anew, so that no key gets lost
+		if self.area.as_ref().is_some_and(|(area, _)| !is_same && Some(area.read(cx).change()) != change) {
+			self.area = None;
+		}
 		let Some(commit) = commit else {
 			self.shown = None;
 			return;
 		};
 		if let Some(shown) = &mut self.shown
 			&& shown.commit == commit
+			// a list that doesn't hold the change knows nothing new of it
+			&& shown.revision.as_deref().zip(revision.as_deref()).is_none_or(|(was, is)| Self::standing(was) == Self::standing(is))
 			&& !matches!(shown.content, Loaded::Failed(_))
 		{
 			shown.badges = badges;
@@ -506,6 +556,10 @@ impl Changeset {
 					files.extend(repository.changes_of(OsStr::new(beside), &[]).await?);
 				}
 				let mut content = Content::of(&details, &files, &TimeZone::system());
+				let kept = content.draft(&repository).map(|draft| draft.read());
+				content.has_draft = kept.is_some_and(|kept| {
+					kept != Default::default() && kept != MessageEditor::fields(&String::from_utf8_lossy(&details.message))
+				});
 				for file in &mut content.files[tracked..] {
 					file.beside = beside.cloned();
 				}
@@ -529,6 +583,7 @@ impl Changeset {
 		});
 		self.shown = Some(Shown {
 			commit,
+			revision,
 			badges,
 			content: Loaded::Loading,
 			images,
@@ -556,6 +611,67 @@ impl Changeset {
 		});
 	}
 
+	/// lets the description of a commit be written as soon as it shows
+	pub fn describe(&mut self, commit: String, cx: &mut Context<Self>) {
+		self.tree = None;
+		self.to_describe = Some(commit);
+		cx.notify();
+	}
+
+	pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
+		self.area.as_ref().is_some_and(|(area, _)| area.read(cx).has_focus(window, cx))
+	}
+
+	/// has fields for the description of the change on screen where they were asked for, or where a text from before
+	/// waits for them
+	fn settle_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		// the fields of a change that is read anew stay until that is done
+		let Some((commit, content)) = self.shown.as_ref().and_then(|shown| Some((&shown.commit, shown.content.ready()?)))
+		else {
+			return;
+		};
+		let is_wanted = self.to_describe.take_if(|wanted| wanted == commit).is_some();
+		let session = self.session.read(cx);
+		let Some((details, change)) = content.describes.as_ref().zip(content.change.as_ref()) else {
+			self.area = None;
+			return;
+		};
+		// the current one has its fields in the working copy
+		let target = change.target(commit);
+		if session.is_current(&target) {
+			self.area = None;
+			if is_wanted {
+				window.dispatch_action(Box::new(FocusCommit), cx);
+			}
+			return;
+		}
+		if let Some((area, _)) = self.area.as_ref().filter(|(area, _)| area.read(cx).is_for(&target, commit)) {
+			area.update(cx, |area, cx| area.take_in(details, window, cx));
+		} else {
+			let draft = content.draft(&session.repository);
+			let waits = draft.is_some_and(|draft| DescribeArea::has_text(&draft, content.has_draft, cx));
+			// only beside a list, where there is a place for the keyboard to go back to
+			let list = self.afterwards.clone().filter(|_| is_wanted || waits);
+			let area = list.and_then(|list| DescribeArea::new(&self.session, details, false, list, window, cx));
+			self.area = area.map(|area| {
+				let ended = cx.subscribe_in(&area, window, |this, area, _: &Ended, window, cx| {
+					area.update(cx, |area, cx| area.leave(window, cx));
+					this.area = None;
+					cx.notify();
+				});
+				(area, ended)
+			});
+		}
+		if let Some((area, _)) = self.area.as_ref().filter(|_| is_wanted) {
+			area.update(cx, |area, cx| area.focus(window, cx));
+		}
+	}
+
+	/// what can be another for a commit that is still the same
+	fn standing(revision: &Revision) -> (Option<Immutable>, Option<usize>) {
+		(revision.immutable, revision.change.offset)
+	}
+
 	/// shows what the commit changed again, where all of its files show
 	pub fn show_changes(&mut self, cx: &mut Context<Self>) {
 		self.tree = None;
@@ -578,6 +694,8 @@ impl Changeset {
 
 	/// lets go of the images, because the changes are not drawn from now on
 	pub fn leave_sight(&mut self, cx: &mut Context<Self>) {
+		// what was typed is kept, and the change can get another description before i am back
+		self.area = None;
 		self.read_images(&BTreeSet::new(), cx);
 	}
 
@@ -1158,7 +1276,8 @@ impl Changeset {
 }
 
 impl Render for Changeset {
-	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		self.settle_area(window, cx);
 		let tool = self.session.read(cx).repository.tool();
 		let word = match tool {
 			Tool::Git => "commit",
@@ -1179,6 +1298,13 @@ impl Render for Changeset {
 			Some(button.on_click(move |_, window, cx| {
 				Session::begin(&session, jj::Action::New(target.clone()), window, cx);
 			}))
+		});
+		let describe = self.shown.as_ref().and_then(|shown| {
+			self.afterwards.as_ref().and(content?.change.as_ref())?;
+			let (commit, is_off) = (shown.commit.clone(), content?.describes.is_none() || self.area.is_some());
+			let button = Button::new("describe-change").debug_selector(|| String::from("details Describe"));
+			let button = button.label("Describe").small().off(is_off);
+			Some(button.on_click(cx.listener(move |this, _, _, cx| this.describe(commit.clone(), cx))))
 		});
 		let shown = self.shown.as_ref().filter(|_| content.is_some());
 		let signatures = self.session.read(cx).signatures.clone();
@@ -1213,6 +1339,7 @@ impl Render for Changeset {
 			)
 			.child(div().flex_1())
 			.children(new)
+			.children(describe)
 			// the message with its images is out of sight while the files show
 			.children(self.tree.is_none().then(|| shown.images.clone()))
 			// a stash is spread over several commits, and none of them has all of its files
@@ -1222,7 +1349,9 @@ impl Render for Changeset {
 			return pane.child(div().flex_1().min_h_0().child(tree.clone()));
 		}
 		match &shown.content {
-			Loaded::Loading => pane.child(message(format!("Loading the {word}\u{2026}"), theme.muted_foreground)),
+			Loaded::Loading => pane
+				.children(self.area.as_ref().map(|(area, _)| area.clone()))
+				.child(message(format!("Loading the {word}\u{2026}"), theme.muted_foreground)),
 			// nothing was changed by reading, so the words for a change that was stopped would be wrong
 			Loaded::Failed(Failure::Stopped) => {
 				pane.child(message(format!("Stopped. Click the {word} again to load it."), theme.muted_foreground))
@@ -1252,8 +1381,13 @@ impl Render for Changeset {
 							.child(Self::fields(shown, content, signature, hosted, cx))
 							.children(avatar),
 					)
-					.child(Self::message(shown, content, cx))
-					.when(shown.is_long, |details| details.child(h_flex().flex_none().px_3().py_2().child(all)))
+					.map(|details| match &self.area {
+						Some((area, _)) => details.child(area.clone()),
+						None => details.child(Self::message(shown, content, cx)),
+					})
+					.when(shown.is_long && self.area.is_none(), |details| {
+						details.child(h_flex().flex_none().px_3().py_2().child(all))
+					})
 					.map(|details| match content.files.is_empty() {
 						true => details.child(Self::no_files(self.nothing(content), cx)),
 						false => details.child(Self::summary(shown, content, cx)).child(Self::files(shown, cx)),
@@ -1277,7 +1411,10 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation},
 			sandbox::Sandbox,
-			ui::{diff_row::DiffRow, history::History, image_heading::ImageHeading, session::Session, stashes::Stashes},
+			ui::{
+				describe_area::DescribeArea, diff_row::DiffRow, history::History, image_heading::ImageHeading,
+				session::Session, stashes::Stashes,
+			},
 			vcs::{Body, Change, ChangeId, Details, FileDiff, Parent, Person, Revision},
 		},
 		gpui::{
@@ -1301,6 +1438,10 @@ mod tests {
 	};
 
 	impl Changeset {
+		pub fn describe_area(&self) -> Option<Entity<DescribeArea>> {
+			self.area.as_ref().map(|(area, _)| area.clone())
+		}
+
 		pub fn commit_of_tree(&self, cx: &App) -> Option<String> {
 			let tree = self.tree.as_ref()?;
 			tree.read(cx).commit().map(String::from)

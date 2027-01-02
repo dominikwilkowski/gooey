@@ -896,15 +896,19 @@ impl Session {
 		let jj::Action::New(target) = action else {
 			return None;
 		};
+		self.describing.as_ref().filter(|_| self.is_current(target))?.upgrade()
+	}
+
+	/// whether this is the change of jj that the files on the disk belong to
+	pub fn is_current(&self, target: &Target) -> bool {
 		let Some(Head::Change { commit, change, .. }) = self.status.ready().map(|status| &status.head) else {
-			return None;
+			return false;
 		};
-		let is_current = match target {
+		match target {
 			Target::Current => true,
 			Target::Change(letters) => letters == change,
 			Target::Commit(hash) => hash == commit,
-		};
-		self.describing.as_ref().filter(|_| is_current)?.upgrade()
+		}
 	}
 
 	/// what a yes in a dialog does once nothing is left to ask
