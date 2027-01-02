@@ -106,6 +106,9 @@ impl DraggedStash {
 
 impl Render for DraggedStash {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		if !DropPlace::is_drag_of(window, cx) {
+			return div();
+		}
 		let over = DropPlace::take_over(cx).filter(|over| over.target == Target::WorkingCopy);
 		DropPlace::light(over, window, cx);
 		let icon = match self.file {

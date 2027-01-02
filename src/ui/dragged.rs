@@ -10,8 +10,9 @@ use {
 	},
 	crate::vcs::Commit,
 	gpui::{
-		App, Bounds, Context, Div, DragMoveEvent, FontWeight, Global, IntoElement, Modifiers, ParentElement, Pixels, Point,
-		Render, SharedString, Styled, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, white,
+		AnyWindowHandle, App, Bounds, Context, Div, DragMoveEvent, FontWeight, Global, IntoElement, Modifiers,
+		ParentElement, Pixels, Point, Render, SharedString, Styled, WeakEntity, Window, canvas, div, point, prelude::*, px,
+		rgb, white,
 	},
 	gpui_component::{ActiveTheme, Icon, Sizable, h_flex, v_flex},
 	gpui_kit_assets::IconName,
@@ -106,6 +107,8 @@ pub struct DropPlace {
 /// what is known while something is dragged
 #[derive(Default)]
 struct Drag {
+	/// the one that it began in
+	window: Option<AnyWindowHandle>,
 	/// the place that the pointer is over, found out anew for each picture right before what is dragged is drawn, so
 	/// that the words on it are never those of the place before
 	over: Option<Rc<DropPlace>>,
@@ -127,7 +130,14 @@ impl DropPlace {
 	/// something was just taken hold of, and nothing is left of what was dragged before
 	pub fn begin(window: &Window, cx: &mut App) {
 		let keys = window.modifiers();
-		cx.set_global(Drag { keys, moved_with: keys, ..Drag::default() });
+		cx.set_global(Drag { window: Some(window.window_handle()), keys, moved_with: keys, ..Drag::default() });
+	}
+
+	/// whether something is dragged in this window
+	/// gpui draws it in every window that is drawn meanwhile, and one that knows nothing of the place under the pointer
+	/// would take its light away again and again
+	pub fn is_drag_of(window: &Window, cx: &App) -> bool {
+		cx.try_global::<Drag>().is_some_and(|drag| drag.window == Some(window.window_handle()))
 	}
 
 	/// a key went down or up, or can have while another app was in front
@@ -217,7 +227,7 @@ impl DropPlace {
 				if !cx.has_active_drag() {
 					// the library drags the line beside the sidebar in its own way, and no place may turn blue again then
 					cx.default_global::<Drag>().lit = None;
-				} else if shown.contains(&window.mouse_position()) {
+				} else if Self::is_drag_of(window, cx) && shown.contains(&window.mouse_position()) {
 					cx.default_global::<Drag>().over = Some(this);
 				}
 			},
@@ -385,6 +395,9 @@ impl Held {
 
 impl Render for Held {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		if !DropPlace::is_drag_of(window, cx) {
+			return div();
+		}
 		let (icon, name) = match &self.dragged {
 			Dragged::InJj(carried) => {
 				let label = self.words_in_jj(&carried.clone(), window, cx);
@@ -413,7 +426,7 @@ impl Render for Held {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Dragged, Target},
+		super::{Drag, Dragged, DropPlace, Target},
 		crate::{
 			git::Action,
 			sandbox::Sandbox,
@@ -423,8 +436,15 @@ mod tests {
 			},
 			vcs::{Commit, References, Waiting},
 		},
+		gpui::App,
 		std::ffi::{OsStr, OsString},
 	};
+
+	impl DropPlace {
+		pub fn is_any_lit(cx: &App) -> bool {
+			cx.try_global::<Drag>().is_some_and(|drag| drag.lit.is_some())
+		}
+	}
 
 	impl Target {
 		fn local(name: &str, marks: Vec<Mark>) -> BranchRow {

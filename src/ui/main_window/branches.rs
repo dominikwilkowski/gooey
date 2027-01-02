@@ -578,7 +578,7 @@ pub(super) mod tests {
 			settings::SettingsFile,
 			ui::{
 				Commit, CreateNewTag, Gooey, Merge, OpenInTerminal, Push, QuickMerge, QuickPush, QuickRebase, Rebase,
-				dragged::{EdgeScroll, Target},
+				dragged::{DropPlace, EdgeScroll, Target},
 				remote_questions::RemoteTask,
 				screen::Screen,
 				session::{Activity, Loaded, Refreshed, Renamed, Session},
@@ -591,7 +591,7 @@ pub(super) mod tests {
 			vcs::{self, Failure, Place},
 		},
 		gpui::{
-			App, AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+			App, AppContext, Empty, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
 			MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, WeakEntity, Window, bounds, point, px, size,
 		},
 		gpui_component::{Root, WindowExt},
@@ -2432,6 +2432,22 @@ pub(super) mod tests {
 		});
 		shown.cx.run_until_parked();
 		assert_eq!(held(&mut shown), ["held other"]);
+	}
+
+	#[test]
+	fn drop_test_place_stays_lit_while_another_window_is_drawn_that_has_no_such_place() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_other_branch("windows");
+		let mut app = TestAppContext::single();
+		let beside = app.add_window(|_, _| Empty);
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		shown.carry("Branches other", "Branches main", Modifiers::none());
+		assert!(shown.cx.update(|_, cx| DropPlace::is_any_lit(cx)));
+		beside.update(shown.cx, |_, window, _| window.refresh()).expect("still open");
+		shown.cx.run_until_parked();
+		assert!(shown.cx.update(|_, cx| DropPlace::is_any_lit(cx)));
+		shown.drop("Branches main", Modifiers::none());
+		assert!(shown.asks());
 	}
 
 	#[test]
