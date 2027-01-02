@@ -2,17 +2,16 @@ use {
 	super::{
 		changeset::Changeset,
 		copied::CopiedHash,
+		describe_area::DescribeArea,
 		history::{Badge, BadgeKind},
-		message_images::MessageImages,
-		message_view::MessageView,
 		session::{Loaded, Refreshed, Session},
 	},
-	crate::vcs::{Branch, ChangeId, Details, Head, References},
+	crate::vcs::{Branch, ChangeId, Details, Failure, Head, References},
 	gpui::{
-		AppContext, Context, Div, Entity, IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled,
-		Subscription, Task, Window, div, prelude::*, px,
+		App, AppContext, Context, Div, Entity, FocusHandle, IntoElement, ParentElement, Pixels, Render, SharedString,
+		Styled, Subscription, Task, Window, div, prelude::*, px,
 	},
-	gpui_component::{ActiveTheme, h_flex, scroll::ScrollableElement},
+	gpui_component::{ActiveTheme, h_flex, v_flex},
 	std::ffi::OsStr,
 };
 
@@ -23,31 +22,32 @@ pub struct CurrentChange {
 	details: Loaded<Box<Details>>,
 	/// the state of the repository that they were read in, or are being read in
 	operation: Option<String>,
-	images: Entity<MessageImages>,
-	scroll: ScrollHandle,
+	/// its description, in fields that go with it once another change takes its place
+	area: Option<Entity<DescribeArea>>,
+	/// where the keyboard goes when it was in those
+	afterwards: FocusHandle,
 	_reading: Option<Task<()>>,
 	_refreshed: Subscription,
 }
 
 impl CurrentChange {
-	pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
-		let refreshed = cx.subscribe(&session, |this, _, _: &Refreshed, cx| this.read(cx));
-		let repository = session.read(cx).repository.clone();
+	pub fn new(session: Entity<Session>, afterwards: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+		let refreshed = cx.subscribe_in(&session, window, |this, _, _: &Refreshed, window, cx| this.read(window, cx));
 		let mut current = Self {
 			session,
 			details: Loaded::Loading,
 			operation: None,
-			images: cx.new(|_| MessageImages::new(repository)),
-			scroll: ScrollHandle::new(),
+			area: None,
+			afterwards,
 			_reading: None,
 			_refreshed: refreshed,
 		};
-		current.read(cx);
+		current.read(window, cx);
 		current
 	}
 
 	/// reads what the change says and what it stands on, where that can be something else than before
-	fn read(&mut self, cx: &mut Context<Self>) {
+	fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);
 		let Some(Head::Change { commit, .. }) = session.status.ready().map(|status| &status.head) else {
 			return;
@@ -57,20 +57,42 @@ impl CurrentChange {
 		}
 		self.operation.clone_from(&session.operation);
 		let (repository, commit) = (session.repository.clone(), commit.clone());
-		self._reading = Some(cx.spawn(async move |this, cx| {
+		self._reading = Some(cx.spawn_in(window, async move |this, cx| {
 			let read = cx.background_spawn(async move { repository.details(OsStr::new(&commit)).await });
 			let details = read.await.map(Box::new);
-			this
-				.update(cx, |this, cx| {
-					// it is asked for again with the next refresh
-					if details.is_err() {
-						this.operation = None;
-					}
-					this.details = details.into();
-					cx.notify();
-				})
-				.ok();
+			this.update_in(cx, |this, window, cx| this.take_in(details, window, cx)).ok();
 		}));
+	}
+
+	fn take_in(&mut self, details: Result<Box<Details>, Failure>, window: &mut Window, cx: &mut Context<Self>) {
+		match &details {
+			// it is asked for again with the next refresh
+			Err(_) => self.operation = None,
+			Ok(details) => {
+				let change = details.revision.as_ref().map(|revision| &revision.change.letters);
+				match self.area.as_ref().filter(|area| Some(area.read(cx).change()) == change.map(String::as_str)) {
+					Some(area) => area.update(cx, |area, cx| area.take_in(details, window, cx)),
+					None => {
+						if let Some(area) = &self.area {
+							area.update(cx, |area, cx| area.leave(window, cx));
+						}
+						self.area = DescribeArea::new(&self.session, details, self.afterwards.clone(), window, cx);
+						let area = self.area.as_ref().map(Entity::downgrade);
+						self.session.update(cx, |session, _| session.describing = area);
+					}
+				}
+			}
+		}
+		self.details = details.into();
+		cx.notify();
+	}
+
+	pub fn area(&self) -> Option<&Entity<DescribeArea>> {
+		self.area.as_ref()
+	}
+
+	pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+		self.area.as_ref().is_some_and(|area| area.read(cx).has_focus(window, cx))
 	}
 
 	/// the bookmark that the change stands at or after, and how many changes after it, which is the closest one
@@ -147,32 +169,18 @@ impl CurrentChange {
 }
 
 impl Render for CurrentChange {
-	/// its description, which can be as long as a message of a commit
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let theme = cx.theme();
-		let quiet = |words: String| div().text_color(theme.muted_foreground).child(words).into_any_element();
 		let words = match &self.details {
-			Loaded::Loading => quiet(String::from("Loading the description\u{2026}")),
-			Loaded::Failed(error) => div().text_color(theme.danger).child(error.to_string()).into_any_element(),
-			Loaded::Ready(details) => match String::from_utf8_lossy(&details.message).trim_end() {
-				"" => {
-					let none = div().debug_selector(|| String::from("no description"));
-					none.child(quiet(String::from("(no description set)"))).into_any_element()
-				}
-				message => {
-					let lines = SharedString::from(MessageView::with_its_lines(message));
-					MessageView::of("current", lines, &self.images).into_any_element()
-				}
-			},
+			Loaded::Loading => Some((theme.muted_foreground, String::from("Loading the description\u{2026}"))),
+			Loaded::Failed(error) => Some((theme.danger, error.to_string())),
+			Loaded::Ready(_) => None,
 		};
-		div()
-			.debug_selector(|| String::from("description"))
-			.relative()
+		// the fields stay beside a failure, because what was typed is in them
+		v_flex()
 			.flex_none()
-			.border_b_1()
-			.border_color(theme.border)
-			.child(div().id("description").max_h(px(200.)).overflow_y_scroll().track_scroll(&self.scroll).p_3().child(words))
-			.vertical_scrollbar(&self.scroll)
+			.children(words.map(|(color, words)| div().p_3().text_color(color).child(words)))
+			.children(self.area.clone())
 	}
 }
 
@@ -207,16 +215,16 @@ mod tests {
 			shown.place(sandbox.shown_id(&folder, revset));
 		}
 		shown.place("on top of");
-		shown.place("no description");
+		shown.described(["", ""]);
 		// another change takes its place as soon as it is there, and its words show as well
 		sandbox.jj(&folder, &["bookmark", "create", "mine", "--revision=@"]);
 		sandbox.jj(&folder, &["describe", "--message=words"]);
 		shown.settle();
 		shown.place("0 after mine");
-		shown.until("words", |shown| shown.cx.debug_bounds("no description").is_none().then_some(()));
+		shown.described(["words", ""]);
 		// an empty one without words is nothing that the bookmark is behind of, as in the sidebar
 		sandbox.jj(&folder, &["new"]);
-		shown.until("empty", |shown| shown.cx.debug_bounds("no description").map(drop));
+		shown.described(["", ""]);
 		assert!(["0 after mine", "1 after mine"].iter().all(|words| shown.cx.debug_bounds(words).is_none()));
 		fs::write(folder.join("file"), "1").expect("written");
 		shown.settle();
@@ -224,7 +232,7 @@ mod tests {
 		for revset in ["@", "@-"] {
 			shown.place(sandbox.shown_id(&folder, revset));
 		}
-		shown.place("no description");
+		shown.described(["", ""]);
 	}
 
 	#[test]

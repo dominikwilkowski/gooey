@@ -9,6 +9,7 @@ use {
 		conflicts::{Side as ConflictSide, Waits},
 		copied::Copied,
 		current_change::CurrentChange,
+		describe_area::DescribeArea,
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::{DiffRow, Place},
 		file_row::{FileRow, Meant, Shown},
@@ -326,7 +327,8 @@ impl WorkingCopy {
 			this.show(None, cx);
 		});
 		let (afterwards, repository) = (files_focus.clone(), session.read(cx).repository.git().cloned());
-		let current = repository.is_none().then(|| cx.new(|cx| CurrentChange::new(session.clone(), cx)));
+		let focus = files_focus.clone();
+		let current = repository.is_none().then(|| cx.new(|cx| CurrentChange::new(session.clone(), focus, window, cx)));
 		Self {
 			current,
 			commit_area: repository.map(|git| cx.new(|cx| CommitArea::new(session.clone(), git, afterwards, window, cx))),
@@ -357,6 +359,36 @@ impl WorkingCopy {
 
 	pub fn commit_area(&self) -> Option<&Entity<CommitArea>> {
 		self.commit_area.as_ref()
+	}
+
+	pub fn describe_area(&self, cx: &App) -> Option<Entity<DescribeArea>> {
+		self.current.as_ref()?.read(cx).area().cloned()
+	}
+
+	/// does what the blue button below the message does
+	pub fn commit(&self, window: &mut Window, cx: &mut App) {
+		if let Some(area) = &self.commit_area {
+			area.update(cx, |area, cx| area.commit(window, cx));
+		}
+		if let Some(area) = self.describe_area(cx) {
+			area.update(cx, |area, cx| area.new_change(window, cx));
+		}
+	}
+
+	/// puts the cursor into the message
+	pub fn focus_message(&self, window: &mut Window, cx: &mut App) {
+		if let Some(area) = &self.commit_area {
+			area.update(cx, |area, cx| area.focus(window, cx));
+		}
+		if let Some(area) = self.describe_area(cx) {
+			area.update(cx, |area, cx| area.focus(window, cx));
+		}
+	}
+
+	/// whether the cursor is in the message, where an undo means what was typed
+	pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
+		self.commit_area.as_ref().is_some_and(|area| area.read(cx).has_focus(window, cx))
+			|| self.current.as_ref().is_some_and(|current| current.read(cx).has_focus(window, cx))
 	}
 
 	fn files<'list>(&'list self, cx: &'list App) -> impl Iterator<Item = &'list FileStatus> {
@@ -2679,7 +2711,7 @@ mod tests {
 		}
 
 		/// the working copy of a repository of jj
-		fn of_jj<'app>(sandbox: &Sandbox, folder: &Path, app: &'app mut TestAppContext) -> main_window::Shown<'app> {
+		pub fn of_jj<'app>(sandbox: &Sandbox, folder: &Path, app: &'app mut TestAppContext) -> main_window::Shown<'app> {
 			let mut shown = main_window::Shown::with_jj(sandbox, folder, app);
 			shown.cx.simulate_keystrokes("cmd-2");
 			shown.place("description");

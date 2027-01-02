@@ -15,6 +15,10 @@ pub enum Action {
 	New(Target),
 	/// makes another change the current one
 	Edit(Target),
+	/// gives a change another description, which takes the place of the one that it was written over
+	Describe { target: Target, was: String, message: String },
+	/// gives the current change a description and begins a new one on top of it
+	Commit { change: String, was: String, message: String },
 	/// goes back to the state before a step
 	Undo(Step),
 	/// goes forward again to the state before an undo
@@ -56,6 +60,8 @@ impl Action {
 		let (words, what) = match self {
 			Self::New(_) => (["Creating a new change", "Created a new change", "New failed:"], ""),
 			Self::Edit(target) => (["Editing", "Edited", "Edit failed:"], target.short()),
+			Self::Describe { target, .. } => (["Describing", "Described", "Describe failed:"], target.short()),
+			Self::Commit { change, .. } => (["Committing", "Committed", "Commit failed:"], Commit::short(change)),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], &step.title[..]),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], &step.title[..]),
 		};
@@ -81,16 +87,35 @@ impl Repository {
 		match action {
 			Action::New(target) => self.run_on("new", &target, &alone).await,
 			Action::Edit(target) => self.run_on("edit", &target, &alone).await,
+			Action::Describe { target, was, message } => {
+				self.check_that_it_is_one(&target).await?;
+				self.check_description(&target, &was).await?;
+				let describe = Invocation::jj(Effect::Writes, self.folder(), &["describe"]).option("--message", message);
+				self.run_quietly(describe.operand(target.revset())?, &alone).await
+			}
+			Action::Commit { change, was, message } => {
+				if self.ask_about(&Target::Current, "change_id").await? != change.as_bytes() {
+					return Err(Failure::NotCurrentAnymore);
+				}
+				self.check_description(&Target::Current, &was).await?;
+				let commit = Invocation::jj(Effect::Writes, self.folder(), &["commit"]).option("--message", message);
+				self.run_quietly(commit, &alone).await
+			}
 			// the edits since then are saved by now, and are what the button names next
 			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
 			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
 		}
 	}
 
-	/// a command that is about one change and says all that there is to say by what shows afterwards
+	/// a command that is about one change
 	async fn run_on(&self, command: &'static str, target: &Target, alone: &Arc<File>) -> Result<Done, Failure> {
 		self.check_that_it_is_one(target).await?;
 		let asked = Invocation::jj(Effect::Writes, self.folder(), &[command]).operand(target.revset())?;
+		self.run_quietly(asked, alone).await
+	}
+
+	/// a command that says all that there is to say by what shows afterwards
+	async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, Arc::clone(alone)).await?;
 		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
 	}
@@ -122,9 +147,19 @@ impl Repository {
 		if *target == Target::Current {
 			return Ok(());
 		}
-		let options = ["log", "--no-graph", "--template=if(self.hidden(), \"-\", \"+\")"];
-		let found = |folder: &_| Invocation::jj(Effect::Reads, folder, &options).option("--revisions", target.revset());
-		if self.ask(found).await? == b"+" { Ok(()) } else { Err(Failure::RewrittenSince) }
+		let found = self.ask_about(target, "if(self.hidden(), \"-\", \"+\")").await?;
+		if found == b"+" { Ok(()) } else { Err(Failure::RewrittenSince) }
+	}
+
+	/// refuses to write over a description that nobody has seen here
+	async fn check_description(&self, target: &Target, was: &str) -> Result<(), Failure> {
+		let now = self.ask_about(target, "description").await?;
+		if now == was.as_bytes() { Ok(()) } else { Err(Failure::DescribedSince) }
+	}
+
+	async fn ask_about(&self, target: &Target, template: &'static str) -> Result<Vec<u8>, Failure> {
+		let log = |folder: &_| Invocation::jj(Effect::Reads, folder, &["log", "--no-graph"]);
+		self.ask(|folder| log(folder).option("--template", template).option("--revisions", target.revset())).await
 	}
 }
 
@@ -133,6 +168,7 @@ mod tests {
 	use {
 		super::{Action, Target},
 		crate::{
+			command::{Effect, Invocation},
 			jj::{HeldBack, Step},
 			sandbox::Sandbox,
 			vcs::{Done, Failure},
@@ -161,7 +197,15 @@ mod tests {
 			fs::write(folder.join("edit"), round.to_string()).expect("a file");
 			thread::scope(|threads| {
 				let saves = threads.spawn(|| smol::block_on(sandbox.open_jj(&folder).reading(false)).saved);
-				assert_eq!(sandbox.jj_apply(&folder, Action::New(Target::Current)), Ok(Done::Quietly));
+				// every other round gives the change a description that the save could lose
+				let action = match round % 2 {
+					0 => Action::New(Target::Current),
+					_ => {
+						let change = sandbox.jj_change(&folder, "@");
+						Action::Commit { change, was: String::new(), message: format!("round {round}\n") }
+					}
+				};
+				assert_eq!(sandbox.jj_apply(&folder, action), Ok(Done::Quietly));
 				let saved = saves.join().expect("an end");
 				assert!(matches!(saved, Ok(_) | Err(HeldBack::Busy)), "{saved:?}");
 			});
@@ -169,6 +213,7 @@ mod tests {
 		let commits = smol::block_on(sandbox.open_jj(&folder).history(0, 1000)).expect("a history");
 		let divergent = commits.iter().filter(|commit| commit.revision.as_ref().is_some_and(|known| known.is_divergent()));
 		assert_eq!(divergent.count(), 0);
+		assert_eq!(commits.iter().filter(|commit| !commit.subject.is_empty()).count(), 15);
 		// each round has its change, beside the one that is current and the first one of all
 		assert_eq!(commits.len(), 32);
 	}
@@ -264,6 +309,100 @@ mod tests {
 		// one on top of it is what jj offers instead
 		assert_eq!(sandbox.jj_apply(&folder, Action::New(Target::Change(trunk.clone()))), Ok(Done::Quietly));
 		assert_eq!(sandbox.jj_change(&folder, "@-"), trunk);
+	}
+
+	impl Sandbox {
+		fn jj_description(&self, folder: &Path, revset: &str) -> String {
+			let asked = Invocation::jj(Effect::Reads, folder, &["log", "--no-graph", "--template=description"]);
+			String::from_utf8(self.run(asked.option("--revisions", revset)).output).expect("a text")
+		}
+
+		/// gives a change a description as the fields do, which know the one that it has
+		fn jj_describe(&self, folder: &Path, letters: &str, was: &str, message: &str) -> Result<Done, Failure> {
+			let target = Target::Change(String::from(letters));
+			let (was, message) = (String::from(was), String::from(message));
+			self.jj_apply(folder, Action::Describe { target, was, message })
+		}
+	}
+
+	#[test]
+	fn describe_test_text_with_a_dash_a_hash_and_jj_in_front_arrives_as_typed() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("typed");
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let one = sandbox.jj_change(&folder, "subject(one)");
+		let mut was = String::from("one\n");
+		// what comes before is no part of it, and no line counts as a comment or as a word for jj
+		for message in
+			["--help\n", "-m\n\n# hash\n", "JJ: one\nJJ: two\n", "\"$(rm)\" \u{e9} \u{1f600}\n\n\n\nlast  \n", ""]
+		{
+			assert_eq!(sandbox.jj_describe(&folder, &one, &was, message), Ok(Done::Quietly), "{message:?}");
+			assert_eq!(sandbox.jj_description(&folder, &one), message);
+			was = String::from(message);
+		}
+		// it keeps its place, and what is on top comes along
+		assert_eq!(sandbox.jj_change(&folder, "subject(two)-"), one);
+		assert_eq!(sandbox.jj_change(&folder, "@--"), one);
+	}
+
+	#[test]
+	fn describe_test_description_of_terminal_is_not_written_over() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("seen");
+		sandbox.jj_commit(&folder, "one");
+		let (one, current) = (sandbox.jj_change(&folder, "@-"), sandbox.jj_change(&folder, "@"));
+		sandbox.jj(&folder, &["describe", "@-", "--message=from terminal"]);
+		sandbox.jj(&folder, &["describe", "--message=here as well"]);
+		let states = sandbox.jj_states(&folder);
+		assert_eq!(sandbox.jj_describe(&folder, &one, "one\n", "mine\n"), Err(Failure::DescribedSince));
+		let commit = Action::Commit { change: current, was: String::new(), message: String::from("mine\n") };
+		assert_eq!(sandbox.jj_apply(&folder, commit), Err(Failure::DescribedSince));
+		assert_eq!(sandbox.jj_description(&folder, "@-"), "from terminal\n");
+		assert_eq!(sandbox.jj_description(&folder, "@"), "here as well\n");
+		assert_eq!(sandbox.jj_states(&folder), states);
+	}
+
+	#[test]
+	fn commit_test_text_never_goes_into_a_change_that_terminal_made_current() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("moved");
+		let change = sandbox.jj_change(&folder, "@");
+		sandbox.jj(&folder, &["new"]);
+		let (now, states) = (sandbox.jj_change(&folder, "@"), sandbox.jj_states(&folder));
+		let commit = Action::Commit { change, was: String::new(), message: String::from("mine\n") };
+		assert_eq!(sandbox.jj_apply(&folder, commit), Err(Failure::NotCurrentAnymore));
+		assert_eq!((sandbox.jj_change(&folder, "@"), sandbox.jj_states(&folder)), (now, states));
+		assert_eq!(sandbox.jj_description(&folder, "@"), "");
+	}
+
+	#[test]
+	fn commit_test_unsaved_edit_goes_into_the_change_that_gets_the_text() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("edit");
+		let change = sandbox.jj_change(&folder, "@");
+		fs::write(folder.join("edit"), "1").expect("a file");
+		let states = sandbox.jj_states(&folder);
+		let commit = Action::Commit { change: change.clone(), was: String::new(), message: String::from("mine\n\nbody\n") };
+		assert_eq!(sandbox.jj_apply(&folder, commit), Ok(Done::Quietly));
+		assert_eq!(sandbox.jj_change(&folder, "@-"), change);
+		assert_eq!(sandbox.jj_description(&folder, "@-"), "mine\n\nbody\n");
+		let (within, asked) = (folder.join("edit"), ["file", "show", "--revision=@-", "edit"]);
+		assert!(within.exists());
+		assert_eq!(sandbox.jj(&folder, &asked).output, b"1");
+		// the save and one more, so that one undo takes all of it back
+		assert_eq!(sandbox.jj_states(&folder), states + 2);
+	}
+
+	#[test]
+	fn describe_test_immutable_change_is_refused_in_the_words_of_jj() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let (trunk, was) = (sandbox.jj_change(&folder, "trunk()"), sandbox.jj_description(&folder, "trunk()"));
+		let refused = sandbox.jj_describe(&folder, &trunk, &was, "mine\n").expect_err("it is locked");
+		assert!(refused.to_string().contains("is immutable"), "{refused}");
+		assert_eq!(sandbox.jj_description(&folder, "trunk()"), was);
 	}
 
 	#[test]

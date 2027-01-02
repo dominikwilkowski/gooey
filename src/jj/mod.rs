@@ -11,7 +11,7 @@ use {
 	crate::{
 		command::{Effect, Invocation, Runner},
 		git::{self, Allowed, Warnings},
-		vcs::{Failure, Field, Tool},
+		vcs::{DraftFile, Failure, Field, Tool},
 	},
 	history::Listed,
 	reading::LastSave,
@@ -75,6 +75,11 @@ impl Repository {
 	/// for what only git can answer, such as what a signature is worth
 	pub fn git(&self) -> &git::Repository {
 		&self.git
+	}
+
+	/// the description of a change that jj doesn't have yet
+	pub fn draft(&self, change: &str) -> DraftFile {
+		DraftFile::new(self.git.git_directory(), &format!("draft-{change}"))
 	}
 
 	pub fn folder(&self) -> &Path {

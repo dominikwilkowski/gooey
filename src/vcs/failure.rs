@@ -72,6 +72,10 @@ pub enum Failure {
 	/// the index or a working file is no longer what the app read: for the diff on screen, or for the copies that
 	/// an action keeps before it starts
 	ChangedSince,
+	/// a change has another description than the one that is to be written over
+	DescribedSince,
+	/// the change that was to be committed is not the one that the files belong to anymore
+	NotCurrentAnymore,
 	/// the change of jj that was clicked has another version by now, several of them or none
 	RewrittenSince,
 	/// what kept the files from being saved, without which nothing else may change
@@ -582,6 +586,12 @@ impl Display for Failure {
 			Self::Journal(error) => error.fmt(formatter),
 			Self::ChangedSince => formatter.write_str(
 				"A file has changed since Gooey read it, so nothing was done. Try again",
+			),
+			Self::DescribedSince => formatter.write_str(
+				"The description was changed since Gooey read it, so nothing was done. Your text is still here",
+			),
+			Self::NotCurrentAnymore => formatter.write_str(
+				"Another change is the current one by now, so nothing was done. Your text is still with its change",
 			),
 			Self::RewrittenSince => formatter.write_str(
 				"This change was rewritten or abandoned since Gooey read it, so nothing was done. Try again",

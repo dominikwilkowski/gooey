@@ -1,6 +1,6 @@
 use {
 	super::{Gooey, Undo, message_highlight::MessageHighlight, message_images::MessageImages, message_view::MessageView},
-	crate::vcs,
+	crate::vcs::{self, Tool},
 	gpui::{
 		App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Pixels,
 		SharedString, Styled, Subscription, Window, div, prelude::*, px,
@@ -47,8 +47,13 @@ impl MessageEditor {
 	const HEIGHT: Pixels = px(114.);
 
 	pub fn new(repository: vcs::Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
-		let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Commit Subject"));
-		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder("Commit Body"));
+		// jj has one word for both
+		let [first, rest] = match repository.tool() {
+			Tool::Git => ["Commit Subject", "Commit Body"],
+			Tool::Jj => ["Description", "More of It"],
+		};
+		let subject = cx.new(|cx| InputState::new(window, cx).placeholder(first));
+		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder(rest));
 		let (title, body) = (subject.clone(), description.clone());
 		let highlight = cx.new(|cx| MessageHighlight::new(title, body, cx));
 		let focus = cx.focus_handle();
@@ -124,6 +129,11 @@ impl MessageEditor {
 		self.subject.update(cx, |field, cx| field.set_value(subject.clone(), window, cx));
 		self.description.update(cx, |field, cx| field.set_value(description.clone(), window, cx));
 		self.read(cx);
+	}
+
+	/// leaves the fields as they are for a message that came to be the one whose place they take
+	pub fn replaces(&mut self, message: String) {
+		self.began_with = Some(message);
 	}
 
 	/// puts more into the fields while i type, and the cursor stays where it is

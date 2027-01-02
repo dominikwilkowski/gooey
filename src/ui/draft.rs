@@ -1,6 +1,7 @@
 use {
+	super::session::{Finished, Session},
 	crate::vcs::DraftFile,
-	gpui::{App, AppContext, Context, Task},
+	gpui::{App, AppContext, Context, Entity, Task},
 	smol::channel::{self, Receiver},
 	std::{mem, time::Duration},
 };
@@ -84,6 +85,33 @@ impl Draft {
 				false => kept,
 			}
 		})
+	}
+
+	/// takes a text off the disk that was written down for the last time, once the change that makes use of it is over
+	/// `is_used` says so when it hears of the end, because nobody else is left to hear of it
+	pub fn forget_after(
+		file: DraftFile,
+		last: Task<(String, String)>,
+		ticket: u64,
+		session: &Entity<Session>,
+		is_used: impl Fn(&Entity<Session>, &Finished, &mut App) -> bool + 'static,
+		cx: &mut App,
+	) {
+		let mut last = Some(last);
+		let hear = move |session: Entity<Session>, finished: &Finished, cx: &mut App| {
+			let Some(last) = last.take_if(|_| finished.ticket == ticket) else {
+				return;
+			};
+			let (file, is_used) = (file.clone(), is_used(&session, finished, cx));
+			let write = async move {
+				let kept = last.await;
+				if is_used {
+					file.keep(&kept, &Default::default()).ok();
+				}
+			};
+			cx.background_spawn(write).detach();
+		};
+		cx.subscribe(session, hear).detach();
 	}
 
 	/// lets the view write its draft down once nothing was typed for a moment

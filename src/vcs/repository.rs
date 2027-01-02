@@ -64,6 +64,14 @@ impl Repository {
 		}
 	}
 
+	/// for what only a repository of jj has, such as the description of a change
+	pub fn jj(&self) -> Option<&jj::Repository> {
+		match self {
+			Self::Git(_) => None,
+			Self::Jj(repository) => Some(repository),
+		}
+	}
+
 	/// the git that keeps the commits, for what holds whatever they are made with
 	fn kept_by(&self) -> &git::Repository {
 		match self {

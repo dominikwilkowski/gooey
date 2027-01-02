@@ -1088,9 +1088,9 @@ impl MainWindow {
 	fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready()
 			&& self.section == Section::WorkingCopy
-			&& let Some(commit_area) = open.working_copy.read(cx).commit_area().cloned()
 		{
-			commit_area.update(cx, |commit_area, cx| commit_area.commit(window, cx));
+			let working_copy = open.working_copy.clone();
+			working_copy.update(cx, |working_copy, cx| working_copy.commit(window, cx));
 		}
 	}
 
@@ -1123,11 +1123,10 @@ impl MainWindow {
 	}
 
 	fn focus_commit(&mut self, _: &FocusCommit, window: &mut Window, cx: &mut Context<Self>) {
-		if let Some(open) = self.ready()
-			&& let Some(commit_area) = open.working_copy.read(cx).commit_area().cloned()
-		{
+		if let Some(open) = self.ready() {
+			let working_copy = open.working_copy.clone();
 			self.show(Section::WorkingCopy, window, cx);
-			commit_area.update(cx, |commit_area, cx| commit_area.focus(window, cx));
+			working_copy.update(cx, |working_copy, cx| working_copy.focus_message(window, cx));
 		}
 	}
 
@@ -1495,10 +1494,7 @@ impl MainWindow {
 			return;
 		}
 		let open = self.ready();
-		let is_typing = open.is_some_and(|open| {
-			let commit_area = open.working_copy.read(cx).commit_area();
-			commit_area.is_some_and(|area| area.read(cx).has_focus(window, cx))
-		});
+		let is_typing = open.is_some_and(|open| open.working_copy.read(cx).is_typing(window, cx));
 		let undoable = self.undoable(cx).filter(|_| !is_typing);
 		let in_menu = (format!("Undo {}", undoable.unwrap_or_default()), self.tool(cx));
 		if self.in_menu.as_ref() != Some(&in_menu) {
@@ -2003,12 +1999,12 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::check_out_revision))
 					.on_action(cx.listener(Self::save_stash))
 					.on_action(cx.listener(Self::apply_stash))
-					.on_action(cx.listener(Self::commit))
-					.on_action(cx.listener(Self::focus_commit))
 					.on_action(cx.listener(Self::discard_selected))
 					.on_action(cx.listener(Self::discard_all))
 					.on_action(cx.listener(Self::show_head_branch))
 			})
+			.on_action(cx.listener(Self::commit))
+			.on_action(cx.listener(Self::focus_commit))
 			.on_action(cx.listener(Self::pick_all))
 			.on_action(cx.listener(Self::show_view))
 			.bg(theme.background)
@@ -6344,8 +6340,8 @@ mod tests {
 				on.map(|(name, _)| name).collect::<Vec<_>>()
 			})
 		};
-		let of_git = ["Repository", "Working Copy"];
-		assert_eq!(on(&mut shown, &of_git, Tool::Jj), Vec::<String>::new());
+		let of_jj = ["Describe\u{2026}"].map(String::from);
+		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
 		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
 		let file = on(&mut shown, &["File"], Tool::Jj);
@@ -6383,8 +6379,11 @@ mod tests {
 			assert_eq!(section(&mut shown), shows, "{key}");
 		}
 		let commands = sandbox.entries().len();
-		let of_git = Gooey::entries_of(&["Repository", "Working Copy"], Tool::Jj).into_iter();
-		let keys = of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>();
+		let keys = shown.cx.update(|window, cx| {
+			let of_git = Gooey::entries_of(&["Repository", "Working Copy"], Tool::Jj).into_iter();
+			let of_git = of_git.filter(|(_, action)| !window.is_action_available(&**action, cx));
+			of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>()
+		});
 		assert!(keys.len() > 10, "{keys:?}");
 		for key in keys.iter().map(String::as_str).chain(["cmd-0"]) {
 			shown.cx.simulate_keystrokes(key);

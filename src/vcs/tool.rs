@@ -55,6 +55,14 @@ impl Tool {
 		}
 	}
 
+	/// the entry of the menu that leads to the message
+	pub fn names_a_commit(self) -> &'static str {
+		match self {
+			Self::Git => "Commit\u{2026}",
+			Self::Jj => "Describe\u{2026}",
+		}
+	}
+
 	/// what it calls the list of what was done
 	pub fn past(self) -> &'static str {
 		match self {

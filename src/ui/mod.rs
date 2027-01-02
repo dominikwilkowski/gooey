@@ -24,6 +24,7 @@ mod copied;
 mod current_change;
 #[cfg(feature = "debug-screen")]
 mod debug_screen;
+mod describe_area;
 mod diff_colors;
 mod diff_row;
 mod draft;
@@ -418,7 +419,7 @@ impl Gooey {
 				MenuItem::separator(),
 				MenuItem::action("Discard All Local Changes…", DiscardAll),
 				MenuItem::separator(),
-				MenuItem::action("Commit…", FocusCommit),
+				MenuItem::action(tool.names_a_commit(), FocusCommit),
 				MenuItem::separator(),
 				MenuItem::action("Stage All Local Changes", StageAll),
 				MenuItem::action("Unstage All Local Changes", UnstageAll),

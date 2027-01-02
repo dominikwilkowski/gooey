@@ -6,6 +6,7 @@ use {
 		Gooey,
 		announcement::Announcement,
 		avatars::Avatars,
+		describe_area::DescribeArea,
 		own_settings::OwnSettingsChanged,
 		question::{Answer, Question},
 		signatures::Signatures,
@@ -14,9 +15,9 @@ use {
 		activities::{Activities, Stops},
 		command::Runner,
 		git::{self, Action, Allowed, Committer, InProgress, Operation, PushTo, Repository, Resolved, Stopped},
-		jj::{self, HeldBack, Saved},
+		jj::{self, HeldBack, Saved, Target},
 		settings::{Settings, SettingsFile},
-		vcs::{self, Consequences, Described, Done, Failure, FileStatus, Reach, References, Status, Tool, Undoable},
+		vcs::{self, Consequences, Described, Done, Failure, FileStatus, Head, Reach, References, Status, Tool, Undoable},
 	},
 	gpui::{App, AppContext, Context, Entity, EventEmitter, Task, WeakEntity, Window},
 	gpui_component::WindowExt,
@@ -269,6 +270,8 @@ pub struct Session {
 	pub saved: Option<Result<Saved, HeldBack>>,
 	/// the state that jj was read in, which is another one after everything that changes it
 	pub operation: Option<String>,
+	/// the fields for the description of the current change, which hold what was typed for it
+	pub describing: Option<WeakEntity<DescribeArea>>,
 	running: Option<Running>,
 	/// the changes that were called off while they waited, which are let go of when their turn comes
 	called_off: BTreeSet<u64>,
@@ -374,6 +377,7 @@ impl Session {
 			activity: Vec::new(),
 			head_moved: false,
 			undoable: Undoable::default(),
+			describing: None,
 			in_progress: Loaded::Loading,
 			solved: Vec::new(),
 			prepared: None,
@@ -844,7 +848,13 @@ impl Session {
 	pub fn begin(this: &WeakEntity<Self>, action: impl Into<vcs::Action>, window: &mut Window, cx: &mut App) {
 		let action = match action.into() {
 			vcs::Action::Git(action) => action,
-			action @ vcs::Action::Jj(_) => return Self::acting(this)(action, cx),
+			vcs::Action::Jj(action) => {
+				let area = this.read_with(cx, |session, _| session.typed_for(&action)).ok().flatten();
+				return match area {
+					Some(area) => area.update(cx, |area, cx| area.take_along(action, window, cx)),
+					None => Self::acting(this)(action.into(), cx),
+				};
+			}
 		};
 		let (answer, answered) = channel::bounded(1);
 		let queued = vcs::Action::from(action.clone());
@@ -878,6 +888,23 @@ impl Session {
 		});
 		// a window that closes meanwhile ends the change in its turn, which is told like any other failure
 		looking.detach();
+	}
+
+	/// the fields whose text has to go along when a new change begins on top of the current one, wherever that is
+	/// asked for
+	fn typed_for(&self, action: &jj::Action) -> Option<Entity<DescribeArea>> {
+		let jj::Action::New(target) = action else {
+			return None;
+		};
+		let Some(Head::Change { commit, change, .. }) = self.status.ready().map(|status| &status.head) else {
+			return None;
+		};
+		let is_current = match target {
+			Target::Current => true,
+			Target::Change(letters) => letters == change,
+			Target::Commit(hash) => hash == commit,
+		};
+		self.describing.as_ref().filter(|_| is_current)?.upgrade()
 	}
 
 	/// what a yes in a dialog does once nothing is left to ask

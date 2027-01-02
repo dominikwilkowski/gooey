@@ -152,6 +152,8 @@ impl Samples {
 				Failure::Journal(JournalError::Write(ErrorKind::StorageFull)),
 			],
 			Failure::ChangedSince => [Failure::ChangedSince],
+			Failure::DescribedSince => [Failure::DescribedSince],
+			Failure::NotCurrentAnymore => [Failure::NotCurrentAnymore],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
 			Failure::OnlyAsAWhole => [Failure::OnlyAsAWhole],

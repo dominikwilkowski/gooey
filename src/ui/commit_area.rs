@@ -370,24 +370,11 @@ impl CommitArea {
 		let Some(sent) = self.committing.take() else {
 			return last.detach();
 		};
-		let is_draft = sent.message == self.unwritten(cx);
-		let (mut last, file) = (Some(last), self.repository.draft());
-		let hear = move |session: Entity<Session>, finished: &Finished, cx: &mut App| {
-			let ends = finished.ticket == sent.ticket;
-			let Some(last) = last.take_if(|_| ends) else {
-				return;
-			};
-			let is_over = Committed::hear(&sent, &session, finished, cx) && is_draft;
-			let file = file.clone();
-			let write = async move {
-				let kept = last.await;
-				if is_over {
-					file.keep(&kept, &Default::default()).ok();
-				}
-			};
-			cx.background_spawn(write).detach();
+		let (is_draft, ticket) = (sent.message == self.unwritten(cx), sent.ticket);
+		let is_over = move |session: &Entity<Session>, finished: &Finished, cx: &mut App| {
+			Committed::hear(&sent, session, finished, cx) && is_draft
 		};
-		cx.subscribe(&self.session, hear).detach();
+		Draft::forget_after(self.repository.draft(), last, ticket, &self.session, is_over, cx);
 	}
 
 	/// how i left the box for the commits of this repository

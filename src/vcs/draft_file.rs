@@ -11,7 +11,7 @@ use {
 /// a message that no commit has yet, in a file of its own inside the git directory, so that each working tree has
 /// its own and it moves with the repository
 /// written down while i type, off the thread of the interface, for the day the app ends without a word
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DraftFile(PathBuf);
 
 impl DraftFile {
