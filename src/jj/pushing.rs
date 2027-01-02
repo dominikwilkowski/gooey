@@ -515,4 +515,29 @@ mod tests {
 			assert!(past[fetch..].iter().all(|past| past.step.is_none()));
 		}
 	}
+
+	#[test]
+	fn step_test_track_that_brought_its_bookmark_is_never_undone_past_a_push() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		// the same one all the way, as a window has it, because it knows what was done in it
+		let repository = sandbox.open_jj(&folder);
+		let (_stop, stopped) = channel::bounded(1);
+		let track = Naming::Track { name: OsString::from("theirs"), remote: OsString::from("origin"), tracks: true };
+		smol::block_on(repository.apply(Action::Name(track), &stopped)).expect("tracked");
+		let theirs = sandbox.jj_id(&folder, "theirs");
+		sandbox.jj_commit(&folder, "mine");
+		sandbox.jj(&folder, &["bookmark", "create", "new", "--revision=@-"]);
+		sandbox.jj_push(&folder, Push::of("new", How::AsItIs)).expect("pushed");
+		let button = || smol::block_on(repository.reading(false)).undoable.step;
+		let mut titles = Vec::new();
+		while let Some(step) = button() {
+			titles.push(step.title.clone());
+			assert!(titles.len() < 9, "{titles:?}");
+			smol::block_on(repository.apply(Action::Undo(step), &stopped)).expect("undone");
+		}
+		assert!(!titles.is_empty() && titles.iter().all(|title| !title.starts_with("Track")), "{titles:?}");
+		// without it here jj would take it for one that i deleted, and the next push would delete it there
+		assert_eq!(sandbox.jj_id(&folder, "theirs"), theirs);
+	}
 }

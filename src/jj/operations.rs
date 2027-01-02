@@ -215,9 +215,13 @@ impl Operation {
 	}
 
 	/// whether only the bookmarks before and after it tell what it moved
-	/// a fetch of git in the terminal looks like a commit of git there
+	/// a fetch of git in the terminal looks like a commit of git there, and a bookmark can be here before it is tracked
 	fn has_to_be_asked(&self) -> bool {
-		self.description == "import git refs"
+		self.description == "import git refs" || self.is_track()
+	}
+
+	fn is_track(&self) -> bool {
+		self.description.starts_with("track remote bookmark")
 	}
 
 	/// whether nothing here changed but what jj knows of a remote, so that there is nothing to take back
@@ -261,10 +265,12 @@ impl Step {
 			};
 		}
 		let newest = &operations[step];
-		let is_there = |id: &str| operations.iter().any(|operation| operation.id == id);
-		if let Some(made) = made.iter().find(|made| made.seen == newest.id && is_there(&made.to)) {
+		let count_to = |id: &str| operations[step..].iter().position(|operation| operation.id == id);
+		let made = made.iter().filter(|made| made.seen == newest.id);
+		if let Some((made, count)) = made.filter_map(|made| Some((made, count_to(&made.to)?))).next() {
 			let keeps_remotes = made.keeps_remotes || operations[..step].iter().any(Operation::only_pushed);
-			return Some(Some(Self { seen, keeps_remotes, ..made.clone() }));
+			let brought = operations[step..step + count].iter().any(|operation| operation.moves == Moves::Both);
+			return Some((!(keeps_remotes && brought)).then(|| Self { seen, keeps_remotes, ..made.clone() }));
 		}
 		let count = Operation::together(&operations[step..])?;
 		let oldest = &operations[step + count - 1];
@@ -401,7 +407,7 @@ impl Repository {
 			!of(&before).eq(of(&after))
 		};
 		// what git has here is no remote
-		let is_about_a_remote = differ(|remote| !remote.is_empty() && remote != b"git");
+		let is_about_a_remote = operation.is_track() || differ(|remote| !remote.is_empty() && remote != b"git");
 		Ok(match (is_about_a_remote, differ(<[u8]>::is_empty)) {
 			(true, true) => Moves::Both,
 			(true, false) => Moves::Remote,
