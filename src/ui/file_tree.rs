@@ -24,6 +24,7 @@ use {
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
+	smol::channel::{self, Receiver, Sender},
 	std::{
 		collections::BTreeSet,
 		ops::Range,
@@ -108,6 +109,10 @@ pub struct FileTree {
 	laying: Option<Task<()>>,
 	/// looks into the files, which ends git too when it is dropped
 	searching: Option<Task<()>>,
+	/// goes to the first hit after return, which a refresh in the meantime doesn't call off
+	returning: Option<Task<()>>,
+	/// tells it that the lines or what git found came in
+	came_in: (Sender<()>, Receiver<()>),
 	/// whether the files were read anew while git looked into them
 	is_behind: bool,
 	_subscriptions: [Subscription; 2],
@@ -151,6 +156,8 @@ impl FileTree {
 			reading: None,
 			laying: None,
 			searching: None,
+			returning: None,
+			came_in: channel::bounded(1),
 			is_behind: false,
 		}
 	}
@@ -163,7 +170,7 @@ impl FileTree {
 	pub fn show(&mut self, commit: Option<String>, file: Option<&Path>, cx: &mut Context<Self>) {
 		if self.commit != commit {
 			// what another commit has in its files says nothing about this one
-			(self.holding, self.searching) = (None, None);
+			(self.holding, self.searching, self.returning) = (None, None, None);
 		}
 		self.commit = commit;
 		if let Some(file) = file {
@@ -243,6 +250,7 @@ impl FileTree {
 			this
 				.update(cx, |this, cx| {
 					(this.holding, this.searching) = (Some(found.into()), None);
+					this.came_in.0.try_send(()).ok();
 					if this.is_behind {
 						this.look_into(cx);
 					}
@@ -306,6 +314,8 @@ impl FileTree {
 			this
 				.update(cx, |this, cx| {
 					(this.made_of, this.rows) = rows;
+					this.laying = None;
+					this.came_in.0.try_send(()).ok();
 					if follows && let Some(place) = this.place() {
 						this.scroll.scroll_to_item(place, ScrollStrategy::Nearest);
 					}
@@ -319,25 +329,16 @@ impl FileTree {
 		match event {
 			InputEvent::Change => {
 				self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-				(self.holding, self.is_below) = (None, false);
+				(self.holding, self.returning, self.is_below) = (None, None, false);
 				self.look_into(cx);
 				self.lay_out(self.words.read(cx).value().is_empty(), cx);
 			}
 			// return goes to what was found, where the arrow keys go on
 			InputEvent::PressEnter { .. } => {
-				// the lines of the last letters may still be on their way
-				let laying = self.laying.take();
-				self.laying = Some(cx.spawn_in(window, async move |this, cx| {
-					if let Some(laying) = laying {
-						laying.await;
-					}
-					// without a name that fits the first file is one that git still looks for
-					let searching = this.update(cx, |this, _| {
-						let searching = this.rows.is_empty().then(|| this.searching.take());
-						searching.flatten()
-					});
-					if let Ok(Some(searching)) = searching {
-						searching.await;
+				let came_in = self.came_in.1.clone();
+				self.returning = Some(cx.spawn_in(window, async move |this, cx| {
+					while this.read_with(cx, |this, _| this.is_on_its_way()).unwrap_or_default() {
+						came_in.recv().await.ok();
 					}
 					this
 						.update_in(cx, |this, window, cx| {
@@ -352,6 +353,14 @@ impl FileTree {
 			}
 			_ => {}
 		}
+	}
+
+	/// whether the first hit isn't known yet
+	fn is_on_its_way(&self) -> bool {
+		// without a name that fits it is a file that git still looks for
+		let is_looked_for = self.rows.is_empty() && matches!(self.holding, Some(Loaded::Loading));
+		// the lines of the last letters can still be worked out
+		self.laying.is_some() || is_looked_for
 	}
 
 	/// where the line that the arrow keys go on from stands, unless it is out of sight
@@ -1044,6 +1053,41 @@ mod tests {
 		cx.run_until_parked();
 		let picked = view.read_with(cx, |view, _| view.picked.clone());
 		assert_eq!(picked.as_deref(), Some(Path::new("two")));
+	}
+
+	#[test]
+	fn typed_test_return_still_goes_to_the_first_hit_after_a_refresh_right_behind_it() {
+		// one that a name has, and one that only git finds
+		for typed in ["two", "wanted"] {
+			let sandbox = Sandbox::new();
+			let folder = sandbox.committed("refreshed", &[("aaa", b"1\n"), ("two", b"wanted\n")]);
+			let mut cx = TestAppContext::single();
+			cx.executor().allow_parking();
+			cx.update(gpui_component::init);
+			let repository = sandbox.open(&folder);
+			let session = cx.update(|cx| cx.new(|cx| Session::new(repository, cx)));
+			let cx = cx.add_empty_window();
+			let view = cx.update(|window, cx| cx.new(|cx| FileTree::new(session, window, cx)));
+			view.update(cx, |view, cx| view.show(None, None, cx));
+			FileTree::becomes(&view, cx, &["aaa", "two"]);
+			FileTree::write(&view, typed, cx);
+			let words = view.read_with(cx, |view, _| view.words.clone());
+			cx.update(|_, cx| {
+				words.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false }));
+			});
+			// what a refresh does once the files are read, before anything in the background has run
+			view.update(cx, |view, cx| view.lay_out(false, cx));
+			let began = Instant::now();
+			while view.read_with(cx, |view, _| view.picked.is_none()) {
+				assert!(began.elapsed() < Duration::from_secs(20), "{typed} picked nothing");
+				cx.executor().advance_clock(FileTree::PAUSE);
+				cx.run_until_parked();
+				thread::sleep(Duration::from_millis(5));
+			}
+			let picked = view.read_with(cx, |view, _| view.picked.clone());
+			assert_eq!(picked.as_deref(), Some(Path::new("two")));
+			assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
+		}
 	}
 
 	impl Sandbox {
