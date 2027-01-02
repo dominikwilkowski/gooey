@@ -108,24 +108,29 @@ impl RevsetView {
 	pub const PAUSE: Duration = Duration::from_millis(300);
 	/// what many want, with what it is for
 	const PRESETS: [(&'static str, &'static str, &'static str); 9] = [
-		("stack", "reachable(@, mutable())", "What you're working on right now, and everything above and below it"),
-		("open", "mine() ~ ::trunk()", "Everything of yours that isn't in your main bookmark yet"),
+		("Stack", "reachable(@, mutable())", "What you're working on right now, and everything above and below it"),
+		("Open", "mine() ~ ::trunk()", "Everything of yours that isn't in your main bookmark yet"),
 		(
-			"team",
+			"Team",
 			"trunk()..remote_bookmarks()",
 			"Everything that's pushed and isn't in your main bookmark yet, also from others",
 		),
-		("unpushed", "remote_bookmarks()..", "Everything that no remote has yet"),
-		("last-week", "mine() & committer_date(after:\"1 week ago\")", "What you changed in the last seven days"),
+		("Unpushed", "remote_bookmarks()..", "Everything that no remote has yet"),
+		("Last Week", "mine() & committer_date(after:\"1 week ago\")", "What you changed in the last seven days"),
 		(
-			"undescribed",
+			"Undescribed",
 			"mutable() & description(exact:\"\") ~ empty()",
 			"Changes with files in them that still need a description",
 		),
-		("conflicted", "conflicts()", "Changes with a conflict to resolve"),
-		("named", "bookmarks() | remote_bookmarks() | tags()", "Only what has a bookmark or a tag"),
-		("everything", "all()", "Every change, back to the very first one"),
+		("Conflicted", "conflicts()", "Changes with a conflict to resolve"),
+		("Named", "bookmarks() | remote_bookmarks() | tags()", "Only what has a bookmark or a tag"),
+		("Everything", "all()", "Every change, back to the very first one"),
 	];
+
+	/// the name that jj takes for a preset, which can have no spaces
+	fn preset_name(preset: &str) -> String {
+		preset.replace(' ', "-")
+	}
 
 	pub fn new(
 		session: Entity<Session>,
@@ -163,7 +168,7 @@ impl RevsetView {
 				let chosen: &SharedString = chosen;
 				if let Some((name, text, _)) = Self::PRESETS.iter().find(|(name, ..)| *name == &**chosen) {
 					// the fields take back what was typed before with their own undo
-					this.name.update(cx, |input, cx| input.replace_all(*name, window, cx));
+					this.name.update(cx, |input, cx| input.replace_all(Self::preset_name(name), window, cx));
 					this.text.update(cx, |input, cx| input.replace_all(*text, window, cx));
 				}
 			}));
@@ -807,9 +812,11 @@ mod tests {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.jj_repository("presets");
 		let repository = sandbox.open_jj(&folder);
-		for (name, text, _) in RevsetView::PRESETS {
-			assert!(Revsets::is_name(name), "{name}");
-			assert_eq!(smol::block_on(repository.check_revset(Some(name), text)), Ok(String::new()), "{name}");
+		for (preset, text, _) in RevsetView::PRESETS {
+			let name = RevsetView::preset_name(preset);
+			assert!(Revsets::is_name(&name), "{name}");
+			assert!(preset.split(' ').all(|word| word.starts_with(|letter: char| letter.is_ascii_uppercase())), "{preset}");
+			assert_eq!(smol::block_on(repository.check_revset(Some(&name), text)), Ok(String::new()), "{name}");
 		}
 	}
 }
