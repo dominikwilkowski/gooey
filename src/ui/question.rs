@@ -568,8 +568,9 @@ impl Question {
 
 	/// the question with the names to choose from, which also tell where the name of a remote ends
 	pub fn among(mut self, references: References) -> Self {
-		// most of the time a rebase in jj goes to the trunk
-		if let [(Field::Bookmark, holds)] = &mut self.fields[..]
+		// most of the time a rebase in jj goes to the trunk, where what is immutable mostly is already
+		if !self.forces()
+			&& let [(Field::Bookmark, holds)] = &mut self.fields[..]
 			&& holds.is_empty()
 		{
 			let stands = |trunk: &&str| {
@@ -1422,15 +1423,17 @@ impl Question {
 		}
 	}
 
+	/// whether it moves changes that jj keeps from being rewritten
+	fn forces(&self) -> bool {
+		matches!(self.action, vcs::Action::Jj(jj::Action::Rebase { moved: jj::Moved::Immutable(_), .. }))
+	}
+
 	/// the look of the button that says yes: the pink of a main button, and red for what rewrites history that others
 	/// have or can't be undone
 	pub(super) fn variant(&self) -> ButtonVariant {
 		let action = match self.action.git() {
 			_ if self.is_final => return ButtonVariant::Danger,
-			None => {
-				let forces = matches!(self.action, vcs::Action::Jj(jj::Action::Rebase { moved: jj::Moved::Immutable(_), .. }));
-				return if forces { ButtonVariant::Danger } else { ButtonVariant::Primary };
-			}
+			None => return if self.forces() { ButtonVariant::Danger } else { ButtonVariant::Primary },
 			Some(action) => action,
 		};
 		match action {

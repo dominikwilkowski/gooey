@@ -294,7 +294,7 @@ impl Carried {
 					along => format!("{name} and the {along} changes on top of it"),
 				};
 				let reason = self.spot.immutable.as_deref().unwrap_or("Immutable by now");
-				forces.then(|| Question::rebase_immutable(moved, to, &what, &place, reason)).and_then(ask)
+				forces.then(|| Question::rebase_immutable(moved, Some((to, &place)), &what, reason)).and_then(ask)
 			}
 			(Way::Merge, _) => act(jj::Action::Merge { onto: to, other: held.target }),
 			(Way::Rebase | Way::Move, landing) => {

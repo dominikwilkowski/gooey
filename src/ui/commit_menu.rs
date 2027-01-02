@@ -186,7 +186,11 @@ impl CommitMenu {
 			Self::Evolution => Chosen::Show(Topic::Evolution(Self::target(commit))),
 			Self::Rebase => {
 				let what = format!("\u{201c}{}\u{201d} and everything on top of it", Self::short(commit));
-				Chosen::Ask(Box::new(Question::rebase_jj(jj::Moved::Source(Self::target(commit)), &what)))
+				let (moved, immutable) = (Self::target(commit), commit.revision.as_ref().and_then(|own| own.immutable));
+				Chosen::Ask(Box::new(match immutable {
+					Some(immutable) => Question::rebase_immutable(moved, None, &what, &immutable.reason(None)),
+					None => Question::rebase_jj(jj::Moved::Source(moved), &what),
+				}))
 			}
 			Self::Merge => Chosen::Act(jj::Action::Merge { onto: Target::Latest, other: Self::target(commit) }.into()),
 			Self::Abandon => Chosen::Act(jj::Action::Abandon(Self::target(commit)).into()),
@@ -245,7 +249,7 @@ impl CommitMenu {
 			// nothing of it is missing there, and the opposite of the current change would be undone by that very change
 			Self::Merge => commit.revision.as_ref().is_some_and(|revision| revision.is_below),
 			Self::Revert => commit.revision.is_some() && is_head(),
-			Self::Describe | Self::Resolve | Self::Split | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
+			Self::Describe | Self::Resolve | Self::Split | Self::Squash | Self::Abandon => is_immutable(),
 			_ => false,
 		}
 	}
@@ -596,6 +600,35 @@ mod tests {
 			for mark in ["REVERT_HEAD", "CHERRY_PICK_HEAD", "sequencer"] {
 				assert!(!folder.join(".git").join(mark).exists(), "{name}: {mark}");
 			}
+		}
+	}
+
+	#[test]
+	fn chosen_test_rebase_of_an_immutable_change_asks_in_red_and_guesses_no_place() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let references = sandbox.jj_references(&folder);
+		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: None };
+		let of = |immutable| {
+			let change = change.clone();
+			let revision =
+				Revision { change, immutable, is_empty: false, is_conflicted: false, is_hidden: false, is_below: false };
+			let commit = Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
+			assert!(!CommitMenu::Rebase.is_off(&commit, None, false));
+			let Chosen::Ask(question) = CommitMenu::Rebase.chosen(&commit, &TimeZone::UTC) else { panic!("a question") };
+			question.among(references.clone())
+		};
+		let moved = Target::Change("k".repeat(32));
+		for (immutable, title, yes, holds, moved) in [
+			(None, "Rebase", "Rebase", "main", jj::Moved::Source(moved.clone())),
+			(Some(Immutable::InTrunk), "Rebase Immutable Changes?", "Rebase Anyway", "", jj::Moved::Immutable(moved)),
+		] {
+			let question = of(immutable);
+			assert_eq!((question.title, question.confirm, &question.holds()[..]), (title, yes, &[holds][..]));
+			assert_eq!(question.text.contains("Already in trunk(), so it's immutable"), immutable.is_some());
+			let onto = Target::Bookmark(OsString::from("main"));
+			assert_eq!(question.chosen(&[], &["main"]), Some(jj::Action::Rebase { moved, onto }.into()));
+			assert_eq!(question.chosen(&[], &[""]), None);
 		}
 	}
 }

@@ -73,15 +73,19 @@ impl Question {
 	}
 
 	/// asks before changes move that others may have, where `reason` says why jj wouldn't do it by itself
-	pub fn rebase_immutable(moved: Target, onto: Target, what: &str, place: &str, reason: &str) -> Self {
-		Self::plain(
+	/// it also asks where they go unless there is a place for them already, with what its sentence calls that
+	pub fn rebase_immutable(moved: Target, onto: Option<(Target, &str)>, what: &str, reason: &str) -> Self {
+		let fields = if onto.is_none() { vec![(Field::Bookmark, String::new())] } else { Vec::new() };
+		let (onto, place) = onto.unwrap_or((Target::Current, "the bookmark you pick"));
+		let question = Self::plain(
 			"Rebase Immutable Changes?",
 			format!(
 				"Moves {what} onto {place}. {reason}. Once you push this, everyone who has the old version ends up with both, and has to move their work over to the new one. Tags stay on the old version. Undo takes it back here."
 			),
 			"Rebase Anyway",
 			jj::Action::Rebase { moved: Moved::Immutable(moved), onto },
-		)
+		);
+		Self { fields, ..question }
 	}
 
 	/// asks where a copy of a change goes, which is empty right below the current one where that has all of it already
