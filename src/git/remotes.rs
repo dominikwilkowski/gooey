@@ -519,7 +519,7 @@ impl Repository {
 
 	/// refuses an address with the mark in it that the list of remotes shows where a secret is
 	/// the mark is the app's own and no part of an address, and written back it would take the place of a secret
-	fn takes_address(address: &OsStr) -> Result<(), Failure> {
+	pub(crate) fn takes_address(address: &OsStr) -> Result<(), Failure> {
 		let mut windows = address.as_bytes().windows(Redacted::MARKER.len());
 		if windows.any(|window| window == Redacted::MARKER) {
 			return Err(Failure::MarkInAddress);

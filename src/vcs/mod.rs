@@ -32,7 +32,7 @@ pub use {
 	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},
 	past::{Back, Past},
-	references::{Branch, Mapping, Place, References, RemoteBranch, Tag, Workspace},
+	references::{Branch, Gone, Mapping, Place, References, RemoteBranch, Tag, Workspace},
 	repository::Repository,
 	revision::{ChangeId, Immutable, Revision},
 	signature::{Signature, SignedBy},

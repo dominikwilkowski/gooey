@@ -7,7 +7,7 @@ use {
 			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
 			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
 		},
-		jj::{self, HeldBack, Step},
+		jj::{self, HeldBack, Named, Naming, Remoting, Step},
 		undo::JournalError,
 		update::UpdateError,
 		vcs::{
@@ -237,6 +237,7 @@ impl Samples {
 			Failure::NameTakenThere => [Failure::NameTakenThere],
 			Failure::OneFileThere => [Failure::OneFileThere],
 			Failure::StillFollowsTheOldName(_) => [Failure::StillFollowsTheOldName(Self::boxed())],
+			Failure::DeletedInPart(..) => [Failure::DeletedInPart(vec!["origin".into()], Self::boxed())],
 			Failure::NoOpenSsh(_) => [Failure::NoOpenSsh(ErrorKind::NotFound)],
 			Failure::Gpg(_) => [Failure::Gpg(BinaryError::Hangs)],
 			Failure::SettingsChangedSince => [Failure::SettingsChangedSince],
@@ -294,7 +295,7 @@ impl Samples {
 	pub fn news() -> News {
 		let branch = |name: &str, commit: &str| {
 			let (name, commit) = (name.into(), String::from(commit));
-			RemoteBranch { name, commit, immutable: None }
+			RemoteBranch { name, commit, immutable: None, is_tracked: false }
 		};
 		News::pretend(
 			vec![branch("origin/main", Self::HASH), branch("origin/main", Self::OTHER)],
@@ -591,6 +592,7 @@ impl Samples {
 	/// one of each that only jj can make
 	pub fn jj_actions() -> Vec<jj::Action> {
 		let change = || jj::Target::Change(String::from("kxqpwlmoyzrsntuvkxqpwlmoyzrsntuv"));
+		let topic = || Named::Bookmark("topic".into());
 		let push = |how| jj::Push { remote: "origin".into(), bookmark: "topic".into(), how };
 		let (was, message) = (|| String::from("The idea"), || String::from("A better idea"));
 		samples! {
@@ -618,6 +620,22 @@ impl Samples {
 			jj::Action::Duplicate { .. } => [
 				jj::Action::Duplicate { target: change(), onto: jj::Target::Current },
 			],
+			jj::Action::Name(_) => [
+				Naming::Create { name: topic(), target: change() },
+				Naming::Move { name: "topic".into(), anyway: false },
+				Naming::Rename { from: "topic".into(), to: "other".into() },
+				Naming::Delete { name: topic(), remotes: Vec::new() },
+				Naming::Push { name: Named::Tag("v1".into()), remote: "origin".into(), deletes: false },
+				Naming::Push { name: topic(), remote: "origin".into(), deletes: true },
+				Naming::Track { name: "topic".into(), remote: "origin".into(), tracks: true },
+				Naming::Track { name: "topic".into(), remote: "origin".into(), tracks: false },
+			].map(jj::Action::Name),
+			jj::Action::Remote(_) => [
+				Remoting::Add { name: "fork".into(), address: "../fork.git".into() },
+				Remoting::Edit { name: "fork".into(), fetch: Some("../other.git".into()), push: None },
+				Remoting::Rename { from: "fork".into(), to: "upstream".into() },
+				Remoting::Remove("fork".into()),
+			].map(jj::Action::Remote),
 			jj::Action::Track(_) => [jj::Action::Track(Self::path("film.mov"))],
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],

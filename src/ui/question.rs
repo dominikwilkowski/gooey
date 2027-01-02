@@ -12,7 +12,7 @@ use {
 			Action, AtStake, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits, PullFrom,
 			PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
-		jj,
+		jj::{self, Naming},
 		settings::{Hooked, SettingsFile, Ticks},
 		vcs::{self, Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
@@ -190,7 +190,7 @@ pub struct Answer {
 
 /// something that a dialog lets me tick
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tick {
+pub(super) enum Tick {
 	NeverAgain,
 	Commits,
 	Tracks,
@@ -216,13 +216,15 @@ enum Tick {
 	MergeCommit,
 	/// a branch goes also where nothing else holds its commits
 	ForcesDeletion,
+	/// what is deleted here goes from its remotes too
+	PushesDeletion,
 	/// the files stay as they are when a branch is reset
 	KeepsChanges,
 }
 
 /// a box to tick in a dialog, with the words beside it and below them what it is for
 #[derive(Clone, Debug)]
-struct TickBox {
+pub(super) struct TickBox {
 	tick: Tick,
 	label: String,
 	purpose: Option<&'static str>,
@@ -994,7 +996,7 @@ impl Question {
 	}
 
 	/// what stands in one of the fields, and nothing where the question has no such field
-	fn written<'texts>(&self, field: Field, texts: &'texts [&str]) -> Option<&'texts str> {
+	pub(super) fn written<'texts>(&self, field: Field, texts: &'texts [&str]) -> Option<&'texts str> {
 		let mut fields = self.fields.iter().zip(texts);
 		let ((_, shown), text) = fields.find(|((asked, _), _)| *asked == field)?;
 		// what i leave alone stays as it is, such as the address of a folder whose name ends in a space
@@ -1002,8 +1004,14 @@ impl Question {
 	}
 
 	/// the boxes of the question, by what its fields hold
-	fn tick_boxes(&self, texts: &[&str]) -> Vec<TickBox> {
+	pub(super) fn tick_boxes(&self, texts: &[&str]) -> Vec<TickBox> {
 		let only_applied = Some("If this is off, the changes are only staged and you commit them yourself.");
+		if let vcs::Action::Jj(jj::Action::Name(Naming::Delete { remotes, .. })) = &self.action
+			&& !remotes.is_empty()
+			&& !self.is_final
+		{
+			return vec![TickBox::new(Tick::PushesDeletion, "Push the Deletion", None)];
+		}
 		let Some(action) = self.action.git() else {
 			return Vec::new();
 		};
@@ -1138,7 +1146,7 @@ impl Question {
 
 	/// what a yes starts, by the boxes and the fields in the dialog, and nothing while a field that is needed is
 	/// empty
-	fn chosen(&self, ticks: &[bool], texts: &[&str]) -> Option<vcs::Action> {
+	pub(super) fn chosen(&self, ticks: &[bool], texts: &[&str]) -> Option<vcs::Action> {
 		match &self.action {
 			vcs::Action::Git(_) => self.answered(ticks, texts).map(vcs::Action::from),
 			vcs::Action::Jj(jj::Action::Fetch(_)) => {
@@ -1153,6 +1161,14 @@ impl Question {
 			}
 			vcs::Action::Jj(jj::Action::Duplicate { target, .. }) => {
 				Some(jj::Action::Duplicate { target: target.clone(), onto: self.destination(texts)? }.into())
+			}
+			vcs::Action::Jj(jj::Action::Name(naming)) => {
+				let boxes = self.tick_boxes(texts);
+				let pushes = TickBox::is_ticked(&boxes, ticks, Tick::PushesDeletion) != Some(false);
+				Some(jj::Action::Name(self.with_names(naming, texts, pushes)?).into())
+			}
+			vcs::Action::Jj(jj::Action::Remote(remoting)) => {
+				Some(jj::Action::Remote(self.with_remotes(remoting, texts)?).into())
 			}
 			// no other question about jj has a box or a field
 			action @ vcs::Action::Jj(_) => Some(action.clone()),

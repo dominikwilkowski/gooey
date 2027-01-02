@@ -855,6 +855,11 @@ impl History {
 		self.selected.as_deref()
 	}
 
+	/// the selected commit itself, and nothing when the list does not hold it
+	pub fn selected_commit(&self) -> Option<&Commit> {
+		Some(&self.commits.get(self.selected_row()?)?.commit)
+	}
+
 	/// where the selected commit stands in the list, and nothing when the list does not hold it
 	fn selected_row(&self) -> Option<usize> {
 		let selected = self.selected.as_ref()?;

@@ -343,6 +343,7 @@ mod tests {
 			immutable: None,
 			also_at: None,
 			behind: 0,
+			is_below: false,
 		};
 		let references = References {
 			branches: vec![branch("main", "b"), branch("topic", "a")],

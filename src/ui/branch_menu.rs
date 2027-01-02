@@ -86,6 +86,8 @@ impl BranchMenu {
 				&[&[Self::Fetch, Self::Prune], &[Self::PushAllTags], &[Self::EditConnection], &[Self::Delete, Self::Rename]]
 			}
 			BranchKind::Tag(_) => &[&[Self::CheckOut], &[Self::Publish], &[Self::Delete], &[Self::CreateBranch]],
+			// only jj has one of these, which has a menu of its own
+			BranchKind::Gone(_) => &[],
 			BranchKind::Commit => &[&[Self::CreateBranch, Self::CreateTag]],
 		}
 	}
@@ -192,7 +194,7 @@ impl BranchMenu {
 	}
 
 	/// one entry, which is gray where there is nothing to choose
-	fn item(
+	pub(super) fn item(
 		label: String,
 		chosen: impl Fn() -> Option<Chosen> + 'static,
 		session: &WeakEntity<Session>,

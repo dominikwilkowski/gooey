@@ -916,7 +916,7 @@ impl Session {
 			Target::Current => true,
 			Target::Change(letters) => letters == change,
 			Target::Commit(hash) => hash == commit,
-			Target::Bookmark(_) | Target::RemoteBookmark { .. } | Target::Tag(_) => false,
+			Target::Latest | Target::Bookmark(_) | Target::RemoteBookmark { .. } | Target::Tag(_) => false,
 		}
 	}
 

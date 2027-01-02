@@ -1,5 +1,5 @@
 use {
-	super::{Push, Repository, Step, operations::Operation},
+	super::{Named, Naming, Push, Remoting, Repository, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -56,6 +56,9 @@ pub enum Action {
 		target: Target,
 		onto: Target,
 	},
+	/// what has to do with a bookmark or a tag
+	Name(Naming),
+	Remote(Remoting),
 	/// takes a file into the current change that jj leaves out because of its size
 	Track(PathBuf),
 	/// lets go of every operation before this one, which no undo brings back
@@ -71,6 +74,8 @@ pub enum Action {
 pub enum Target {
 	/// the change that the files on the disk belong to
 	Current,
+	/// the same, or the one below it while the current one is only there for the next edit
+	Latest,
 	/// a change by all of its letters
 	Change(String),
 	/// one version of a change that has several, which the letters would name all of
@@ -111,7 +116,7 @@ impl Target {
 	/// the one commit that it stands for, where jj itself refuses a name that stands for two
 	pub(super) fn revset(&self) -> String {
 		match self {
-			Self::Current | Self::Change(_) | Self::Commit(_) => self.every(),
+			Self::Current | Self::Latest | Self::Change(_) | Self::Commit(_) => self.every(),
 			_ => format!("exactly({}, 1)", self.every()),
 		}
 	}
@@ -120,6 +125,7 @@ impl Target {
 	fn every(&self) -> String {
 		match self {
 			Self::Current => String::from("@"),
+			Self::Latest => String::from(Repository::CURRENT),
 			Self::Change(letters) => format!("change_id({letters})"),
 			Self::Commit(hash) => format!("commit_id({hash})"),
 			Self::Bookmark(name) => format!("bookmarks({})", Repository::exactly(name)),
@@ -133,7 +139,7 @@ impl Target {
 	/// its name, or the start of it, which is all that a line has room for
 	fn short(&self) -> Cow<'_, str> {
 		match self {
-			Self::Current => Cow::from("@"),
+			Self::Current | Self::Latest => Cow::from("@"),
 			Self::Change(name) | Self::Commit(name) => Cow::from(Commit::short(name)),
 			Self::Bookmark(name) | Self::Tag(name) => name.to_string_lossy(),
 			Self::RemoteBookmark { remote, name } => Cow::from(format!("{}@{}", name.display(), remote.display())),
@@ -170,6 +176,8 @@ impl Action {
 			Self::Abandon(target) => (["Abandoning", "Abandoned", "Abandon failed:"], named(target)),
 			Self::Revert(target) => (["Reverting", "Reverted", "Revert failed:"], named(target)),
 			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
+			Self::Name(naming) => naming.described(),
+			Self::Remote(remoting) => remoting.described(),
 			Self::Track(file) => (["Tracking", "Tracked", "Track failed:"], file.to_string_lossy().into_owned()),
 			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
@@ -178,6 +186,7 @@ impl Action {
 		let reach = match self {
 			Self::Fetch(_) => Reach::Fetch,
 			Self::Push(_) => Reach::Push,
+			Self::Name(naming) if naming.pushes() => Reach::Push,
 			_ => Reach::Local,
 		};
 		Described { reach, words, what }
@@ -188,9 +197,18 @@ impl Action {
 		// each of them can make another change the current one, and only what waits for a remote can be stopped
 		let stops = match self {
 			Self::Fetch(_) | Self::Push(_) => Stops::ByItself,
+			Self::Name(naming) if naming.pushes() => Stops::ByItself,
 			_ => Stops::Never,
 		};
-		Consequences { moves_head: true, stops, ..Consequences::default() }
+		let usual = Consequences { moves_head: true, stops, ..Consequences::default() };
+		match self {
+			Self::Name(Naming::Create { name: Named::Bookmark(name), .. }) => {
+				Consequences { makes_branch: Some(name.clone()), ..usual }
+			}
+			Self::Name(Naming::Rename { from, to }) => Consequences { renames: Some((from.clone(), to.clone())), ..usual },
+			Self::Name(Naming::Delete { name, .. }) => Consequences { deletes: Some(name.in_full()), ..usual },
+			_ => usual,
+		}
 	}
 }
 
@@ -296,6 +314,8 @@ impl Repository {
 				let duplicate = Invocation::jj(Effect::Writes, self.folder(), &["duplicate"]).option(place, onto.revset());
 				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
 			}
+			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
+			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
 			Action::Track(file) => {
 				let track = Invocation::jj(Effect::Writes, self.folder(), &["file", "track", "--include-ignored"]);
 				self.run_quietly(track.operand(Self::fileset(&file))?, &alone).await?;
@@ -337,9 +357,19 @@ impl Repository {
 
 	/// a command that moves changes or names, which the card says with a way back
 	/// `note` stands behind what the card says by itself
-	async fn run_as_a_step(&self, asked: Invocation, note: String, alone: &Arc<File>) -> Result<Done, Failure> {
+	pub(super) async fn run_as_a_step(
+		&self,
+		asked: Invocation,
+		note: String,
+		alone: &Arc<File>,
+	) -> Result<Done, Failure> {
 		let before = self.latest_operation().await?;
 		self.run_quietly(asked, alone).await?;
+		self.made_since(&before, note).await
+	}
+
+	/// the newest operation with its way back, where there is one since the other
+	pub(super) async fn made_since(&self, before: &str, note: String) -> Result<Done, Failure> {
 		let newest = self.operations("@", 1).await?.pop();
 		// an editor can save in between, and its edits are not what this did
 		let back = newest.filter(|newest| newest.id != before && !newest.is_save).and_then(Operation::taken_back);
@@ -373,6 +403,34 @@ impl Repository {
 			(false, true) => Ok(()),
 			(false, false) => Err(Failure::Refused(outcome)),
 		}
+	}
+
+	/// a push, after which a stop has the remote say what it took by then
+	pub(super) async fn push_to(
+		&self,
+		push: Invocation,
+		remote: &OsStr,
+		alone: &Arc<File>,
+		stopped: &Receiver<()>,
+	) -> Result<(), Failure> {
+		let pushed = self.on_a_remote(push, alone, stopped).await;
+		if pushed == Err(Failure::Stopped) {
+			let fetch = Invocation::jj(Effect::Writes, self.folder(), &["git", "fetch"]);
+			self.on_a_remote(fetch.option("--remote", Self::exactly(remote)), alone, stopped).await.ok();
+		}
+		pushed
+	}
+
+	/// whether other files than these changed since an operation, as by an editor that saved in between, so that the
+	/// way back to it would take edits along that nobody was asked about
+	pub(super) async fn others_changed(&self, since: &str, own: &[PathBuf]) -> Result<bool, Failure> {
+		let changed = |folder: &Path| {
+			let changed = Invocation::jj(Effect::Reads, folder, &["diff", "--to=@"]);
+			changed.option("--from", format!("at_operation({since}, @)")).option("--template", "path ++ \"\\0\"")
+		};
+		let changed = self.ask(changed).await?;
+		let mut changed = changed.split(|byte| *byte == 0).filter(|file| !file.is_empty());
+		Ok(changed.any(|changed| !own.iter().any(|own| own.as_os_str().as_bytes() == changed)))
 	}
 
 	/// brings the state back that a step leads to, unless something was done since, and gives the step that leads here
@@ -925,7 +983,7 @@ mod tests {
 
 	impl Sandbox {
 		/// what the undo button names, after the save that every refresh makes
-		fn jj_step(&self, folder: &Path) -> Step {
+		pub fn jj_step(&self, folder: &Path) -> Step {
 			smol::block_on(self.open_jj(folder).reading(false)).undoable.step.expect("something to take back")
 		}
 	}

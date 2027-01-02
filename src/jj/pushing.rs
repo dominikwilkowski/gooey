@@ -1,5 +1,5 @@
 use {
-	super::{Repository, Target},
+	super::{Named, Repository, Target},
 	crate::{
 		command::{Effect, Invocation},
 		vcs::{Commit, Failure, Field, Unreadable},
@@ -119,6 +119,17 @@ impl Repository {
 		Ok(Outgoing { changes, replaces })
 	}
 
+	/// undoes the operations behind this one after a remote refused to go along, unless something else happened since
+	/// what i wrote into a file meanwhile stays, because the files are left alone
+	pub(super) async fn take_back(&self, before: &str, seen: &str, alone: &Arc<File>) {
+		if self.latest_operation().await.is_ok_and(|now| now == seen) {
+			let back = ["operation", "restore", "--ignore-working-copy"];
+			if let Ok(back) = Invocation::jj(Effect::Writes, self.folder(), &back).operand(before) {
+				self.run_quietly(back, alone).await.ok();
+			}
+		}
+	}
+
 	pub(super) async fn is_nowhere(&self, revset: String) -> Result<bool, Failure> {
 		let log = |folder: &Path| Invocation::jj(Effect::Reads, folder, &["log", "--no-graph", "--template=commit_id"]);
 		Ok(self.ask(|folder| log(folder).option("--revisions", revset)).await?.is_empty())
@@ -142,6 +153,11 @@ impl Repository {
 				return Err(Failure::MovedSince);
 			}
 		}
+		let name = Named::Bookmark(push.bookmark.clone());
+		// jj makes no new bookmark on a remote that it isn't told to track there
+		if !matches!(push.how, How::New(_)) && self.is_nowhere(name.on(&push.remote)).await? {
+			self.track(&name, &push.remote, true, alone).await?;
+		}
 		let mut moved = None;
 		let to_remote = match &push.how {
 			How::AsItIs => to_remote.option("--bookmark", bookmark),
@@ -159,22 +175,15 @@ impl Repository {
 				to_remote.option("--named", format!("{name}={}", target.revset()))
 			}
 		};
-		match self.on_a_remote(to_remote, alone, stopped).await {
-			Err(Failure::Stopped) => {
-				// it can have landed by then, and only the remote knows
-				let fetch = asked(&["git", "fetch"]).option("--remote", Self::exactly(&push.remote));
-				self.on_a_remote(fetch, alone, stopped).await.ok();
-				Err(Failure::Stopped)
-			}
+		match self.push_to(to_remote, &push.remote, alone, stopped).await {
+			// it can have landed by then
+			Err(Failure::Stopped) => Err(Failure::Stopped),
 			Err(refused) => {
 				// a push that did nothing leaves the bookmark where it was
-				// what i wrote into a file meanwhile stays, because the files are left alone
 				if let Some(moved) = moved
 					&& let [before] = &moved.parents[..]
-					&& self.latest_operation().await.is_ok_and(|now| now == moved.id)
 				{
-					let back = asked(&["operation", "restore", "--ignore-working-copy"]).operand(before)?;
-					self.run_quietly(back, alone).await.ok();
+					self.take_back(before, &moved.id, alone).await;
 				}
 				Err(refused)
 			}

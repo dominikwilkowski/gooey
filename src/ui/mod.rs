@@ -49,6 +49,8 @@ mod message_editor;
 mod message_highlight;
 mod message_images;
 mod message_view;
+mod name_menu;
+mod naming_questions;
 mod off;
 mod open_menu;
 mod openssh_choice;
@@ -366,9 +368,9 @@ impl Gooey {
 			MenuItem::separator(),
 			MenuItem::action("Refresh", Refresh),
 		]);
-		let push = match tool {
-			Tool::Git => "Push HEAD…",
-			Tool::Jj => "Push Bookmark…",
+		let (push, creates) = match tool {
+			Tool::Git => ("Push HEAD…", "Create New Branch…"),
+			Tool::Jj => ("Push Bookmark…", "Create New Bookmark…"),
 		};
 		[
 			Menu::new("Gooey").items([
@@ -407,7 +409,7 @@ impl Gooey {
 				MenuItem::separator(),
 				MenuItem::action("Add New Remote…", AddRemote),
 				MenuItem::separator(),
-				MenuItem::action("Create New Branch…", CreateNewBranch),
+				MenuItem::action(creates, CreateNewBranch),
 				MenuItem::action("Create New Tag…", CreateNewTag),
 				MenuItem::action("Add New Worktree…", CreateNewWorktree),
 			]),

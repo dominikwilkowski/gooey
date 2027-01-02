@@ -69,14 +69,13 @@ impl Tree {
 	const FIRST: usize = 4;
 
 	pub fn all(tool: Tool, head: Option<&Head>, references: &References) -> [Self; 3] {
-		let tags = references.tags.iter().map(|tag| BranchRow::tag(&tag.name, tag.immutable));
 		let mine = match tool {
 			Tool::Git => "Branches",
 			Tool::Jj => "Bookmarks",
 		};
 		[
 			Self::of(mine, BranchRow::local(head, references), &[]),
-			Self::of("Tags", tags.collect(), &[]),
+			Self::of("Tags", BranchRow::tags(references), &[]),
 			Self::of("Remotes", BranchRow::remote(references), &references.remotes),
 		]
 	}

@@ -26,7 +26,7 @@ use {
 		git_notice::GitNotice,
 		history::History,
 		open_menu::OpenMenu,
-		push_view::{Closed, PushView},
+		push_view::{Closed, PushView, PushWanted},
 		question::Question,
 		quitting::Quitting,
 		related::Related,
@@ -47,7 +47,7 @@ use {
 	crate::{
 		command::{BinaryError, LogError, Runner},
 		git::{Action, Allowed, FetchFrom, PullFrom},
-		jj,
+		jj::{self, Named},
 		repository::Folder,
 		settings::{Settings, SettingsError, SettingsFile, Ticks},
 		vcs::{self, Failure, References, Status, Tool},
@@ -232,7 +232,10 @@ impl RenderOnce for SidebarRow {
 			.when(!self.selected && self.on_click.is_some(), |row| row.hover(|row| row.bg(Gooey::hovered(cx))))
 			.children(arrow)
 			.child(Icon::new(self.icon).small().text_color(quiet))
-			.child(div().flex_auto().truncate().child(self.label.clone()))
+			.child({
+				let label = div().flex_auto().truncate().child(self.label.clone());
+				label.when(self.marks.contains(&Mark::Gone), |label| label.text_color(quiet))
+			})
 			.children(Mark::behind(&self.marks, quiet))
 			.children(Mark::pill(&self.marks, around).filter(|_| !self.arrives))
 			.children(Mark::label(&self.marks, quiet).filter(|_| !self.arrives))
@@ -605,6 +608,7 @@ impl MainWindow {
 			// asked for wherever files or lines show, and shown in the history
 			cx.subscribe_in(&session, window, Self::show_wanted).detach();
 			cx.subscribe_in(&session, window, Self::show_file_history).detach();
+			cx.subscribe_in(&session, window, Self::show_push_wanted).detach();
 			let lines_unasked = self.settings.lines_unasked;
 			// one of jj has no place for it, so it waits until this is one of git again
 			let draft = has_index.then(|| self.drafts.remove(&folder)).flatten();
@@ -1091,8 +1095,18 @@ impl MainWindow {
 		self.ready()?.pushing.as_ref().map(|(view, _)| view.clone())
 	}
 
+	fn show_push_wanted(
+		&mut self,
+		_: &Entity<Session>,
+		wanted: &PushWanted,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		self.show_push(Some(wanted.clone()), window, cx);
+	}
+
 	/// shows what would be pushed of a change of jj, or of my latest one, in place of the view until that is over
-	fn show_push(&mut self, change: Option<jj::Target>, window: &mut Window, cx: &mut Context<Self>) {
+	fn show_push(&mut self, wanted: Option<PushWanted>, window: &mut Window, cx: &mut Context<Self>) {
 		let Some(Loaded::Ready(open)) = &mut self.open else {
 			return;
 		};
@@ -1102,7 +1116,7 @@ impl MainWindow {
 		}
 		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
 		let session = open.session.clone();
-		let view = cx.new(|cx| PushView::new(session.clone(), change, window, cx));
+		let view = cx.new(|cx| PushView::new(session.clone(), wanted, window, cx));
 		let closed = cx.subscribe_in(&view, window, |this, over, _: &Closed, window, cx| {
 			// another repository can be in sight by now, with a push of its own
 			if this.ready().and_then(|open| open.pushing.as_ref()).is_some_and(|(view, _)| view == over) {
@@ -1123,6 +1137,9 @@ impl MainWindow {
 
 	/// asks for a new branch, which starts at what is checked out unless i write something else
 	fn create_branch(&mut self, _: &CreateNewBranch, window: &mut Window, cx: &mut Context<Self>) {
+		if self.tool(cx) == Tool::Jj {
+			return self.create_name(Named::Bookmark(OsString::new()), window, cx);
+		}
 		if let Some(open) = self.ready() {
 			let question = Question::create_branch(&Self::checked_out(open, cx));
 			self.ask(question, window, cx);
@@ -1680,17 +1697,16 @@ impl MainWindow {
 			.child(div().invisible().group_hover(title, |arrow| arrow.visible()).child(Icon::new(arrow).xsmall()))
 			.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&folder, title, cx)))
 			.debug_selector(|| format!("heading {title}"));
-		if self.tool(cx) == Tool::Jj {
-			return heading.into_any_element();
-		}
 		let (target, creates, action): (_, _, Box<dyn gpui::Action>) = match title {
 			"Branches" => (Some(Target::Branches), "Create New Branch\u{2026}", Box::new(CreateNewBranch)),
+			"Bookmarks" => (None, "Create New Bookmark\u{2026}", Box::new(CreateNewBranch)),
 			"Tags" => (Some(Target::Tags), "Create New Tag\u{2026}", Box::new(CreateNewTag)),
 			Related::WORKTREES => (None, "Add New Worktree\u{2026}", Box::new(CreateNewWorktree)),
 			"Remotes" => (None, "Add New Remote\u{2026}", Box::new(AddRemote)),
 			_ => return heading.into_any_element(),
 		};
-		let heading = match target {
+		// nothing of jj can be dragged yet
+		let heading = match target.filter(|_| self.tool(cx) == Tool::Git) {
 			Some(target) => Self::drop_place(target, open, cx).on(heading, cx),
 			None => heading,
 		};
@@ -1768,6 +1784,13 @@ impl MainWindow {
 				};
 				(icon, Some(is_open), Some(toggle))
 			}
+			(TreeKind::Name(_), Some(branch)) if let BranchKind::Gone(gone) = &branch.kind => {
+				let icon = match gone.name {
+					Named::Bookmark(_) => IconName::Bookmark,
+					Named::Tag(_) => IconName::Tag,
+				};
+				(icon, None, None)
+			}
 			(TreeKind::Name(_), Some(branch)) if !matches!(branch.kind, BranchKind::Server(_)) => {
 				// a click shows the history of the branch, and a double click checks one of mine out
 				let is_tag = matches!(branch.kind, BranchKind::Tag(_));
@@ -1819,7 +1842,7 @@ impl MainWindow {
 				.filter(|branch| is_git && (!session.moves_head() || !branch.marks.contains(&Mark::Head)))
 				.map(|branch| Self::drop_place(Target::Row(branch), open, cx)),
 		};
-		match branch.clone().filter(|_| is_git) {
+		match branch.clone() {
 			None => sidebar_row.into_any_element(),
 			Some(branch) => self.with_menu(path, sidebar_row, branch, open, cx),
 		}
@@ -1828,10 +1851,13 @@ impl MainWindow {
 	/// a row with the menu of what it stands for, or of everything that is picked where the row is one of several
 	fn with_menu(&self, path: String, drawn: SidebarRow, row: BranchRow, open: &Open, cx: &Context<Self>) -> AnyElement {
 		let session = open.session.downgrade();
-		let (main, is_picked) = (cx.weak_entity(), drawn.selected);
+		let (main, is_picked, is_jj) = (cx.weak_entity(), drawn.selected, self.tool(cx) == Tool::Jj);
 		let drawn = div().id(drawn.index).child(drawn);
 		// what goes with the row is looked for only now, because the rows are drawn far more often
 		RowMenu::new(drawn, path, Outline::Sidebar, move |menu, window, cx| {
+			if is_jj {
+				return BranchMenu::filled_for_jj(menu, &row, &session, window, cx);
+			}
 			let several = main.read_with(cx, |main, cx| {
 				let open = main.ready().filter(|_| is_picked);
 				open.map(|open| main.picked_to_delete(open, cx))
@@ -2075,16 +2101,16 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::pull))
 					.on_action(cx.listener(Self::quick_pull))
 					.on_action(cx.listener(Self::quick_push))
-					.on_action(cx.listener(Self::create_tag))
 					.on_action(cx.listener(Self::create_worktree))
 					.on_action(cx.listener(Self::publish_tag))
-					.on_action(cx.listener(Self::add_remote))
+			})
+			.when(self.ready().is_some(), |window| {
+				window.on_action(cx.listener(Self::create_tag)).on_action(cx.listener(Self::add_remote))
 			})
 			.when(is_git, |window| {
 				window
 					.on_action(cx.listener(|this, _: &StageAll, _, cx| this.act(Action::StageAll, cx)))
 					.on_action(cx.listener(|this, _: &UnstageAll, _, cx| this.act(Action::UnstageAll, cx)))
-					.on_action(cx.listener(Self::create_branch))
 					.on_action(cx.listener(Self::check_out_revision))
 					.on_action(cx.listener(Self::save_stash))
 					.on_action(cx.listener(Self::apply_stash))
@@ -2092,6 +2118,7 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::discard_all))
 					.on_action(cx.listener(Self::show_head_branch))
 			})
+			.on_action(cx.listener(Self::create_branch))
 			.when(can_fetch, |window| window.on_action(cx.listener(Self::fetch)).on_action(cx.listener(Self::quick_fetch)))
 			.on_action(cx.listener(Self::commit))
 			.on_action(cx.listener(Self::focus_commit))
@@ -6434,7 +6461,16 @@ mod tests {
 				on.map(|(name, _)| name).collect::<Vec<_>>()
 			})
 		};
-		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Push Bookmark\u{2026}", "Rebase\u{2026}", "Describe\u{2026}"];
+		let of_jj = [
+			"Fetch\u{2026}",
+			"Quick Fetch",
+			"Push Bookmark\u{2026}",
+			"Add New Remote\u{2026}",
+			"Create New Bookmark\u{2026}",
+			"Create New Tag\u{2026}",
+			"Rebase\u{2026}",
+			"Describe\u{2026}",
+		];
 		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
 		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
@@ -6478,7 +6514,7 @@ mod tests {
 			let of_git = of_git.filter(|(_, action)| !window.is_action_available(&**action, cx));
 			of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>()
 		});
-		assert!(keys.len() > 8, "{keys:?}");
+		assert!(keys.len() > 6, "{keys:?}");
 		for key in keys.iter().map(String::as_str).chain(["cmd-0"]) {
 			shown.cx.simulate_keystrokes(key);
 			shown.cx.run_until_parked();

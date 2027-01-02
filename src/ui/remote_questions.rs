@@ -36,7 +36,7 @@ impl RemoteTask {
 			Self::Edit => {
 				let mut remotes = repository.remotes().await?.into_iter();
 				let remote = remotes.find(|remote| remote.name == name);
-				Question::edit_remote(remote.ok_or(Failure::RemoteSetElsewhere)?)
+				Question::edit_remote(remote.ok_or(Failure::RemoteSetElsewhere)?, Question::WITHOUT_PUSH)
 			}
 			Self::Rename => {
 				let goes = repository.goes_with_remote(&name).await?;
@@ -66,8 +66,12 @@ impl Question {
 		}
 	}
 
+	/// what the question about the addresses says of the one for pushes in git
+	pub(super) const WITHOUT_PUSH: &'static str = " Without a push URL, pushes go to the same URL as fetches.";
+
 	/// asks for the addresses of a remote, of which the one for pushes only shows where there is one of its own
-	fn edit_remote(remote: Remote) -> Self {
+	/// `of_push` is what there is to know where a push has a url of its own
+	pub(super) fn edit_remote(remote: Remote, of_push: &'static str) -> Self {
 		let first = |addresses: &[String]| addresses.first().cloned().unwrap_or_default();
 		let (fetch, push) = (first(&remote.fetch), first(&remote.push));
 		let marker = String::from_utf8_lossy(Redacted::MARKER);
@@ -77,7 +81,7 @@ impl Question {
 				" \u{201c}{marker}\u{201d} stands for a password or token. It stays as long as you don't change that URL."
 			)
 		});
-		let own = (!remote.push.is_empty()).then_some(" Without a push URL, pushes go to the same URL as fetches.");
+		let own = (!remote.push.is_empty()).then_some(of_push);
 		let mut fields = vec![(Field::Address, fetch.clone())];
 		fields.extend(own.map(|_| (Field::PushAddress, push.clone())));
 		Self {
@@ -259,7 +263,18 @@ impl Session {
 			RemoteTask::RenameBranch => "Rename Remote Branch",
 			RemoteTask::DeleteBranch => "Delete Remote Branch",
 		};
-		let look = move |repository: Repository| task.question(repository, name);
+		let of_jj = session.read_with(cx, |session, _| session.repository.jj().is_some()).unwrap_or_default();
+		// jj has the same dialog for the addresses, and asks about everything else without a look before
+		let look = move |repository: Repository| async move {
+			match task {
+				RemoteTask::Edit if of_jj => {
+					let mut remotes = repository.remotes().await?.into_iter();
+					let remote = remotes.find(|remote| remote.name == name);
+					Ok(Question::edit_remote_jj(remote.ok_or(Failure::RemoteSetElsewhere)?))
+				}
+				_ => task.question(repository, name).await,
+			}
+		};
 		Self::look(this, what, window, cx, look, move |question, window, cx| Self::ask(&session, question, window, cx));
 	}
 }

@@ -4,6 +4,7 @@ mod browsing;
 mod details;
 mod history;
 mod names;
+mod naming;
 mod operations;
 mod pushing;
 mod reading;
@@ -26,6 +27,7 @@ use {
 };
 pub use {
 	action::{Action, Moved, Target},
+	naming::{Named, Naming, Remoting},
 	operations::{Operation, Step},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},

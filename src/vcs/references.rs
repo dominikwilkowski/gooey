@@ -1,6 +1,6 @@
 use {
 	super::{Field, Immutable, Upstream},
-	crate::command::Redacted,
+	crate::{command::Redacted, jj::Named},
 	std::{
 		ffi::{OsStr, OsString},
 		fmt::{self, Display, Formatter},
@@ -25,6 +25,8 @@ pub struct Branch {
 	pub also_at: Option<Vec<String>>,
 	/// how many changes lead from a bookmark of jj to the current one, which bookmarks don't follow by themselves
 	pub behind: usize,
+	/// whether the current change of jj stands on top of it, or right there
+	pub is_below: bool,
 }
 
 /// a branch on a remote, named with its remote in front as in `origin/main`
@@ -33,6 +35,8 @@ pub struct RemoteBranch {
 	pub name: OsString,
 	pub commit: String,
 	pub immutable: Option<Immutable>,
+	/// whether a bookmark of jj with the same name goes along with it
+	pub is_tracked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +47,15 @@ pub struct Tag {
 	/// what the tag leads to in the end, which is the commit that the history shows the tag at
 	pub commit: String,
 	pub immutable: Option<Immutable>,
+	/// the remotes that have it too, as far as jj knows
+	pub remotes: Vec<OsString>,
+}
+
+/// a name that was deleted here with jj and is still there on these remotes, until that is pushed too
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+	pub name: Named,
+	pub remotes: Vec<OsString>,
 }
 
 /// one of the folders that share a repository of jj, each with a current change of its own
@@ -73,6 +86,8 @@ pub struct References {
 	pub github_name: Option<String>,
 	/// the workspaces of jj
 	pub workspaces: Vec<Workspace>,
+	/// what was deleted here with jj and not on every remote yet
+	pub gone: Vec<Gone>,
 }
 
 impl References {

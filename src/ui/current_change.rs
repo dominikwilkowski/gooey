@@ -282,6 +282,7 @@ mod tests {
 			immutable: None,
 			also_at: None,
 			behind,
+			is_below: false,
 		};
 		let mut references = References::default();
 		assert!(CurrentChange::closest(&references, "here").is_none());

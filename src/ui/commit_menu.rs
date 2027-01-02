@@ -1,7 +1,7 @@
 use {
 	super::{
-		branch_menu::BranchMenu, describe_area::DescribeWanted, history::When, off::Off, question::Question,
-		remote_questions::RemoteTask, session::Session, worktree_sheet::WorktreeSheet,
+		branch_menu::BranchMenu, describe_area::DescribeWanted, history::When, off::Off, push_view::PushWanted,
+		question::Question, remote_questions::RemoteTask, session::Session, worktree_sheet::WorktreeSheet,
 	},
 	crate::{
 		git::Action,
@@ -47,6 +47,8 @@ pub enum Chosen {
 	Ask(Box<Question>),
 	/// the description of this change stands in fields from then on
 	Describe(String),
+	/// shows what a push of it brings, before anything goes
+	Push(PushWanted),
 	/// asks before some branches of mine go
 	Delete(Vec<OsString>),
 	/// asks for a worktree that has to do with a branch
@@ -66,6 +68,9 @@ impl Chosen {
 			Self::Describe(commit) => {
 				session.update(cx, |_, cx| cx.emit(DescribeWanted(commit))).ok();
 			}
+			Self::Push(wanted) => {
+				session.update(cx, |_, cx| cx.emit(wanted)).ok();
+			}
 			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
 			Self::Worktree(branch) => WorktreeSheet::ask(session, branch, window, cx),
 			Self::AboutRemote(task, name) => Session::ask_about_remote(session, task, name, window, cx),
@@ -82,11 +87,12 @@ impl CommitMenu {
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
 	];
-	const OF_JJ: [&'static [Self]; 4] = [
+	const OF_JJ: [&'static [Self]; 5] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
 		&[Self::New, Self::Edit],
 		&[Self::Describe, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
+		&[Self::CreateBranch, Self::CreateTag],
 	];
 
 	fn groups(tool: Tool) -> &'static [&'static [Self]] {
@@ -118,6 +124,10 @@ impl CommitMenu {
 			Self::Revert if commit.revision.is_some() => of_change("Revert"),
 			Self::Revert => format!("{}\u{2026}", named("Revert")),
 			Self::CherryPick => format!("{}\u{2026}", named("Cherry-Pick")),
+			Self::CreateBranch if commit.revision.is_some() => {
+				format!("{}\u{2026}", of_change("Create New Bookmark at"))
+			}
+			Self::CreateTag if commit.revision.is_some() => format!("{}\u{2026}", of_change("Create New Tag at")),
 			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
 			Self::CreateTag => format!("{}\u{2026}", named("Create New Tag from")),
 		}
@@ -155,6 +165,11 @@ impl CommitMenu {
 	/// the change id as jj takes it, also where the change has several versions
 	fn change(commit: &Commit) -> Option<String> {
 		commit.revision.as_ref().map(|revision| revision.change.to_string())
+	}
+
+	/// what a change is for jj, and how a dialog names it
+	pub fn of_change(commit: &Commit) -> (Target, String) {
+		(Self::target(commit), format!("\u{201c}{}\u{201d}", Self::short(commit)))
 	}
 
 	/// the start of the change id, as far as the lists show it
@@ -307,6 +322,8 @@ mod tests {
 				"Abandon \u{201c}kkkkkkkk/1\u{201d}",
 				"Revert \u{201c}kkkkkkkk/1\u{201d}",
 				"Duplicate \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Create New Bookmark at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Create New Tag at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 			]
 		);
 		let (copies, actions) = entries.split_at(3);

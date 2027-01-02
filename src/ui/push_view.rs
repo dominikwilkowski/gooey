@@ -37,6 +37,16 @@ use {
 
 type Names = SelectState<SearchableVec<Choice>>;
 
+/// what was picked in a menu to be pushed
+#[derive(Clone, Debug)]
+pub struct PushWanted {
+	pub change: Target,
+	/// the bookmark that stands there and the remote that it most likely goes to, where it was a bookmark
+	pub picked: Option<(OsString, OsString)>,
+}
+
+impl EventEmitter<PushWanted> for Session {}
+
 /// one of the ways to push the bookmark that is chosen
 struct Way {
 	how: How,
@@ -97,7 +107,14 @@ impl PushView {
 	/// how many names a list has before it gets a field to search them
 	const IN_SIGHT: usize = 8;
 
-	pub fn new(session: Entity<Session>, change: Option<Target>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+	pub fn new(
+		session: Entity<Session>,
+		wanted: Option<PushWanted>,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) -> Self {
+		let (change, picked) = wanted.map(|wanted| (wanted.change, wanted.picked)).unzip();
+		let (bookmark, remote) = picked.flatten().unzip();
 		let name = cx.new(|cx| InputState::new(window, cx));
 		let hearing = [
 			cx.subscribe_in(&session, window, |this, _, _: &Refreshed, window, cx| this.read(window, cx)),
@@ -114,9 +131,9 @@ impl PushView {
 			operation: None,
 			offer: Loaded::Loading,
 			bookmarks: Vec::new(),
-			bookmark: None,
+			bookmark,
 			remotes: Vec::new(),
-			remote: OsString::new(),
+			remote: remote.unwrap_or_default(),
 			lists: None,
 			name,
 			ways: Loaded::Loading,
@@ -177,7 +194,7 @@ impl PushView {
 			let name = offer.name.clone();
 			self.name.update(cx, |input, cx| input.set_value(name, window, cx));
 		}
-		if self.lists.is_none() || !bookmarks.contains(&self.bookmark) {
+		if (self.lists.is_none() && self.bookmark.is_none()) || !bookmarks.contains(&self.bookmark) {
 			self.bookmark = closest.first().cloned();
 			(self.way, self.leaves) = (0, None);
 		}
@@ -634,8 +651,8 @@ impl Render for PushView {
 #[cfg(test)]
 mod tests {
 	use {
-		super::PushView,
-		crate::{sandbox::Sandbox, ui::main_window::Shown},
+		super::{PushView, PushWanted},
+		crate::{jj::Target, sandbox::Sandbox, ui::main_window::Shown},
 		gpui::{Entity, Modifiers, TestAppContext},
 		std::{fs, path::Path},
 	};
@@ -704,6 +721,36 @@ mod tests {
 		shown.until("closed", |shown| shown.push_view().is_none().then_some(()));
 		assert_eq!(sandbox.on_remote("main"), two);
 		assert_eq!(sandbox.jj_states(&folder), states + 2);
+	}
+
+	#[test]
+	fn take_in_test_bookmark_picked_in_the_sidebar_shows_what_its_remote_loses_and_reaches_a_second_one() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.with_remote("second");
+		sandbox.jj(&folder, &["git", "remote", "add", "second", "../second.git"]);
+		sandbox.jj_commit(&folder, "work");
+		sandbox.jj(&folder, &["bookmark", "create", "work", "--revision=@-"]);
+		sandbox.jj(&folder, &["git", "push", "--remote=origin", "--bookmark=work"]);
+		sandbox.jj(&folder, &["describe", "work", "--message=work again"]);
+		let work = sandbox.jj_id(&folder, "work");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
+		for (remote, replaces) in [("origin", 1), ("second", 0)] {
+			let picked = Some(("work".into(), remote.into()));
+			let wanted = PushWanted { change: Target::Bookmark("work".into()), picked };
+			session.update(shown.cx, |_, cx| cx.emit(wanted));
+			let view = shown.looked();
+			view.read_with(shown.cx, |view, _| {
+				assert_eq!((view.bookmark.as_deref(), &*view.remote), (Some("work".as_ref()), remote.as_ref()));
+				assert_eq!(view.way().expect("a way").brings.replaces, replaces);
+			});
+			shown.click("push bookmark", Modifiers::none());
+			shown.until("closed", |shown| shown.push_view().is_none().then_some(()));
+		}
+		let there = sandbox.text(&sandbox.root().join("second.git"), &["rev-parse", "refs/heads/work"]);
+		assert_eq!((sandbox.on_remote("work"), there), (work.clone(), work));
 	}
 
 	#[test]

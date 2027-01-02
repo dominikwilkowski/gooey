@@ -5,13 +5,15 @@ use {
 	},
 	crate::{
 		git::{Action, MergeCommit},
-		jj,
+		jj::{self, Named, Target},
 		settings::Ticks,
 		ui::{
 			AddRemote, CreateNewTag, DeleteBranches, Merge, OpenInTerminal, PublishTag, QuickMerge, QuickRebase, Rebase,
 			RenameBranch, ShowInFinder,
+			commit_menu::CommitMenu,
 			dragged::Dragged,
 			history::History,
+			name_menu::NameMenu,
 			question::Question,
 			related::{RelatedMenu, RelatedRow},
 			session::{Deleted, Loaded, Made, Renamed, Session},
@@ -52,13 +54,14 @@ impl Line {
 		})
 	}
 
-	/// the branch or the tag that can be picked here, which a remote can't, because it has no history of its own
+	/// the branch or the tag that can be picked here, which a remote and a name that is gone can't, because they have no
+	/// history of their own
 	fn picks(&self) -> Option<&BranchRow> {
 		let Self::Tree(line) = self else {
 			return None;
 		};
 		let row = line.branch.as_ref()?;
-		(!matches!(row.kind, BranchKind::Server(_))).then_some(row)
+		(!matches!(row.kind, BranchKind::Server(_) | BranchKind::Gone(_))).then_some(row)
 	}
 }
 
@@ -230,12 +233,25 @@ impl MainWindow {
 
 	/// asks for a new tag, at the commit that is selected while the history is in sight
 	pub(super) fn create_tag(&mut self, _: &CreateNewTag, window: &mut Window, cx: &mut Context<Self>) {
+		if self.tool(cx) == Tool::Jj {
+			return self.create_name(Named::Tag(OsString::new()), window, cx);
+		}
 		if let Some(open) = self.ready() {
 			let selected = open.history.read(cx).selected();
 			let selected = selected.filter(|_| self.section == Section::History);
 			let revision = selected.map_or_else(|| Self::checked_out(open, cx), String::from);
 			self.ask(Question::create_tag(&revision), window, cx);
 		}
+	}
+
+	/// asks for the name of a bookmark or a tag at the change that is selected in the history, or at my latest one
+	pub(super) fn create_name(&self, name: Named, window: &mut Window, cx: &mut Context<Self>) {
+		let selected = self
+			.ready()
+			.filter(|_| self.section == Section::History)
+			.and_then(|open| open.history.read(cx).selected_commit().map(CommitMenu::of_change));
+		let (target, place) = selected.unwrap_or_else(|| (Target::Latest, String::from("your latest change")));
+		self.ask(Question::create_name(name, target, &place), window, cx);
 	}
 
 	/// asks which tag goes to a remote, starting with the one that is picked
@@ -248,7 +264,11 @@ impl MainWindow {
 	}
 
 	pub(super) fn add_remote(&mut self, _: &AddRemote, window: &mut Window, cx: &mut Context<Self>) {
-		self.ask(Question::add_remote(), window, cx);
+		let question = match self.tool(cx) {
+			Tool::Git => Question::add_remote(),
+			Tool::Jj => Question::add_remote_jj(),
+		};
+		self.ask(question, window, cx);
 	}
 
 	pub(super) fn show_in_finder(&mut self, _: &ShowInFinder, _: &mut Window, cx: &mut Context<Self>) {
@@ -400,13 +420,25 @@ impl MainWindow {
 		if let Some(row) = self.picked_related(cx) {
 			return self.follow_related(RelatedMenu::Remove, &row, window, cx);
 		}
-		// what is asked and done below is for git alone
 		if self.tool(cx) == Tool::Jj {
-			return;
+			return self.choose_for_picked(NameMenu::Delete, window, cx);
 		}
 		if let Some(open) = self.ready() {
 			let branches = self.picked_to_delete(open, cx);
 			Session::delete_branches(&open.session.downgrade(), branches, window, cx);
+		}
+	}
+
+	/// does what an entry of the menu does for the bookmark or the tag whose history is in sight
+	fn choose_for_picked(&self, entry: NameMenu, window: &mut Window, cx: &mut Context<Self>) {
+		let chosen = self.ready().and_then(|open| {
+			let picked = self.picked(open, cx)?;
+			let row = self.listed(open, cx).into_iter().find(|row| row.reference == picked)?;
+			let references = open.session.read(cx).references.ready()?;
+			Some((entry.of_row(&row, references)?, open.session.downgrade()))
+		});
+		if let Some((chosen, session)) = chosen {
+			chosen.follow(&session, window, cx);
 		}
 	}
 
@@ -417,7 +449,7 @@ impl MainWindow {
 			return self.follow_related(RelatedMenu::Open, &row, window, cx);
 		}
 		if self.tool(cx) == Tool::Jj {
-			return;
+			return self.choose_for_picked(NameMenu::Rename, window, cx);
 		}
 		let picked = self.ready().and_then(|open| {
 			let picked = self.picked(open, cx)?;
@@ -3321,7 +3353,7 @@ pub(super) mod tests {
 		assert_eq!(titles, ["Workspace", "Bookmarks", "Tags", "Remotes", "Workspaces"]);
 		assert_eq!(shown.tree("Bookmarks"), ["main", "mine"]);
 		assert_eq!(shown.tree("Tags"), ["v1"]);
-		// nothing that only git has begins with a click, a key or a menu in the rows
+		// nothing begins with two clicks, a drag or the keys of git in the rows, and the ones for a name ask first
 		let commands = sandbox.entries().len();
 		for (row, name) in [("Bookmarks main", "main"), ("Tags v1", "v1")] {
 			shown.click(row, Modifiers::none());
@@ -3339,10 +3371,15 @@ pub(super) mod tests {
 			}
 			shown.cx.run_until_parked();
 			assert!(shown.picked()[0].ends_with(name));
-			shown.cx.simulate_keystrokes("enter");
-			shown.cx.simulate_keystrokes("backspace");
-			shown.cx.run_until_parked();
-			assert!(!shown.asks(), "{name}");
+			// a tag has no other name to get
+			for (key, asks) in [("enter", name == "main"), ("backspace", true)] {
+				shown.cx.simulate_keystrokes(key);
+				shown.cx.run_until_parked();
+				assert_eq!(shown.asks(), asks, "{name} {key}");
+				shown.cx.simulate_keystrokes("escape");
+				shown.cx.run_until_parked();
+				shown.click(row, Modifiers::none());
+			}
 			shown.carry(row, "Workspace Working Copy", Modifiers::none());
 			assert_eq!(shown.lit(), Vec::<String>::new());
 			shown.drop("Workspace Working Copy", Modifiers::none());
@@ -3351,5 +3388,57 @@ pub(super) mod tests {
 		assert!(shown.session(|session| !session.is_busy() && session.report.is_none()));
 		let wrote = sandbox.entries().split_off(commands).into_iter().filter(|entry| entry.effect == Effect::Writes);
 		assert_eq!(wrote.count(), 0);
+	}
+	#[test]
+	fn create_name_test_bookmark_of_jj_is_made_renamed_and_deleted_from_the_keys() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "work");
+		let work = sandbox.jj_id(&folder, "@-");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.click("Workspace Working Copy", Modifiers::none());
+		shown.cx.simulate_keystrokes("cmd-b");
+		assert!(shown.asks());
+		shown.cx.simulate_input("fix-#12");
+		shown.cx.simulate_keystrokes("enter");
+		// the current change has nothing in it yet, so the name is for the one below
+		shown.place("Bookmarks fix-#12");
+		assert_eq!(sandbox.jj_id(&folder, "bookmarks(exact:\"fix-#12\")"), work);
+		shown.click("Bookmarks fix-#12", Modifiers::none());
+		shown.cx.simulate_keystrokes("enter");
+		shown.cx.simulate_input("topic");
+		shown.cx.simulate_keystrokes("enter");
+		shown.place("Bookmarks topic");
+		// it stays picked under its new name
+		assert_eq!(shown.picked(), ["refs/heads/topic"]);
+		shown.cx.simulate_keystrokes("backspace");
+		assert!(shown.asks());
+		shown.cx.simulate_keystrokes("enter");
+		shown.until("deleted", |shown| (shown.tree("Bookmarks") == ["main"]).then_some(()));
+		shown.click("undo reported", Modifiers::none());
+		shown.place("Bookmarks topic");
+		assert_eq!(sandbox.jj_id(&folder, "topic"), work);
+	}
+
+	#[test]
+	fn sidebar_test_bookmark_deleted_in_jj_stays_in_gray_until_its_remote_lost_it_too() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "work");
+		sandbox.jj(&folder, &["bookmark", "create", "work", "--revision=@-"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=work"]);
+		sandbox.jj(&folder, &["bookmark", "delete", "work"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		assert_eq!(shown.tree("Bookmarks"), ["main", "work"]);
+		assert!(!sandbox.on_remote("work").is_empty());
+		// it has no history of its own to pick
+		shown.click("Bookmarks work", Modifiers::none());
+		assert_eq!(shown.picked(), Vec::<String>::new());
+		shown.open_menu("Bookmarks work");
+		shown.cx.simulate_keystrokes("down enter");
+		shown.until("gone", |shown| (shown.tree("Bookmarks") == ["main"]).then_some(()));
+		assert_eq!(sandbox.on_remote("work"), "");
 	}
 }

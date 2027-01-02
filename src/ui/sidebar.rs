@@ -2,7 +2,8 @@ use {
 	super::Gooey,
 	crate::{
 		git::Action,
-		vcs::{Branch, Commit, Head, Immutable, References, Waiting},
+		jj::Named,
+		vcs::{Branch, Commit, Gone, Head, Immutable, References, Waiting},
 	},
 	gpui::{FontWeight, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px, rgb, white},
 	gpui_component::{Icon, Sizable, h_flex},
@@ -44,6 +45,8 @@ pub enum Mark {
 	Immutable(Immutable),
 	/// a bookmark of jj that was moved here and elsewhere, with the warning sign at the end of the row
 	InConflict,
+	/// it was deleted here and is still on a remote, in quiet words of their own
+	Gone,
 }
 
 impl Mark {
@@ -75,10 +78,11 @@ impl Mark {
 		})
 	}
 
-	/// how far a bookmark is behind, in quiet words
+	/// how far a bookmark is behind, or that it is gone, in quiet words
 	pub fn behind(marks: &[Self], color: Hsla) -> Option<impl IntoElement + use<>> {
 		let behind = marks.iter().find_map(|mark| match mark {
 			Self::Behind(count) => Some(format!("{count} behind")),
+			Self::Gone => Some(String::from("deleted")),
 			_ => None,
 		});
 		behind.map(|behind| div().flex_none().text_xs().text_color(color).child(behind))
@@ -96,7 +100,7 @@ impl Mark {
 			Self::Commits(waiting, count) => Some((Some(waiting.icon()), count.to_string())),
 			Self::Files(count) | Self::Stashes(count) => Some((None, count.to_string())),
 			Self::Waits => Some((Some(IconName::TriangleAlert), String::new())),
-			Self::Default | Self::Behind(_) | Self::Immutable(_) | Self::InConflict => None,
+			Self::Default | Self::Behind(_) | Self::Immutable(_) | Self::InConflict | Self::Gone => None,
 		});
 		let parts = words.enumerate().map(|(index, (icon, words))| {
 			h_flex()
@@ -164,6 +168,8 @@ pub enum BranchKind {
 	Tag(OsString),
 	/// the commit that is checked out while no branch is
 	Commit,
+	/// a name that was deleted here with jj and is still on a remote
+	Gone(Gone),
 }
 
 /// a branch, a tag or a remote as the sidebar lists it
@@ -203,7 +209,24 @@ impl BranchRow {
 			marks: Mark::of(branch, references),
 			kind: BranchKind::Local(branch.name.clone()),
 		});
-		detached.into_iter().chain(branches).collect()
+		detached.into_iter().chain(branches).chain(Self::gone(references, false)).collect()
+	}
+
+	/// the tags, and those that are only left on a remote
+	pub fn tags(references: &References) -> Vec<Self> {
+		let tags = references.tags.iter().map(|tag| Self::tag(&tag.name, tag.immutable));
+		tags.chain(Self::gone(references, true)).collect()
+	}
+
+	/// the bookmarks or the tags that were deleted here with jj and are still on a remote
+	fn gone(references: &References, are_tags: bool) -> impl Iterator<Item = Self> {
+		let gone = references.gone.iter().filter(move |gone| matches!(gone.name, Named::Tag(_)) == are_tags);
+		gone.map(|gone| Self {
+			name: gone.name.name().to_string_lossy().into_owned(),
+			reference: OsString::new(),
+			marks: vec![Mark::Gone],
+			kind: BranchKind::Gone(gone.clone()),
+		})
 	}
 
 	/// the name of a remote branch as git has it, with its remote in front
@@ -325,6 +348,7 @@ mod tests {
 				Mark::Behind(count) => format!("{count} behind"),
 				Mark::Immutable(_) => String::from("lock"),
 				Mark::InConflict => String::from("conflict"),
+				Mark::Gone => String::from("deleted"),
 			});
 			format!("{} [{}]", self.name, marks.collect::<Vec<_>>().join("|"))
 		}
@@ -519,6 +543,7 @@ mod tests {
 			immutable,
 			also_at,
 			behind,
+			is_below: false,
 		};
 		for (bookmark, drawn, sign) in [
 			(bookmark(0, None, None), "mine []", None),

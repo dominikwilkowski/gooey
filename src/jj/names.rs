@@ -2,7 +2,10 @@ use {
 	super::Repository,
 	crate::{
 		command::{Effect, Invocation},
-		vcs::{Branch, Failure, Field, Immutable, Place, References, RemoteBranch, Tag, Unreadable, Upstream, Workspace},
+		jj::Named,
+		vcs::{
+			Branch, Failure, Field, Gone, Immutable, Place, References, RemoteBranch, Tag, Unreadable, Upstream, Workspace,
+		},
 	},
 	smol::future,
 	std::{
@@ -19,6 +22,10 @@ struct Listed<'output> {
 	/// every place that it has, which are several in a conflict, and none where it was deleted here
 	commits: Vec<String>,
 	is_conflicted: bool,
+	/// whether one on a remote goes along with the one here, also where that was deleted
+	is_tracked: bool,
+	/// whether the current change stands on top of it
+	is_below: bool,
 	immutable: Option<Immutable>,
 	/// how far a bookmark of a remote is ahead of the one here that follows it, and how far behind
 	ahead_behind: Option<(usize, usize)>,
@@ -29,13 +36,15 @@ struct Listed<'output> {
 }
 
 impl<'output> Listed<'output> {
-	const TEMPLATE: [&'static str; 7] = [
+	const TEMPLATE: [&'static str; 9] = [
 		// without the quotes that jj puts around a name with a sign of its languages in it
 		"stringify(name)",
 		"if(remote, stringify(remote))",
 		"added_targets.map(|commit| if(commit, commit.commit_id())).join(\" \")",
 		"if(conflict, \"+\", \"-\")",
 		"if(remote && tracking_present, tracking_ahead_count.lower() ++ \" \" ++ tracking_behind_count.lower())",
+		"if(tracked, \"+\", \"-\")",
+		"if(!remote && normal_target, if(normal_target.contained_in(\"::@\"), \"+\", \"-\"), \"-\")",
 		// the trunk can be anything, and mostly names one bookmark or takes the first that is there of some
 		"if(remote && normal_target, if(normal_target.contained_in(\"trunk()\"), \
 		 if(stringify(name ++ \"@\" ++ remote) == config(\"revset-aliases.'trunk()'\").as_string(), \"2\", \"1\")))",
@@ -53,7 +62,7 @@ impl<'output> Listed<'output> {
 	}
 
 	fn parse(fields: &[&'output [u8]]) -> Option<Self> {
-		let [name, remote, commits, conflict, counts, trunk, behind, immutable] = fields else {
+		let [name, remote, commits, conflict, counts, tracked, below, trunk, behind, immutable] = fields else {
 			return None;
 		};
 		let counts = Field::split_once(counts, b" ");
@@ -63,11 +72,19 @@ impl<'output> Listed<'output> {
 			remote: str::from_utf8(remote).ok()?,
 			commits: commits.map(Field::hash).collect::<Option<_>>()?,
 			is_conflicted: *conflict == b"+",
+			is_tracked: *tracked == b"+",
+			is_below: *below == b"+",
 			immutable: Immutable::parse(immutable)?,
 			ahead_behind: counts.and_then(|(ahead, behind)| Some((Field::number(ahead)?, Field::number(behind)?))),
 			trunk: Field::number(trunk).unwrap_or(0),
 			behind: Field::number(behind).unwrap_or(0),
 		})
+	}
+
+	/// the remotes whose name goes along with the one here
+	fn tracked(there: &[&Self], name: &str) -> Vec<OsString> {
+		let there = there.iter().filter(|there| there.name == name && there.is_tracked && !there.commits.is_empty());
+		there.map(|there| OsString::from(there.remote)).collect()
 	}
 
 	/// the name with its remote in front, as the lists show it
@@ -86,8 +103,12 @@ impl References {
 	fn add_bookmarks(&mut self, listed: &[Listed]) {
 		let (there, here) = listed.iter().partition::<Vec<_>, _>(|bookmark| !bookmark.remote.is_empty());
 		for bookmark in here {
-			// one that was deleted here stays in the list until it is deleted on its remote too
 			let Some((commit, others)) = bookmark.commits.split_first() else {
+				// one that is in conflict with its deletion is none that only its remote has
+				if !bookmark.is_conflicted {
+					let remotes = Listed::tracked(&there, bookmark.name);
+					self.gone.push(Gone { name: Named::Bookmark(OsString::from(bookmark.name)), remotes });
+				}
 				continue;
 			};
 			let mut followed = there.iter().filter(|there| {
@@ -112,6 +133,7 @@ impl References {
 				immutable: bookmark.immutable,
 				also_at: bookmark.is_conflicted.then(|| others.to_vec()),
 				behind: bookmark.behind,
+				is_below: bookmark.is_below,
 			});
 		}
 		let default = there.iter().filter(|bookmark| bookmark.trunk > 0).max_by_key(|bookmark| {
@@ -121,7 +143,8 @@ impl References {
 		self.defaults.extend(default.map(|default| default.in_full()));
 		self.remote_branches.extend(there.iter().filter_map(|bookmark| {
 			let commit = bookmark.commits.first()?.clone();
-			Some(RemoteBranch { name: bookmark.in_full(), commit, immutable: bookmark.immutable })
+			let (immutable, is_tracked) = (bookmark.immutable, bookmark.is_tracked);
+			Some(RemoteBranch { name: bookmark.in_full(), commit, immutable, is_tracked })
 		}));
 		// my own settings of jj can name another order
 		self.branches.sort_by(|one, other| one.name.cmp(&other.name));
@@ -129,12 +152,17 @@ impl References {
 	}
 
 	fn add_tags(&mut self, listed: &[Listed]) {
-		let here = listed.iter().filter(|tag| tag.remote.is_empty());
-		self.tags.extend(here.filter_map(|tag| {
-			let commit = tag.commits.first()?.clone();
-			let (name, immutable) = (OsString::from(tag.name), tag.immutable);
-			Some(Tag { name, object: commit.clone(), commit, immutable })
-		}));
+		let (there, here) = listed.iter().partition::<Vec<_>, _>(|tag| !tag.remote.is_empty());
+		for tag in here {
+			let (name, remotes) = (OsString::from(tag.name), Listed::tracked(&there, tag.name));
+			match tag.commits.first() {
+				Some(commit) => {
+					let (object, commit, immutable) = (commit.clone(), commit.clone(), tag.immutable);
+					self.tags.push(Tag { name, object, commit, immutable, remotes });
+				}
+				None => self.gone.push(Gone { name: Named::Tag(name), remotes }),
+			}
+		}
 		self.tags.sort_by(|one, other| one.name.cmp(&other.name));
 	}
 }
@@ -161,7 +189,7 @@ impl Repository {
 	pub(super) async fn references(&self, operation: &str) -> Result<References, Failure> {
 		let (named, workspaces) = (Listed::template(), Self::template(&Workspace::TEMPLATE));
 		let bookmarks = self.list(operation, &["bookmark", "list", "--all-remotes"], &named);
-		let tags = self.list(operation, &["tag", "list"], &named);
+		let tags = self.list(operation, &["tag", "list", "--all-remotes"], &named);
 		let workspaces = self.list(operation, &["workspace", "list"], &workspaces);
 		let ((bookmarks, tags), (workspaces, remotes)) =
 			future::zip(future::zip(bookmarks, tags), future::zip(workspaces, self.git.remote_references())).await;

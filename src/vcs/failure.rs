@@ -249,6 +249,8 @@ pub enum Failure {
 	OneFileThere,
 	/// a branch was renamed on its remote, and what follows it here could not be told
 	StillFollowsTheOldName(Box<Self>),
+	/// a name was deleted here and on these remotes, and the next one said no
+	DeletedInPart(Vec<OsString>, Box<Self>),
 	/// openssh, which makes and checks the signatures, could not be started
 	NoOpenSsh(ErrorKind),
 	/// the gpg that git signs with gave no answer about its keys
@@ -387,6 +389,10 @@ impl Failure {
 				String::from("The branch was renamed on the remote, but one of your branches still tracks the old name."),
 				cause,
 			)),
+			Self::DeletedInPart(remotes, cause) => {
+				let on = remotes.iter().map(PathBuf::from).collect::<Vec<_>>();
+				Some((format!("It's gone here and on {}, but the next remote said no.", Self::named(&on)), cause))
+			}
 			Self::HookFailedAfterwards(refusal) => {
 				Some((String::from("The checkout went through, but then the post-checkout hook failed."), refusal))
 			}
@@ -439,8 +445,13 @@ impl Failure {
 
 	/// whether what was asked for went through, and only what goes with it did not
 	pub fn went_through(&self) -> bool {
-		matches!(self, Self::StillFollowsTheOldName(_) | Self::AbortedInPart(_) | Self::HookFailedAfterwards(_))
-			|| self.remark().is_some_and(|(_, cause)| cause.went_through())
+		matches!(
+			self,
+			Self::StillFollowsTheOldName(_)
+				| Self::DeletedInPart(..)
+				| Self::AbortedInPart(_)
+				| Self::HookFailedAfterwards(_)
+		) || self.remark().is_some_and(|(_, cause)| cause.went_through())
 	}
 
 	/// whether nothing failed but the hook that git runs after a checkout
@@ -767,6 +778,7 @@ impl Display for Failure {
 			Self::RebaseStopped(_)
 			| Self::StashKept { .. }
 			| Self::StillFollowsTheOldName(_)
+			| Self::DeletedInPart(..)
 			| Self::AbortedInPart(_)
 			| Self::HookFailedAfterwards(_)
 			| Self::UndoneUpTo { .. }

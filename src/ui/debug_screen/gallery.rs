@@ -453,6 +453,7 @@ impl Render for Drawings {
 			immutable: None,
 			also_at: None,
 			behind: 0,
+			is_below: false,
 		};
 		let references = References { branches: vec![main], ..References::default() };
 		let tool = DebugWindow::tool(cx);
