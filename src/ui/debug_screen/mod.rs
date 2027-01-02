@@ -226,7 +226,7 @@ impl DebugWindow {
 		});
 		Self::open(gooey, cx);
 		if env::args_os().nth(1).is_none() {
-			Practice::ManyChanges.open(gooey, cx);
+			Practice::Everyday.open(gooey, cx);
 		}
 	}
 
