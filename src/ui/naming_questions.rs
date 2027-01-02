@@ -61,15 +61,20 @@ impl Question {
 			Named::Bookmark(_) => ("Delete Bookmark", "Delete Bookmark"),
 			Named::Tag(_) => ("Delete Tag", "Delete Tag"),
 		};
-		let stays = match (&name, remotes.is_empty()) {
-			(_, false) => "Its changes stay, and so does the one on the remote until you push the deletion.",
-			(Named::Bookmark(_), true) => "Its changes stay.",
-			// one that came with git instead of jj can be on a remote without jj knowing of it
-			(Named::Tag(_), true) => {
-				"Its changes stay. jj doesn't know of this tag on any remote. If one has it anyway, it stays there."
-			}
+		let (here, stays) = match name {
+			Named::Bookmark(_) => ("", "Its changes stay."),
+			Named::Tag(_) => (" in this repository only", "The change it's on stays."),
 		};
-		let text = format!("Deletes the {} \u{201c}{}\u{201d}. {stays}", name.kind(), name.name().display());
+		let there = remotes.iter().map(|remote| format!("\u{201c}{}\u{201d}", remote.display())).collect::<Vec<_>>();
+		let there = match (&name, &there[..]) {
+			(Named::Bookmark(_), []) => String::new(),
+			// one that came with git instead of jj can be on a remote without jj knowing of it
+			(Named::Tag(_), []) => String::from(" If you pushed the tag before, the remote still has it."),
+			(_, [one]) => format!(" {one} keeps the {} until you push the deletion.", name.kind()),
+			(_, several) => format!(" {} keep the {} until you push the deletion.", several.join(" and "), name.kind()),
+		};
+		let here = if remotes.is_empty() { here } else { " in this repository" };
+		let text = format!("Deletes the {} \u{201c}{}\u{201d}{here}. {stays}{there}", name.kind(), name.name().display());
 		Self::plain(title, text, confirm, jj::Action::Name(Naming::Delete { name, remotes }))
 	}
 
@@ -234,6 +239,19 @@ mod tests {
 		assert_eq!(both.chosen(&[true], &[]), deleted(&remotes));
 		let here = Question::delete_name(name.clone(), Vec::new());
 		assert!(here.tick_boxes(&[]).is_empty());
+		let text = |name: Named, remotes: &[&str]| {
+			String::from(&*Question::delete_name(name, remotes.iter().map(OsString::from).collect()).text)
+		};
+		let tag = || Named::Tag(OsString::from("v1"));
+		assert_eq!(
+			text(tag(), &[]),
+			"Deletes the tag \u{201c}v1\u{201d} in this repository only. The change it's on stays. If you pushed the tag before, the remote still has it."
+		);
+		assert_eq!(
+			text(tag(), &["origin", "fork"]),
+			"Deletes the tag \u{201c}v1\u{201d} in this repository. The change it's on stays. \u{201c}origin\u{201d} and \u{201c}fork\u{201d} keep the tag until you push the deletion."
+		);
+		assert_eq!(text(name.clone(), &[]), "Deletes the bookmark \u{201c}topic\u{201d}. Its changes stay.");
 		assert_eq!(here.chosen(&[], &[]), deleted(&[]));
 		let there = Question::delete_remote_bookmark(OsStr::new("topic"), OsStr::new("origin"), true);
 		assert!(there.tick_boxes(&[]).is_empty());
