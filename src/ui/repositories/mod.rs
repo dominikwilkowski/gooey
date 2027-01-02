@@ -48,7 +48,7 @@ use {
 	rows::{Picked, Row},
 	smol::fs,
 	std::{
-		collections::HashSet,
+		collections::{HashMap, HashSet},
 		path::{Path, PathBuf},
 		sync::Arc,
 	},
@@ -105,8 +105,8 @@ pub struct RepositoriesView {
 	missing: HashSet<PathBuf>,
 	/// the listed folders that are repositories of jj
 	of_jj: HashSet<PathBuf>,
-	/// the folders whose disk has not answered yet, which are not asked about again
-	looking: HashSet<PathBuf>,
+	/// the folders whose disk has not answered yet, and whether they are to be asked about once more after that
+	looking: HashMap<PathBuf, bool>,
 	details: Option<(Folder, Loaded<Details>)>,
 	reading: Option<Task<()>>,
 	renaming: Option<Renaming>,
@@ -200,7 +200,7 @@ impl RepositoriesView {
 			split: cx.new(|_| ResizableState::default()),
 			missing: HashSet::new(),
 			of_jj: HashSet::new(),
-			looking: HashSet::new(),
+			looking: HashMap::new(),
 			details: None,
 			reading: None,
 			renaming: None,
@@ -306,33 +306,44 @@ impl RepositoriesView {
 		let listed = self.settings.repositories.listed().iter();
 		let folders = listed.map(|listed| listed.folder.clone());
 		for folder in folders.collect::<Vec<_>>() {
-			let path = AsRef::<Path>::as_ref(&folder).to_path_buf();
-			if !self.looking.insert(path.clone()) {
-				continue;
-			}
-			let look = smol::unblock(move || folder.is_missing());
-			cx.spawn(async move |this, cx| {
-				let (is_missing, tool) = (look.await, Tool::of(&path).await);
-				this
-					.update(cx, |this, cx| {
-						this.looking.remove(&path);
-						match tool {
-							Some(Tool::Jj) => this.of_jj.insert(path.clone()),
-							_ => this.of_jj.remove(&path),
-						};
-						let changed = match is_missing {
-							true => this.missing.insert(path),
-							false => this.missing.remove(&path),
-						};
-						if changed {
-							this.read_details(cx);
-							cx.notify();
-						}
-					})
-					.ok();
-			})
-			.detach();
+			self.look_at(folder, cx);
 		}
+	}
+
+	fn look_at(&mut self, folder: Folder, cx: &mut Context<Self>) {
+		let path = AsRef::<Path>::as_ref(&folder).to_path_buf();
+		// the answer on its way can be from before what this is asked for, so it is asked for once more then
+		if let Some(again) = self.looking.get_mut(&path) {
+			*again = true;
+			return;
+		}
+		self.looking.insert(path.clone(), false);
+		let asked = folder.clone();
+		let look = smol::unblock(move || asked.is_missing());
+		cx.spawn(async move |this, cx| {
+			let (is_missing, tool) = (look.await, Tool::of(&path).await);
+			this
+				.update(cx, |this, cx| {
+					let again = this.looking.remove(&path) == Some(true);
+					match tool {
+						Some(Tool::Jj) => this.of_jj.insert(path.clone()),
+						_ => this.of_jj.remove(&path),
+					};
+					let changed = match is_missing {
+						true => this.missing.insert(path),
+						false => this.missing.remove(&path),
+					};
+					if changed {
+						this.read_details(cx);
+						cx.notify();
+					}
+					if again {
+						this.look_at(folder, cx);
+					}
+				})
+				.ok();
+		})
+		.detach();
 	}
 
 	fn pick(&mut self, picked: Picked, cx: &mut Context<Self>) {
@@ -1324,6 +1335,24 @@ mod tests {
 			assert_eq!(shown.cx.did_prompt_for_paths(), locates, "{typed:?}");
 			if typed.trim().is_empty() {
 				assert_eq!(view.read_with(shown.cx, |view, _| view.picked.clone()), None);
+			}
+		}
+	}
+
+	#[gpui::test]
+	fn look_test_folder_that_goes_while_an_answer_is_on_its_way_is_asked_about_again(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.committed("going", &[("file", b"1\n")]);
+		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[&folder], cx);
+		shown.until(|view| view.looking.is_empty());
+		for _ in 0..20 {
+			let away = sandbox.root().join("away");
+			for (from, to, is_gone) in [(&folder, &away, true), (&away, &folder, false)] {
+				shown.view.update(shown.cx, |view, cx| view.look(cx));
+				fs::rename(from, to).expect("moved");
+				shown.view.update(shown.cx, |view, cx| view.look(cx));
+				shown.until(|view| view.looking.is_empty());
+				assert_eq!(shown.view.read_with(shown.cx, |view, _| view.is_missing(&Folder::of(&folder))), is_gone);
 			}
 		}
 	}
