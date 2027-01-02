@@ -35,7 +35,10 @@ impl Help {
 			Kind::ChangeId => "A change ID, or how it starts.",
 			Kind::CommitId => "A commit ID, or how it starts.",
 			Kind::Remote => "The name of a remote.",
-			Kind::File => "A file or a folder.",
+			Kind::File => {
+				"A file, or a folder with everything in it. With root-glob: in front it's a pattern, like \
+				 root-glob:\"**/*.rs\". Combine several with | and &, and leave some out with ~."
+			}
 			Kind::Content => "Text in a line of a file.",
 			Kind::Description => "Text in the description.",
 			Kind::AuthorName | Kind::CommitterName if kinds.len() > 1 => "A name or an email.",

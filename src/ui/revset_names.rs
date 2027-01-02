@@ -32,6 +32,7 @@ enum What {
 	Remote,
 	Person,
 	File,
+	Folder,
 	Change,
 	/// how a text is compared
 	Pattern,
@@ -51,6 +52,7 @@ impl What {
 			Self::Remote => IconName::Server,
 			Self::Person => IconName::User,
 			Self::File => IconName::File,
+			Self::Folder => IconName::Folder,
 			Self::Change => IconName::GitCommitHorizontal,
 			Self::Pattern => IconName::TextQuote,
 			Self::Date => IconName::Calendar,
@@ -117,6 +119,11 @@ impl Names {
 		("glob", "with * and ? for anything else"),
 		("regex", "a regular expression"),
 	];
+	/// what a file can be looked for with besides its name, where the cursor goes in front of the last quote
+	const FILESETS: [(&str, &str); 2] =
+		[("root-glob:\"\"", "with * and ** for anything else"), ("root-file:\"\"", "only a file, never a folder")];
+	/// how many folders show before all the files
+	const FOLDERS: usize = 3;
 	const DATES: [(&str, &str); 4] = [
 		("after:\"yesterday\"", "since yesterday"),
 		("after:\"1 week ago\"", "in the last seven days"),
@@ -214,6 +221,66 @@ impl Names {
 		names.take(if typed.is_empty() { Self::LATEST } else { Self::OFFERED }).collect()
 	}
 
+	/// the folders, the files and the patterns that fit, behind what says of which kind the name is or without that
+	fn filesets(&self, typed: &str, kind: Option<&str>) -> Vec<Name> {
+		let query = Query::new(typed);
+		let name = |what: What, label: String, text: String, about: &'static str, is_open: bool| Name {
+			what,
+			label: label.into(),
+			text,
+			about: about.into(),
+			is_open,
+		};
+		// the terminal can use the revset from any folder, so the path says where it begins
+		let path = |path: &str| match kind {
+			Some(_) => Invocation::quoted(path),
+			None => format!("root:{}", Invocation::quoted(path)),
+		};
+		let is_glob = typed.contains(['*', '?', '[', '{']);
+		let mut patterns = Vec::new();
+		if kind.is_none() {
+			// a short word can begin too much
+			let fits = |pattern: &str| typed.is_empty() || (typed.len() > 2 && pattern.contains(typed));
+			let fixed = Self::FILESETS.into_iter().filter(|(pattern, _)| fits(pattern));
+			patterns.extend(
+				fixed.map(|(pattern, about)| name(What::Pattern, String::from(pattern), String::from(pattern), about, true)),
+			);
+			if !typed.is_empty() {
+				let (inside, about) = match is_glob {
+					true => (String::from(typed), "every path like that"),
+					false => (format!("**/*{typed}*"), "every file with it in its name"),
+				};
+				let pattern = format!("root-glob:{}", Invocation::quoted(&inside));
+				patterns.push(name(What::Pattern, pattern.clone(), pattern, about, false));
+			}
+		}
+		if is_glob {
+			return patterns;
+		}
+		let files = self.files.iter().map(String::as_str);
+		let mut folders = Vec::new();
+		// these only ever mean a file
+		if !kind.is_some_and(|kind| kind.ends_with("file")) {
+			let ends = files.clone().flat_map(|file| file.match_indices('/').map(|(end, _)| &file[..end]));
+			let all = ends.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+			let found = match typed.is_empty() {
+				true => (0..all.len()).filter(|place| !all[*place].contains('/')).collect::<Vec<_>>(),
+				false => query.closest_files(all.iter().copied()),
+			};
+			folders.extend(
+				found.into_iter().take(Self::FOLDERS).map(|place| {
+					name(What::Folder, format!("{}/", all[place]), path(all[place]), "with everything in it", false)
+				}),
+			);
+		}
+		let room = Self::OFFERED.saturating_sub(folders.len() + patterns.len());
+		let found = query.closest_files(files).into_iter().take(room);
+		let found = found.map(|place| &self.files[place]);
+		folders.extend(found.map(|file| name(What::File, file.clone(), path(file), "", false)));
+		folders.extend(patterns);
+		folders
+	}
+
 	/// what fits where the cursor stands, the closest first
 	fn offer(&self, text: &str, cursor: usize) -> Offer {
 		let mut offer = Offer { text: String::from(text).into(), cursor, ..Offer::default() };
@@ -299,18 +366,8 @@ impl Names {
 		};
 		offer.names = order.into_iter().map(|place| fitting[place].clone()).collect();
 		if takes(Kind::File) {
-			let files = self.files.iter().map(String::as_str);
-			let order = match query.is_empty() {
-				true => (0..self.files.len().min(Self::OFFERED)).collect::<Vec<_>>(),
-				false => query.closest_files(files),
-			};
-			offer.names.extend(order.into_iter().take(Self::OFFERED + 1).map(|place| {
-				let file = &self.files[place];
-				// the terminal can use the revset from any folder, so the path says where it begins
-				let text = Invocation::quoted(file);
-				let text = if has_kind { text } else { format!("root:{text}") };
-				Name { what: What::File, label: file.clone().into(), text, about: SharedString::default(), is_open: false }
-			}));
+			let kind = text[..place.word.start].trim_end().strip_suffix(':').filter(|_| has_kind);
+			offer.names.extend(self.filesets(&place.typed, kind));
 		}
 		// where only an id fits all the words before the cursor look for it, although jj takes none of them
 		if takes(Kind::ChangeId) || takes(Kind::CommitId) {
@@ -601,8 +658,11 @@ impl Render for Suggestions {
 mod tests {
 	use {
 		super::{Names, Table, What},
-		crate::vcs::{ChangeId, Commit, Revision},
-		std::sync::Arc,
+		crate::{
+			sandbox::Sandbox,
+			vcs::{ChangeId, Commit, Revision},
+		},
+		std::{fs, sync::Arc},
 	};
 
 	impl Names {
@@ -665,6 +725,15 @@ mod tests {
 			("author(Ann|)", Some("author(\"Ann \\\"A\\\" Lee\")")),
 			("author(\"bot|\") & x", Some("author(exact:\"bot[bot]\") & x")),
 			("files(src/a|)", Some("files(root:\"src/a b.rs\")")),
+			// a folder stands for what is in it, and a sign of a pattern makes it one
+			("files(|)", Some("files(root:\"src\")")),
+			("files(sr|)", Some("files(root:\"src\")")),
+			("files(src & ~ma|)", Some("files(src & ~root:\"main\")")),
+			("files(root-file:sr|)", Some("files(root-file:\"src/a b.rs\")")),
+			("files(*.rs|)", Some("files(root-glob:\"*.rs\")")),
+			("files(glob|)", Some("files(root-glob:\"\")")),
+			("files(nowhere|)", Some("files(root-glob:\"**/*nowhere*\")")),
+			("diff_lines(x, sr|)", Some("diff_lines(x, root:\"src\")")),
 			("files(root:src/a|)", Some("files(root:\"src/a b.rs\")")),
 			("conf|", Some("conflicts()")),
 			("auth|(x)", Some("author(x)")),
@@ -689,6 +758,40 @@ mod tests {
 			("at_operation(|, @)", Some("at_operation(@, @)")),
 		] {
 			assert_eq!(names.first(typed).as_deref(), expected, "{typed}");
+		}
+	}
+
+	#[test]
+	fn filesets_test_jj_finds_with_each_of_them_what_the_list_says() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("filesets");
+		let files = ["foo/bar/baz", "foobar", "odd \"name\".rs", "src/a.rs", "src/foo", "src/inner/b.rs"];
+		for file in files {
+			fs::create_dir_all(folder.join(file).parent().expect("a folder")).expect("made");
+			fs::write(folder.join(file), file).expect("written");
+			sandbox.jj(&folder, &["commit", &*format!("--message={file}").leak()]);
+		}
+		let names = Names { files: Arc::new(files.map(String::from).to_vec()), ..Names::sample() };
+		for (typed, label, expected) in [
+			("fo", "foo/", &["foo/bar/baz"][..]),
+			("foo", "foobar", &["foobar"]),
+			("foo", "root-glob:\"**/*foo*\"", &["foobar", "src/foo"]),
+			("src/inn", "src/inner/", &["src/inner/b.rs"]),
+			("odd", "odd \"name\".rs", &["odd \"name\".rs"]),
+			("**/*.rs", "root-glob:\"**/*.rs\"", &["odd \"name\".rs", "src/a.rs", "src/inner/b.rs"]),
+			("src ~ inner", "src/inner/", &["src/a.rs", "src/foo"]),
+		] {
+			let text = format!("files({typed}");
+			let offer = names.offer(&text, text.len());
+			let name = offer.names.iter().find(|name| name.label == label);
+			let name = name.unwrap_or_else(|| panic!("{label} for {typed} in {:?}", offer.names));
+			let revset = [&text[..offer.word.start], &name.text, ")"].concat();
+			let log = ["log", "--no-graph", "--template=description", "--revisions", &*revset.clone().leak()];
+			let mut found = sandbox.jj(&folder, &log).output.split(|byte| *byte == b'\n').map(Vec::from).collect::<Vec<_>>();
+			found.retain(|line| !line.is_empty());
+			found.sort_unstable();
+			let found = found.into_iter().map(|line| String::from_utf8(line).expect("text")).collect::<Vec<_>>();
+			assert_eq!(found, expected, "{revset}");
 		}
 	}
 
