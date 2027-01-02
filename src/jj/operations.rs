@@ -62,7 +62,12 @@ pub struct Step {
 
 impl Moves {
 	fn of(description: &str) -> Self {
-		if description.starts_with("fetch from git remote") { Self::Both } else { Self::Here }
+		let words = description.split(' ').collect::<Vec<_>>();
+		match words[..] {
+			["fetch", "from", "git", ..] => Self::Both,
+			["track" | "untrack", "remote", ..] | [_, "git", "remote", ..] => Self::Remote,
+			_ => Self::Here,
+		}
 	}
 }
 
@@ -209,14 +214,6 @@ impl Operation {
 		self.description.strip_prefix("push ")?.rsplit_once(" to git remote ").map(|(_, remote)| remote)
 	}
 
-	/// whether it only had jj track a bookmark for this push, which can't go back where the push stays
-	fn made_way_for(&self, push: &Self) -> bool {
-		let pushed =
-			push.description.strip_prefix("push bookmark ").and_then(|pushed| pushed.rsplit_once(" to git remote "));
-		let tracked = pushed.map(|(bookmark, remote)| format!("track remote bookmark {bookmark}@{remote}"));
-		tracked.is_some_and(|tracked| tracked == self.description)
-	}
-
 	/// whether only the bookmarks before and after it tell what it moved
 	/// a fetch of git in the terminal looks like a commit of git there
 	fn has_to_be_asked(&self) -> bool {
@@ -258,7 +255,8 @@ impl Step {
 			step += match newest.brought_back() {
 				Some(earlier) => 1 + operations[step + 1..].iter().position(|operation| operation.id == earlier)?,
 				None if newest.only_pushed() || Self::came_back(&operations[step..]) => 1,
-				None if operations[..step].iter().any(|push| newest.made_way_for(push)) => 1,
+				// what jj knows of a remote stays as it is below a push, so that there is nothing to take back either
+				None if newest.moves == Moves::Remote && operations[..step].iter().any(Operation::only_pushed) => 1,
 				None => break,
 			};
 		}
@@ -309,10 +307,9 @@ impl Past {
 			};
 			let (action, older) = rest.split_at(count);
 			let oldest = &action[count - 1];
-			let newer = &operations[..operations.len() - rest.len()];
 			rest = older;
 			leaves = leaves.or(newest.leaves());
-			only_pushed &= newest.only_pushed() || newer.iter().any(|push| newest.made_way_for(push));
+			only_pushed &= newest.only_pushed() || (keeps_remotes && newest.moves == Moves::Remote);
 			keeps_remotes |= newest.only_pushed();
 			has_fetched |= newest.moves == Moves::Both;
 			is_one_line &= oldest.before().is_some() && oldest.is_of(workspace);
@@ -840,5 +837,20 @@ mod tests {
 			})
 		};
 		assert_eq!((titles(&second), titles(&folder)), (Some(String::from("File edits")), None));
+	}
+
+	#[test]
+	fn of_test_what_jj_knows_of_a_remote_is_passed_over_below_a_push_and_taken_back_above_it() {
+		for knows in [
+			"track remote tag v1@origin",
+			"untrack remote bookmark main@origin",
+			"add git remote second",
+			"rename git remote second to third",
+		] {
+			let mut operations = Operation::all(&["one", knows, "push tag v1 to git remote origin"]);
+			assert_eq!(Step::all(&mut operations), ["One"], "{knows}");
+			let mut operations = Operation::all(&["push tag v1 to git remote origin", "one", knows]);
+			assert_eq!(Step::all(&mut operations).len(), 2, "{knows}");
+		}
 	}
 }

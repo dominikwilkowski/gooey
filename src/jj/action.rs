@@ -1314,7 +1314,8 @@ mod tests {
 		sandbox.jj(&folder, &["bookmark", "untrack", "main", "--remote=origin"]);
 		sandbox.jj(&folder, &["bookmark", "delete", "remote-work"]);
 		sandbox.jj(&folder, &["git", "push", "--bookmark=remote-work"]);
-		for title in ["Delete bookmark remote-work", "Untrack remote bookmark main@origin"] {
+		// what is tracked stays as it is below a push, so that the button goes on to what is under it
+		for title in ["Delete bookmark remote-work", "New empty commit"] {
 			let step = sandbox.jj_step(&folder);
 			assert!(step.title == title && step.keeps_remotes, "{step:?}");
 			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
