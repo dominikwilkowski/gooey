@@ -427,7 +427,7 @@ impl Repository {
 	}
 
 	/// the current change and its files in one state of the repository
-	async fn status(&self, operation: &str) -> Result<Status, Failure> {
+	pub(super) async fn status(&self, operation: &str) -> Result<Status, Failure> {
 		let options = ["log", "--no-graph", "--config=ui.log-word-wrap=false", "--revisions=@"];
 		let change = |folder: &Path| {
 			Invocation::jj(Effect::Reads, folder, &options)

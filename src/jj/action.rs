@@ -1,8 +1,9 @@
 use {
-	super::{Named, Naming, Push, Remoting, Repository, Step, operations::Operation},
+	super::{Named, Naming, Push, Remoting, Repository, Restored, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
+		git::{NewPattern, PatternFile},
 		vcs::{Commit, Consequences, Described, Done, Failure, Place, Reach, References},
 	},
 	smol::{channel::Receiver, future},
@@ -59,6 +60,9 @@ pub enum Action {
 	/// what has to do with a bookmark or a tag
 	Name(Naming),
 	Remote(Remoting),
+	Restore(Restored),
+	Trash(Vec<PathBuf>),
+	Ignore(NewPattern, PatternFile),
 	/// takes a file into the current change that jj leaves out because of its size
 	Track(PathBuf),
 	/// lets go of every operation before this one, which no undo brings back
@@ -178,6 +182,15 @@ impl Action {
 			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
 			Self::Name(naming) => naming.described(),
 			Self::Remote(remoting) => remoting.described(),
+			Self::Restore(restored) => (["Restoring", "Restored", "Restore failed:"], restored.what.clone()),
+			Self::Trash(files) => {
+				let what = match &files[..] {
+					[file] => file.display().to_string(),
+					files => format!("{} files", files.len()),
+				};
+				(["Moving to Trash:", "Moved to Trash:", "Move to Trash failed:"], what)
+			}
+			Self::Ignore(new, _) => (["Ignoring", "Ignored", "Ignore failed:"], new.to_string()),
 			Self::Track(file) => (["Tracking", "Tracked", "Track failed:"], file.to_string_lossy().into_owned()),
 			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
@@ -316,6 +329,9 @@ impl Repository {
 			}
 			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
 			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
+			Action::Restore(restored) => self.restore_files(&restored, &alone).await,
+			Action::Trash(files) => self.trash_files(&files, &alone).await,
+			Action::Ignore(new, file) => self.ignore_files(&new, file, &alone).await,
 			Action::Track(file) => {
 				let track = Invocation::jj(Effect::Writes, self.folder(), &["file", "track", "--include-ignored"]);
 				self.run_quietly(track.operand(Self::fileset(&file))?, &alone).await?;
@@ -353,6 +369,20 @@ impl Repository {
 	pub(super) async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
+	}
+
+	/// a command that brings files back, which jj calls done also where it passed over one because something else
+	/// stands in its place
+	pub(super) async fn run_on_files(&self, asked: Invocation, alone: &Arc<File>) -> Result<(), Failure> {
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
+		if !outcome.succeeded() {
+			return Err(Failure::Refused(outcome));
+		}
+		let passed_over = b"of those updates were skipped";
+		match outcome.errors.windows(passed_over.len()).any(|words| words == passed_over) {
+			true => Err(Failure::Warned(outcome)),
+			false => Ok(()),
+		}
 	}
 
 	/// a command that moves changes or names, which the card says with a way back
@@ -444,9 +474,16 @@ impl Repository {
 			false => &["operation", "restore"],
 		};
 		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(step.to)?;
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
-		if !outcome.succeeded() {
-			return Err(Failure::Refused(outcome));
+		match self.run_on_files(asked, alone).await {
+			// what it passed over can be what was to be there, as for a file that is tracked again, and a save tells
+			Err(Failure::Warned(outcome)) => {
+				let restored = self.latest_operation().await?;
+				self.save_alone(alone).await?;
+				if self.latest_operation().await? != restored {
+					return Err(Failure::Warned(outcome));
+				}
+			}
+			done => done?,
 		}
 		// jj saves once more as it begins, and the way back leads to that, or to where i am if nothing changed
 		Ok(match self.operations("@", 1).await?.pop() {

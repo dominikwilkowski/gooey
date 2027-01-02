@@ -197,7 +197,7 @@ impl Undoable {
 
 impl Repository {
 	/// how many paths one command is asked about, so that the paths of a large folder fit on its command line
-	pub(super) const PATHS_AT_ONCE: usize = 500;
+	pub(crate) const PATHS_AT_ONCE: usize = 500;
 
 	/// the one way in for everything that changes a repository: one change at a time, and none before the programs
 	/// that the repository names were allowed

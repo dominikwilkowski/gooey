@@ -38,25 +38,27 @@ impl Repository {
 			[file] => format!("Move {} to Trash", file.display()),
 			files => format!("Move {} files to Trash", files.len()),
 		};
-		let trash = async {
-			for some in files.chunks(Self::PATHS_AT_ONCE) {
-				match self.succeed(Invocation::trash(&self.folder, some)).await {
-					Ok(_) => {}
-					// the disk says better than the exit code what became of each file
-					Err(Failure::Refused(_)) => break,
-					Err(error) => return Err(error),
-				}
-			}
-			let stayed = files.iter();
-			let stayed = stayed.filter(|file| self.folder.join(file).symlink_metadata().is_ok());
-			let stayed = stayed.cloned().collect::<Vec<_>>();
-			match &stayed[..] {
-				[] => Ok(()),
-				_ => Err(Failure::NotTrashed(stayed)),
-			}
-		};
-		self.change(Kind::Trashed, title, before, trash).await?;
+		self.change(Kind::Trashed, title, before, self.move_to_trash(&files)).await?;
 		Ok(Done::Quietly)
+	}
+
+	/// moves them without keeping anything, which jj has done before
+	pub(crate) async fn move_to_trash(&self, files: &[PathBuf]) -> Result<(), Failure> {
+		for some in files.chunks(Self::PATHS_AT_ONCE) {
+			match self.succeed(Invocation::trash(&self.folder, some)).await {
+				Ok(_) => {}
+				// the disk says better than the exit code what became of each file
+				Err(Failure::Refused(_)) => break,
+				Err(error) => return Err(error),
+			}
+		}
+		let stayed = files.iter();
+		let stayed = stayed.filter(|file| self.folder.join(file).symlink_metadata().is_ok());
+		let stayed = stayed.cloned().collect::<Vec<_>>();
+		match &stayed[..] {
+			[] => Ok(()),
+			_ => Err(Failure::NotTrashed(stayed)),
+		}
 	}
 
 	/// the plain files and the links among some paths, as far as they are there

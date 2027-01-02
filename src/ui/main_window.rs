@@ -1908,14 +1908,14 @@ impl MainWindow {
 			takes: takes_changes.then(|| Self::drop_place(Target::WorkingCopy, open, cx)),
 		};
 		// the menu for the working copy
-		match takes_changes {
+		match section == Section::WorkingCopy {
 			true => div()
 				.id(index)
 				.debug_selector(|| String::from("working copy"))
 				.child(row)
 				.map(|row| {
-					RowMenu::new(row, "working-copy-menu", Outline::Sidebar, |menu, _, _| {
-						menu.menu("Discard All Local Changes\u{2026}", Box::new(DiscardAll))
+					RowMenu::new(row, "working-copy-menu", Outline::Sidebar, move |menu, _, _| {
+						menu.menu(tool.discards_all(), Box::new(DiscardAll))
 					})
 				})
 				.into_any_element(),
@@ -2105,7 +2105,11 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::publish_tag))
 			})
 			.when(self.ready().is_some(), |window| {
-				window.on_action(cx.listener(Self::create_tag)).on_action(cx.listener(Self::add_remote))
+				window
+					.on_action(cx.listener(Self::create_tag))
+					.on_action(cx.listener(Self::add_remote))
+					.on_action(cx.listener(Self::discard_selected))
+					.on_action(cx.listener(Self::discard_all))
 			})
 			.when(is_git, |window| {
 				window
@@ -2114,8 +2118,6 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::check_out_revision))
 					.on_action(cx.listener(Self::save_stash))
 					.on_action(cx.listener(Self::apply_stash))
-					.on_action(cx.listener(Self::discard_selected))
-					.on_action(cx.listener(Self::discard_all))
 					.on_action(cx.listener(Self::show_head_branch))
 			})
 			.on_action(cx.listener(Self::create_branch))
@@ -6469,7 +6471,9 @@ mod tests {
 			"Create New Bookmark\u{2026}",
 			"Create New Tag\u{2026}",
 			"Rebase\u{2026}",
+			"Restore All Files\u{2026}",
 			"Describe\u{2026}",
+			"Restore Files\u{2026}",
 		];
 		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];

@@ -2,8 +2,9 @@ use {
 	super::tree::{TreeKind, TreeRow},
 	crate::{
 		git::{Action, NewPattern},
+		jj,
 		settings::FileView,
-		vcs::{FileState, FileStatus},
+		vcs::{self, FileState, FileStatus, Tool},
 	},
 	gpui::SharedString,
 	std::{
@@ -227,9 +228,12 @@ impl<'rows> Meant<'rows> {
 
 	/// moves the files that are on the disk to the trash, where there is one
 	/// a folder with a repository of its own stays, as no undo could bring all of it back
-	pub fn trashing(&self) -> Option<Action> {
-		let paths = self.there();
-		(!paths.is_empty()).then_some(Action::Trash(paths))
+	pub fn trashing(&self, tool: Tool) -> Option<vcs::Action> {
+		let paths = Some(self.there()).filter(|paths| !paths.is_empty())?;
+		Some(match tool {
+			Tool::Git => Action::Trash(paths).into(),
+			Tool::Jj => jj::Action::Trash(paths).into(),
+		})
 	}
 
 	/// what git can be told to leave alone for one file: the file itself, the folder that it is in, and every file with
@@ -284,7 +288,7 @@ mod tests {
 			git::{Action, NewPattern},
 			sandbox::{Random, Sandbox},
 			settings::FileView,
-			vcs::{Change, Conflict, FileState, FileStatus},
+			vcs::{self, Change, Conflict, FileState, FileStatus, Tool},
 		},
 		std::{
 			collections::{BTreeMap, BTreeSet},
@@ -309,7 +313,7 @@ mod tests {
 		let meant = Meant::of(&rows, &alone, None);
 		assert_eq!(meant.toggled(|_| None).map(|(ticked, _)| ticked), None);
 		assert!(meant.staging().is_none() && meant.unstaging().is_none());
-		assert!(meant.trashing().is_none() && meant.patterns().is_empty());
+		assert!(meant.trashing(Tool::Git).is_none() && meant.patterns().is_empty());
 	}
 
 	impl<'rows> Meant<'rows> {
@@ -396,10 +400,10 @@ mod tests {
 			FileStatus { submodule: true, ..FileRow::modified("submodule") },
 		];
 		for file in &not {
-			assert!(Meant::these(&[file]).trashing().is_none(), "{file:?}");
+			assert!(Meant::these(&[file]).trashing(Tool::Git).is_none(), "{file:?}");
 		}
 		let every = there.iter().chain(&not).collect::<Vec<_>>();
-		let Some(Action::Trash(paths)) = Meant::these(&every).trashing() else {
+		let Some(vcs::Action::Git(Action::Trash(paths))) = Meant::these(&every).trashing(Tool::Git) else {
 			panic!("nothing would go");
 		};
 		assert_eq!(paths, there.map(|file| file.path));
@@ -838,6 +842,6 @@ mod tests {
 		let status = smol::block_on(sandbox.open(&folder).status()).expect("a status");
 		let files = Vec::from_iter(&status.files);
 		assert_eq!(files.len(), 1);
-		assert!(Meant::these(&files).trashing().is_none());
+		assert!(Meant::these(&files).trashing(Tool::Git).is_none());
 	}
 }

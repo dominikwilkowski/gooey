@@ -12,7 +12,7 @@ use {
 			Action, AtStake, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits, PullFrom,
 			PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
-		jj::{self, Naming},
+		jj::{self, Naming, Restored},
 		settings::{Hooked, SettingsFile, Ticks},
 		vcs::{self, Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
@@ -347,6 +347,9 @@ impl Question {
 
 	/// asks before the changes of the files that were meant are thrown away, where there are any that can be
 	pub fn discard(status: &Status, meant: &Meant) -> Result<Option<Self>, Failure> {
+		if let Head::Change { .. } = status.head {
+			return Ok(Self::restore(status, &meant.files, false));
+		}
 		let going = Self::going(&meant.files);
 		let going_back = match going.files.len() {
 			1 => going.called(),
@@ -358,9 +361,49 @@ impl Question {
 
 	/// asks before every change of the working copy is thrown away, where there is any that can be
 	pub fn discard_all(status: &Status) -> Result<Option<Self>, Failure> {
+		if let Head::Change { .. } = status.head {
+			return Ok(Self::restore(status, &Vec::from_iter(&status.files), true));
+		}
 		let going = Self::going(&Vec::from_iter(&status.files));
 		let text = String::from("Takes every tracked file back to the last commit. Undo brings the changes back.");
 		Self::throwing_away(status, &going, "Discard All Local Changes", text, "Discard All Changes")
+	}
+
+	/// the same in the words of jj, where files go back to what the parents of the current change have of them
+	fn restore(status: &Status, files: &[&FileStatus], is_all: bool) -> Option<Self> {
+		// the files of a submodule are in a repository of their own
+		let is_changed =
+			|file: &FileStatus| !file.submodule && matches!(file.state, FileState::InChange { change: Some(_), .. });
+		let names = files.iter().filter(|file| is_changed(file)).flat_map(|file| file.staged_names()).collect::<Vec<_>>();
+		// a file and a folder of one name can't both be there, so what stands in the place goes back too
+		let goes = |file: &&FileStatus| {
+			let mut own = file.staged_names();
+			is_changed(file) && own.any(|own| names.iter().any(|name| own.starts_with(name) || name.starts_with(own)))
+		};
+		let going = Meant { files: status.files.iter().filter(goes).collect() };
+		let (called, they_were) = match going.files.len() {
+			0 => return None,
+			1 => (going.called(), "it was"),
+			count => (format!("{count} files"), "they were"),
+		};
+		let is_new = |file: &&&FileStatus| {
+			matches!(file.state, FileState::InChange { change: Some(Change::Added | Change::Copied), .. })
+		};
+		let deleted = match (going.files.iter().filter(is_new).count(), going.files.len()) {
+			(0, _) => String::new(),
+			(1, 1) => String::from(" It's new, so it's deleted."),
+			(1, _) => String::from(" One of them is new, so it's deleted."),
+			(count, _) => format!(" {count} of them are new, so they're deleted."),
+		};
+		let text = format!(
+			"Takes {called} back to what {they_were} before the current change.{deleted} Undo brings the changes back."
+		);
+		let names = going.files.iter().flat_map(|file| file.staged_names()).cloned().collect();
+		let (title, names, what) = match is_all {
+			true => ("Restore All Files", None, String::from("all files")),
+			false => ("Restore Files", Some(names), called),
+		};
+		Some(Self::plain(title, text, "Restore", jj::Action::Restore(Restored { names, what })))
 	}
 
 	/// the refusal that every discard ends in while nothing can be saved first: before the first commit, with a
@@ -3552,5 +3595,55 @@ mod tests {
 		assert!(folder.join("name/inside").exists());
 		let plain = "Stashes the changes in \u{201c}name\u{201d}. Your other files stay as they are.";
 		assert_ne!(text, plain);
+	}
+	#[test]
+	fn restore_test_files_of_a_change_of_jj_go_by_both_names_and_new_ones_are_said_to_go() {
+		let file = |path: &str, change, submodule| FileStatus {
+			path: PathBuf::from(path),
+			original: (change == Change::Renamed).then(|| PathBuf::from("old")),
+			state: FileState::InChange { change: Some(change), is_conflicted: false },
+			submodule,
+			is_gone: false,
+		};
+		let inherited = FileStatus {
+			state: FileState::InChange { change: None, is_conflicted: true },
+			..file("both", Change::Modified, false)
+		};
+		let files = vec![
+			file("edited", Change::Modified, false),
+			file("new", Change::Added, false),
+			file("renamed", Change::Renamed, false),
+			file("sub", Change::Modified, true),
+			inherited,
+			file("place", Change::Deleted, false),
+			file("place/new", Change::Added, false),
+			file("placeholder", Change::Added, false),
+		];
+		let head = Head::Change { commit: String::from("abc"), change: "k".repeat(32), unique: 1 };
+		let status = Status { head, ..Question::status(&files) };
+		let asked = |places: &[usize]| {
+			let meant = Meant { files: places.iter().map(|place| &status.files[*place]).collect() };
+			Question::discard(&status, &meant).expect("no refusal")
+		};
+		let restores = |question: &Question| match question.chosen(&[], &[]) {
+			Some(vcs::Action::Jj(jj::Action::Restore(restored))) => restored,
+			other => panic!("no restore: {other:?}"),
+		};
+		let names = |names: &[&str]| Some(names.iter().map(PathBuf::from).collect::<Vec<_>>());
+		assert_eq!(restores(&asked(&[2]).expect("a question")).names, names(&["old", "renamed"]));
+		let new = asked(&[1]).expect("a question");
+		assert!(new.text.contains("\u{201c}new\u{201d}") && new.text.contains("it's deleted"), "{}", new.text);
+		let several = asked(&[0, 1, 2, 3, 4]).expect("a question");
+		assert!(several.text.contains("3 files") && several.text.contains("One of them is new"), "{}", several.text);
+		// a file can't come back where a folder stands, so that goes with it, and is named
+		for place in [5, 6] {
+			let both = asked(&[place]).expect("a question");
+			assert_eq!(restores(&both).names, names(&["place", "place/new"]));
+			assert!(both.text.contains("2 files") && both.text.contains("One of them is new"), "{}", both.text);
+		}
+		// neither a submodule nor a conflict of an older change is anything that this change did
+		assert!(asked(&[3, 4]).is_none());
+		let all = Question::discard_all(&status).expect("no refusal").expect("a question");
+		assert_eq!(restores(&all).names, None);
 	}
 }

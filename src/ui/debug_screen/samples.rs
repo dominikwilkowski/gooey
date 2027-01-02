@@ -7,7 +7,7 @@ use {
 			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
 			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
 		},
-		jj::{self, HeldBack, Named, Naming, Remoting, Step},
+		jj::{self, HeldBack, Named, Naming, Remoting, Restored, Step},
 		undo::JournalError,
 		update::UpdateError,
 		vcs::{
@@ -636,6 +636,13 @@ impl Samples {
 				Remoting::Rename { from: "fork".into(), to: "upstream".into() },
 				Remoting::Remove("fork".into()),
 			].map(jj::Action::Remote),
+			jj::Action::Restore(_) => [
+				jj::Action::Restore(Restored { names: None, what: String::from("all files") }),
+			],
+			jj::Action::Trash(_) => [jj::Action::Trash(vec!["notes.md".into()])],
+			jj::Action::Ignore(..) => [
+				jj::Action::Ignore(NewPattern::Extension("log".into()), PatternFile::Gitignore),
+			],
 			jj::Action::Track(_) => [jj::Action::Track(Self::path("film.mov"))],
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],

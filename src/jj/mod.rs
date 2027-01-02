@@ -2,6 +2,7 @@ mod action;
 mod blame;
 mod browsing;
 mod details;
+mod files;
 mod history;
 mod names;
 mod naming;
@@ -27,6 +28,7 @@ use {
 };
 pub use {
 	action::{Action, Moved, Target},
+	files::Restored,
 	naming::{Named, Naming, Remoting},
 	operations::{Operation, Step},
 	pushing::{How, Offer, Outgoing, Push},

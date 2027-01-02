@@ -97,10 +97,14 @@ impl FileStatus {
 		path.to_string_lossy().to_lowercase()
 	}
 
-	/// the names under which the staged change of the file is in the index: a renamed file has two of them,
+	/// the names under which the staged change of the file is in the index, or its change in the one of jj: a renamed file has two of them,
 	/// while the source of a copy is a file of its own with changes of its own
 	pub fn staged_names(&self) -> impl Iterator<Item = &PathBuf> {
-		let renamed = matches!(self.state, FileState::Changed { staged: Some(Change::Renamed), .. });
+		let renamed = matches!(
+			self.state,
+			FileState::Changed { staged: Some(Change::Renamed), .. }
+				| FileState::InChange { change: Some(Change::Renamed), .. }
+		);
 		self.original.iter().filter(move |_| renamed).chain([&self.path])
 	}
 

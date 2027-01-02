@@ -27,7 +27,9 @@ use {
 		git::{Action, NewPattern, PatternFile, Resolved, Side},
 		jj::{self, HeldBack},
 		settings::FileView,
-		vcs::{Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status, Tool},
+		vcs::{
+			self, Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status, Tool,
+		},
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
@@ -757,7 +759,7 @@ impl WorkingCopy {
 
 	/// moves the picked files to the trash
 	fn trash_picked(&mut self, cx: &mut Context<Self>) {
-		if let Some(trash) = Meant::of(&self.rows, &self.picked.keys, None).trashing() {
+		if let Some(trash) = Meant::of(&self.rows, &self.picked.keys, None).trashing(self.tool(cx)) {
 			self.session.update(cx, |session, cx| session.act(trash, cx));
 		}
 	}
@@ -1116,20 +1118,20 @@ impl WorkingCopy {
 		let edit = PopupMenuItem::new("Open in Editor").off(!can_edit).on_click(edit);
 		let blame = PopupMenuItem::new(tool.blame()).off(!can_blame).on_click(show_blame);
 		let history = PopupMenuItem::new("File History").off(!has_history).on_click(show_history);
-		if tool == Tool::Jj {
-			return menu.item(edit).separator().item(blame).item(history);
-		}
 		let called = meant.called();
-		let (stage, unstage, trash) = (meant.staging(), meant.unstaging(), meant.trashing());
+		let (stage, unstage, trash) = (meant.staging(), meant.unstaging(), meant.trashing(tool));
 		let (patterns, resolving) = (meant.patterns(), working_copy.resolving.clone());
 		let status = session.read(cx).status.ready();
 		let discard = status.map_or(Ok(None), |status| Question::discard(status, &meant));
-		let act = |action: Option<Action>| {
-			let resolving = resolving.clone();
-			move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-				if let Some(action) = action.clone() {
+		let acting = session.downgrade();
+		let act = |action: Option<vcs::Action>| {
+			let (resolving, acting) = (resolving.clone(), acting.clone());
+			move |_: &ClickEvent, window: &mut Window, cx: &mut App| match action.clone() {
+				Some(vcs::Action::Git(action)) => {
 					Resolving::act(&resolving, action, cx);
 				}
+				Some(action) => Session::begin(&acting, action, window, cx),
+				None => {}
 			}
 		};
 		// a discard that would be refused is offered all the same, and says why when it is picked
@@ -1154,20 +1156,31 @@ impl WorkingCopy {
 			[("Ignore", PatternFile::Gitignore), ("Exclude", PatternFile::Exclude)].map(|(label, file)| {
 				let choices = PopupMenu::build(window, cx, |menu, _, _| {
 					patterns.iter().fold(menu, |menu, pattern| {
-						let ignore = act(Some(Action::Ignore(pattern.clone(), file)));
+						let ignore = act(Some(match tool {
+							Tool::Git => Action::Ignore(pattern.clone(), file).into(),
+							Tool::Jj => jj::Action::Ignore(pattern.clone(), file).into(),
+						}));
 						menu.item(PopupMenuItem::new(Self::ignores(pattern)).on_click(ignore))
 					})
 				});
 				PopupMenuItem::submenu(label, choices).off(patterns.is_empty())
 			});
+		let trash = PopupMenuItem::new("Move to Trash").off(!can_trash).on_click(act(trash));
+		if tool == Tool::Jj {
+			let restore = PopupMenuItem::new(format!("Restore {called}\u{2026}")).off(!can_discard).on_click(ask);
+			let menu = menu.item(edit).separator().item(restore).item(trash).separator().item(blame).item(history);
+			return menu.separator().item(ignore).item(exclude);
+		}
 		menu
 			.item(edit)
 			.separator()
-			.item(PopupMenuItem::new(format!("Stage {called}")).off(!can_stage).on_click(act(stage)))
-			.item(PopupMenuItem::new(format!("Unstage {called}")).off(!can_unstage).on_click(act(unstage)))
+			.item(PopupMenuItem::new(format!("Stage {called}")).off(!can_stage).on_click(act(stage.map(vcs::Action::from))))
+			.item(
+				PopupMenuItem::new(format!("Unstage {called}")).off(!can_unstage).on_click(act(unstage.map(vcs::Action::from))),
+			)
 			.separator()
 			.item(PopupMenuItem::new("Discard Local Changes\u{2026}").off(!can_discard).on_click(ask))
-			.item(PopupMenuItem::new("Move to Trash").off(!can_trash).on_click(act(trash)))
+			.item(trash)
 			.item(PopupMenuItem::new(stash).off(!can_stash).on_click(ask_to_stash))
 			.separator()
 			.item(blame)
@@ -1310,12 +1323,11 @@ impl WorkingCopy {
 			.id("file-list")
 			.key_context("Files")
 			.track_focus(&self.files_focus)
-			// nothing else can be done with a file of jj yet
+			// nothing of jj is staged
 			.when(self.current.is_none(), |list| {
-				list
-					.on_action(cx.listener(|this, _: &ToggleStaged, _, cx| this.toggle_staged(None, cx)))
-					.on_action(cx.listener(|this, _: &TrashSelected, _, cx| this.trash_picked(cx)))
+				list.on_action(cx.listener(|this, _: &ToggleStaged, _, cx| this.toggle_staged(None, cx)))
 			})
+			.on_action(cx.listener(|this, _: &TrashSelected, _, cx| this.trash_picked(cx)))
 			.on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_neighbor(true, cx)))
 			.on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_neighbor(false, cx)))
 			.relative()
@@ -2748,7 +2760,7 @@ mod tests {
 			shown.cx.update(|window, cx| window.is_action_available(action, cx))
 		};
 		assert!(can(&mut shown, &SelectNext), "the list has the keyboard");
-		assert!(!can(&mut shown, &ToggleStaged) && !can(&mut shown, &TrashSelected));
+		assert!(!can(&mut shown, &ToggleStaged) && can(&mut shown, &TrashSelected));
 		let commands = sandbox.entries().len();
 		// where a file has its box in git, and where a chunk has its buttons and a line is picked
 		for row in ["file one.txt", "diff 0", "diff 1"] {
@@ -2758,7 +2770,7 @@ mod tests {
 				shown.cx.simulate_click(place, Modifiers::none());
 			}
 		}
-		shown.cx.simulate_keystrokes("space cmd-backspace");
+		shown.cx.simulate_keystrokes("space");
 		shown.cx.run_until_parked();
 		assert!(!shown.asks() && folder.join("one.txt").exists());
 		assert_eq!(WorkingCopy::selected(&mut shown).1, [0; 0]);
@@ -2766,9 +2778,9 @@ mod tests {
 		let ran = sandbox.entries().split_off(commands).into_iter();
 		let wrote = ran.filter(|entry| entry.effect == Effect::Writes && !entry.command.ends_with("util snapshot"));
 		assert_eq!(wrote.map(|entry| entry.command).collect::<Vec<_>>(), [""; 0]);
-		// the last of the three things that its menu has, before it starts again
+		// the fifth of the things that its menu has
 		shown.open_menu("file one.txt");
-		shown.cx.simulate_keystrokes("down down down enter");
+		shown.cx.simulate_keystrokes("down down down down down enter");
 		// the history of the file is another view
 		shown.has("description", false);
 		// git has all of that
@@ -2778,6 +2790,54 @@ mod tests {
 		shown.cx.simulate_keystrokes("cmd-1");
 		shown.place("box one.txt");
 		assert!(can(&mut shown, &ToggleStaged) && can(&mut shown, &TrashSelected));
+	}
+
+	#[test]
+	fn file_menu_test_jj_restores_trashes_and_ignores_with_one_undo_for_each() {
+		let sandbox = Sandbox::with_trash();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		for name in ["one.txt", "new.log"] {
+			fs::write(folder.join(name), "1\n").expect("written");
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = main_window::Shown::of_jj(&sandbox, &folder, &mut app);
+		let undo = |shown: &mut main_window::Shown, gone: &'static str| {
+			shown.has(gone, false);
+			shown.click("undo reported", Modifiers::none());
+			shown.has(gone, true);
+			shown.until("at rest", |shown| shown.session(|session| !session.is_busy()).then_some(()));
+		};
+		// restore asks first
+		shown.open_menu("file one.txt");
+		shown.cx.simulate_keystrokes("down down enter");
+		assert!(shown.asks());
+		shown.cx.simulate_keystrokes("enter");
+		undo(&mut shown, "file one.txt");
+		assert_eq!(fs::read_to_string(folder.join("one.txt")).expect("there"), "1\n");
+		// the trash doesn't, neither by the menu nor by the key
+		shown.open_menu("file one.txt");
+		shown.cx.simulate_keystrokes("down down down enter");
+		shown.until("trashed", |_| (!folder.join("one.txt").exists()).then_some(()));
+		shown.until("at rest", |shown| shown.session(|session| !session.is_busy()).then_some(()));
+		shown.click("undo reported", Modifiers::none());
+		shown.until("back", |_| folder.join("one.txt").exists().then_some(()));
+		shown.until("at rest", |shown| shown.session(|session| !session.is_busy()).then_some(()));
+		shown.click("file new.log", Modifiers::none());
+		shown.cx.simulate_keystrokes("cmd-backspace");
+		undo(&mut shown, "file new.log");
+		// every file goes back at once from the menu bar
+		shown.cx.dispatch_action(crate::ui::DiscardAll);
+		shown.cx.run_until_parked();
+		assert!(shown.asks());
+		shown.cx.simulate_keystrokes("enter");
+		undo(&mut shown, "file new.log");
+		// the last entry but one opens a menu of its own, whose first entry is about the file alone
+		shown.open_menu("file new.log");
+		shown.cx.simulate_keystrokes("up up right enter");
+		shown.place("file .gitignore");
+		undo(&mut shown, "file new.log");
+		assert!(!folder.join(".gitignore").exists());
 	}
 
 	#[test]

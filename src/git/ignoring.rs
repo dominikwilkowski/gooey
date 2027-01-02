@@ -138,6 +138,14 @@ impl Repository {
 		})
 	}
 
+	/// adds a pattern without a way back of its own, for jj, which brings a `.gitignore` back with everything else
+	pub(crate) async fn add_pattern(&self, new: &NewPattern, file: PatternFile) -> Result<(), Failure> {
+		let pattern = new.pattern().ok_or(Failure::NotAPattern)?;
+		let path = self.pattern_file(file).await?;
+		let bytes = Self::content_of_patterns(&path).await?;
+		Self::add_line(path, bytes, pattern).await
+	}
+
 	/// the files of the index that a pattern names
 	async fn tracked_by(&self, pattern: &[u8]) -> Result<Vec<PathBuf>, Failure> {
 		// a file in conflict is in the index up to three times

@@ -63,6 +63,22 @@ impl Tool {
 		}
 	}
 
+	/// the entry of the menu that has the picked files go back
+	pub fn discards(self) -> &'static str {
+		match self {
+			Self::Git => "Discard Local Changes\u{2026}",
+			Self::Jj => "Restore Files\u{2026}",
+		}
+	}
+
+	/// the same for every file
+	pub fn discards_all(self) -> &'static str {
+		match self {
+			Self::Git => "Discard All Local Changes\u{2026}",
+			Self::Jj => "Restore All Files\u{2026}",
+		}
+	}
+
 	/// what it calls the list of what was done
 	pub fn past(self) -> &'static str {
 		match self {
