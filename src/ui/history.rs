@@ -984,7 +984,11 @@ impl History {
 		let avatar = Avatars::square(&commit.email, Self::AVATAR, &self.session, cx);
 		let tool = self.tool(cx);
 		let theme = cx.theme();
-		let selected = self.selected.as_ref() == Some(&commit.hash);
+		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
+		let spot = Spot::of_commit(commit, references);
+		// what is held looks switched off where it was, with words that can still be read
+		let is_held = spot.as_ref().is_some_and(|spot| DropPlace::holds(spot, cx));
+		let selected = self.selected.as_ref() == Some(&commit.hash) && !is_held;
 		let signatures = self.session.read(cx).signatures.read(cx);
 		let sign = signatures.sign(&commit.hash, selected.then(white), cx);
 		let quiet = match selected {
@@ -1044,9 +1048,6 @@ impl History {
 		let node = Node::of(commit, self.seen.as_ref().and_then(Seen::current));
 		let graph = listed.graph.clone().map(|graph| GraphCell::render(graph, node, selected, tool, cx));
 		let (in_menu, session) = (commit.clone(), self.session.clone());
-		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
-		let spot = Spot::of_commit(commit, references);
-		let is_held = spot.as_ref().is_some_and(|spot| DropPlace::holds(spot, cx));
 		let (dragged, takes) = match spot {
 			None => (Dragged::Commit(commit.clone()), None),
 			Some(spot) => {
@@ -1059,7 +1060,6 @@ impl History {
 		h_flex()
 			.id(index)
 			.on_drag(dragged, |dragged, place, window, cx| cx.new(|cx| dragged.held_at(place, window, cx)))
-			.when(is_held, |row| row.opacity(0.35))
 			.debug_selector(|| format!("commit {index}"))
 			.role(Role::ListItem)
 			.aria_label(SharedString::from(commit.words()))
@@ -1079,12 +1079,13 @@ impl History {
 				let row = row.border_color(theme.border).when(is_conflicted, |row| row.bg(theme.danger.opacity(0.15)));
 				row.hover(|row| row.bg(Gooey::hovered(cx)))
 			})
+			.when(is_held, |row| row.bg(theme.muted).text_color(theme.muted_foreground))
 			.on_click(cx.listener(move |this, _, window, cx| {
 				this.focus.focus(window, cx);
 				this.select(index, cx);
 			}))
 			.children(graph)
-			.child(avatar)
+			.child(div().flex_none().when(is_held, |avatar| avatar.opacity(0.5)).child(avatar))
 			// what stands above the name comes from below it, so that the second line stays where it is
 			.child(v_flex().flex_1().min_w_0().pl_1().pt(px(5.)).child(names).child(subject))
 			.map(|row| match takes {
