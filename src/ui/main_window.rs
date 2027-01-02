@@ -206,14 +206,14 @@ struct SidebarRow {
 }
 
 impl RenderOnce for SidebarRow {
-	fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+	fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
 		let theme = cx.theme();
 		let is_lit = self.takes.as_ref().is_some_and(|takes| takes.outline.is_none() && takes.is_lit(cx));
 		let (quiet, around) = match is_lit {
 			true => (white(), Hsla::from(rgb(Gooey::SELECTED))),
 			false => (theme.muted_foreground, theme.sidebar),
 		};
-		let is_off = self.takes.as_ref().is_some_and(|takes| takes.refuses(cx));
+		let is_off = self.takes.as_ref().is_some_and(|takes| takes.refuses(window, cx));
 		// a folder has an arrow in front, and a name beside a folder stands in line with it
 		let arrow = self.depth.map(|_| {
 			let arrow = self.open.map(|is_open| match is_open {

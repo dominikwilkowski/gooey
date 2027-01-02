@@ -152,23 +152,24 @@ impl DropPlace {
 		cx.try_global::<Drag>().map(|drag| drag.keys).unwrap_or_default()
 	}
 
-	fn held(cx: &App) -> Option<&Dragged> {
-		cx.try_global::<Drag>().filter(|_| cx.has_active_drag())?.held.as_ref()
+	fn held<'app>(window: &Window, cx: &'app App) -> Option<&'app Dragged> {
+		let is_here = cx.has_active_drag() && Self::is_drag_of(window, cx);
+		cx.try_global::<Drag>().filter(|_| is_here)?.held.as_ref()
 	}
 
 	/// whether this is what is held
-	pub fn holds(spot: &Spot, cx: &App) -> bool {
-		matches!(Self::held(cx), Some(Dragged::InJj(carried)) if carried.spot.is(spot))
+	pub fn holds(spot: &Spot, window: &Window, cx: &App) -> bool {
+		matches!(Self::held(window, cx), Some(Dragged::InJj(carried)) if carried.spot.is(spot))
 	}
 
 	/// whether a row can't take the branch or the tag that is held, with option or without it, as it can't take itself
 	/// jj has to be asked about every place, so that there only the row of what is held is known to be one
-	pub fn refuses(&self, cx: &App) -> bool {
-		match (Self::held(cx), &self.target) {
+	pub fn refuses(&self, window: &Window, cx: &App) -> bool {
+		match (Self::held(window, cx), &self.target) {
 			(Some(held @ Dragged::Row(_)), Target::Row(_)) => {
 				[false, true].iter().all(|option| held.dropped_on(&self.target, *option, self.rebase_waits).is_none())
 			}
-			(Some(_), Target::Spot(spot)) => Self::holds(spot, cx),
+			(Some(_), Target::Spot(spot)) => Self::holds(spot, window, cx),
 			_ => false,
 		}
 	}

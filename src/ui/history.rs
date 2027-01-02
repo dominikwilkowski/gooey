@@ -990,7 +990,13 @@ impl History {
 		self.changeset.update(cx, |changeset, cx| changeset.show_revision(selected, revision, badges, cx));
 	}
 
-	fn commit_row(&self, listed: &Listed, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+	fn commit_row(
+		&self,
+		listed: &Listed,
+		index: usize,
+		window: &Window,
+		cx: &mut Context<Self>,
+	) -> impl IntoElement + use<> {
 		let commit = &listed.commit;
 		let avatar = Avatars::square(&commit.email, Self::AVATAR, &self.session, cx);
 		let tool = self.tool(cx);
@@ -998,7 +1004,7 @@ impl History {
 		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
 		let spot = Spot::of_commit(commit, references);
 		// what is held looks switched off where it was, with words that can still be read
-		let is_held = spot.as_ref().is_some_and(|spot| DropPlace::holds(spot, cx));
+		let is_held = spot.as_ref().is_some_and(|spot| DropPlace::holds(spot, window, cx));
 		let selected = self.selected.as_ref() == Some(&commit.hash) && !is_held;
 		let signatures = self.session.read(cx).signatures.read(cx);
 		let sign = signatures.sign(&commit.hash, selected.then(white), cx);
@@ -1356,7 +1362,7 @@ impl History {
 			v_flex().flex_none().child(failed).children(edit)
 		});
 		let content = if !self.commits.is_empty() {
-			let rows = cx.processor(|this: &mut Self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>| {
+			let rows = cx.processor(|this: &mut Self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>| {
 				this.read_on(range.end, cx);
 				// the list can be shorter than when the rows were asked for
 				let commits = this.commits.iter().enumerate();
@@ -1372,7 +1378,7 @@ impl History {
 					let signatures = this.session.read(cx).signatures.clone();
 					signatures.update(cx, |signatures, cx| signatures.look_at(in_sight, cx));
 				}
-				commits.map(|(index, listed)| this.commit_row(listed, index, cx)).collect::<Vec<_>>()
+				commits.map(|(index, listed)| this.commit_row(listed, index, window, cx)).collect::<Vec<_>>()
 			});
 			let count = Gooey::with_room(self.commits.len(), Self::ROW);
 			let rows = uniform_list("commits", count, rows).track_scroll(&self.scroll).size_full();

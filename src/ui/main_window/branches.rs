@@ -588,7 +588,7 @@ pub(super) mod tests {
 				working_copy::WorkingCopy,
 				worktree_sheet::WorktreeSheet,
 			},
-			vcs::{self, Failure, Place},
+			vcs::{self, Failure, Place, References},
 		},
 		gpui::{
 			App, AppContext, Empty, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -2443,6 +2443,17 @@ pub(super) mod tests {
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.carry("Branches other", "Branches main", Modifiers::none());
 		assert!(shown.cx.update(|_, cx| DropPlace::is_any_lit(cx)));
+		// the row of what is held is pale, and only in the window that it is dragged in
+		let other = BranchRow {
+			name: String::from("other"),
+			reference: References::full("refs/heads", OsStr::new("other")),
+			marks: Vec::new(),
+			kind: BranchKind::Local(OsString::from("other")),
+		};
+		let (target, session) = (Target::Row(other), WeakEntity::new_invalid());
+		let row = DropPlace { target, outline: None, rebase_waits: false, session };
+		assert!(shown.cx.update(|window, cx| row.refuses(window, cx)));
+		assert!(!beside.update(shown.cx, |_, window, cx| row.refuses(window, cx)).expect("still open"));
 		beside.update(shown.cx, |_, window, _| window.refresh()).expect("still open");
 		shown.cx.run_until_parked();
 		assert!(shown.cx.update(|_, cx| DropPlace::is_any_lit(cx)));
