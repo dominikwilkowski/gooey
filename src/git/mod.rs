@@ -7,7 +7,6 @@ mod conflicts;
 mod describing;
 mod details;
 mod discarding;
-mod drafting;
 mod editing;
 mod github_keys;
 mod history;
@@ -88,8 +87,8 @@ use {
 	crate::{
 		command::{Effect, Invocation, Redacted, Runner},
 		vcs::{
-			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, Edge,
-			Failure, Field, FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, Parent, PartialError, Person,
+			Applied, Blame, BlamedCommit, BlamedLine, Body, Branch, Change, Commit, Conflict, Content, Details, DraftFile,
+			Edge, Failure, Field, FileDiff, FileState, FileStatus, Head, Hunk, LineId, Mapping, Parent, PartialError, Person,
 			Place, References, RemoteBranch, Search, Signature, SignedBy, Status, Tag, Take, Unreadable, Upstream, Version,
 			VersionContent, Waiting,
 		},
@@ -227,6 +226,16 @@ impl Repository {
 	/// where git keeps what it knows of this working tree
 	pub fn git_directory(&self) -> &Path {
 		&self.git_directory
+	}
+
+	/// the message of the next commit in this working tree
+	pub fn draft(&self) -> DraftFile {
+		Self::draft_in(&self.git_directory)
+	}
+
+	/// the same for the working tree that a git directory belongs to
+	fn draft_in(git_directory: &Path) -> DraftFile {
+		DraftFile::new(git_directory, "draft")
 	}
 
 	/// the keys and my own settings, as far as this repository offers them to choose from

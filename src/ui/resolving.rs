@@ -672,7 +672,7 @@ mod tests {
 				shown.settle();
 				let typed = area.read_with(shown.cx, |area, cx| area.typed(cx));
 				let skips = shown.cx.update(|_, cx| SettingsFile::skips_hooks(&folder, Hooked::Commit, cx));
-				(typed, sandbox.open(&folder).draft(), skips)
+				(typed, sandbox.open(&folder).draft().read(), skips)
 			};
 			shown.press("all 1");
 			shown.press("resolve");

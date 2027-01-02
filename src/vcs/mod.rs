@@ -5,6 +5,7 @@ mod commit;
 mod content;
 mod details;
 mod diff;
+mod draft_file;
 mod failure;
 mod field;
 mod graph;
@@ -26,6 +27,7 @@ pub use {
 	content::{Content, Version, VersionContent, Versions},
 	details::{Details, Parent, Person},
 	diff::{Blobs, Body, FileDiff, Hunk, Line, LineKind},
+	draft_file::DraftFile,
 	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},

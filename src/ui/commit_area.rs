@@ -1,11 +1,9 @@
 use {
 	super::{
-		Gooey, Undo,
 		announcement::Announcement,
 		committer_menu::CommitterMenu,
-		message_highlight::MessageHighlight,
-		message_images::MessageImages,
-		message_view::MessageView,
+		draft::Draft,
+		message_editor::{Edited, MessageEditor},
 		off::Off,
 		question::Question,
 		session::{Finished, Refreshed, Session},
@@ -16,20 +14,16 @@ use {
 		vcs::{self, Failure, Head},
 	},
 	gpui::{
-		App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, ParentElement, Pixels, Render,
-		SharedString, Styled, Subscription, Task, Window, div, prelude::*, px,
+		App, AppContext, Context, Entity, FocusHandle, Global, IntoElement, ParentElement, Render, Styled, Subscription,
+		Task, Window, div, prelude::*,
 	},
 	gpui_component::{
-		ActiveTheme, Selectable, Sizable, WindowExt,
+		ActiveTheme, WindowExt,
 		button::{Button, ButtonVariants},
 		checkbox::Checkbox,
-		h_flex,
-		input::{self, Input, InputState, Textarea, TextareaState},
-		scroll::ScrollableElement,
-		v_flex,
+		h_flex, v_flex,
 	},
-	smol::channel,
-	std::{collections::BTreeSet, mem, path::PathBuf, time::Duration},
+	std::{collections::BTreeSet, mem, path::PathBuf},
 };
 
 /// the messages that were committed since the app started, each with the folder of its repository, because another
@@ -98,18 +92,18 @@ impl Amend {
 			// without a commit to replace there is no amend, and the fields hold the draft as it is
 			(Self::Off, _) | (Self::Asked, Ok(None) | Err(_)) => None,
 			(Self::Asked, Ok(Some(last))) => {
-				let message = CommitArea::fields(&last.message);
+				let message = MessageEditor::fields(&last.message);
 				// the draft is what the fields hold now, which can be more than when the box was ticked
 				*self = Self::Shown { last, draft: typed };
 				Some(message)
 			}
 			(Self::Shown { last: before, draft }, last) => {
-				let untouched = CommitArea::fields(&before.message) == typed;
+				let untouched = MessageEditor::fields(&before.message) == typed;
 				let (last, message) = match last {
 					Ok(None) if untouched => return Some(draft),
 					Ok(Some(last)) if last.hash == before.hash => (last, None),
 					Ok(Some(last)) if untouched => {
-						let message = CommitArea::fields(&last.message);
+						let message = MessageEditor::fields(&last.message);
 						(last, Some(message))
 					}
 					// one read that failed says nothing about the commit, which is asked about again before
@@ -155,56 +149,32 @@ pub struct Unsent {
 	is_restored: bool,
 }
 
-/// what stands below the subject
-enum Tab {
-	/// the field of the description
-	Write,
-	/// the message as the history will draw it, with the images that were loaded for it
-	Preview(Entity<MessageImages>),
-}
-
 /// the message of the next commit with the buttons that belong to it, which opens up when it is clicked
 pub struct CommitArea {
 	session: Entity<Session>,
 	/// the one of the session
 	repository: Repository,
-	subject: Entity<InputState>,
-	description: Entity<TextareaState>,
-	highlight: Entity<MessageHighlight>,
-	tab: Tab,
+	editor: Entity<MessageEditor>,
+	draft: Draft,
 	amend: Amend,
 	/// git is asked for the last commit, whose message an amend shows
 	reading: Option<Task<()>>,
 	sign_off: SignOff,
 	/// the message that git prepared for the commit that ends what waits, as it was put into the fields
 	prepared: Option<String>,
-	/// waits until i stop typing to write the draft down
-	keeping: Option<Task<()>>,
-	/// the read or the last write of the draft, which the next write waits for, with the draft that this area last
-	/// read from the disk or wrote there, which a write that failed leaves as it was
-	writing: Task<(String, String)>,
 	/// the disk is asked for the draft of the last time
 	restoring: Option<Task<()>>,
-	/// whether the fields have taken in what the disk had
-	is_restored: bool,
 	committing: Option<Committing>,
 	/// git is asked once more what the last commit is, before an amend is sent or asked about
 	checking: Option<Task<Result<(), Failure>>>,
-	/// the fields and the tick boxes, which stay in sight while the keyboard is in any of them
-	focus: FocusHandle,
 	/// where the keyboard goes once the message has done its work
 	afterwards: FocusHandle,
 	/// whether the button takes everything out again
 	unstages: bool,
-	_subscriptions: [Subscription; 9],
+	_subscriptions: [Subscription; 8],
 }
 
 impl CommitArea {
-	/// the preview is as tall as the six lines of the description, so that nothing moves between the two
-	const HEIGHT: Pixels = px(114.);
-	/// for how long nothing is typed before the draft is written down
-	const TYPED: Duration = Duration::from_millis(500);
-
 	pub fn new(
 		session: Entity<Session>,
 		repository: Repository,
@@ -212,18 +182,10 @@ impl CommitArea {
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) -> Self {
-		let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Commit Subject"));
-		let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).placeholder("Commit Body"));
-		let (title, body) = (subject.clone(), description.clone());
-		let highlight = cx.new(|cx| MessageHighlight::new(title, body, cx));
-		let focus = cx.focus_handle();
-		let (found, restored) = channel::bounded(1);
-		let (from, asked) = (repository.clone(), repository.clone());
-		let writing = cx.background_spawn(async move {
-			let draft = from.draft();
-			found.try_send(draft.clone()).ok();
-			draft
-		});
+		let shown = session.read(cx).repository.clone();
+		let editor = cx.new(|cx| MessageEditor::new(shown, window, cx));
+		let (draft, restored) = Draft::new(repository.draft(), cx);
+		let asked = repository.clone();
 		let restoring = cx.spawn_in(window, async move |this, cx| {
 			let Ok(draft) = restored.recv().await else {
 				return;
@@ -236,9 +198,9 @@ impl CommitArea {
 			let is_made = draft != Default::default() && {
 				let last = async move { asked.last_commit().await };
 				let last = cx.background_spawn(last).await;
-				matches!(last, Ok(Some(last)) if Self::fields(&last.message) == draft)
+				matches!(last, Ok(Some(last)) if MessageEditor::fields(&last.message) == draft)
 			};
-			let shown = Self::joined(&typed, &draft);
+			let shown = Draft::joined(&typed, &draft);
 			this
 				.update_in(cx, |this, window, cx| {
 					if is_made && this.amend == Amend::Off && this.typed(cx) == shown {
@@ -261,9 +223,8 @@ impl CommitArea {
 				// the commit button depends on whether something is staged
 				cx.observe(&session, |_, _, cx| cx.notify()),
 				// and on what is typed, as the size of the area depends on where the cursor is
-				cx.subscribe(&subject, |this, _, event, cx| this.edited(event, cx)),
-				cx.subscribe(&description, |this, _, event, cx| this.edited(event, cx)),
-				cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify()),
+				cx.observe(&editor, |_, _, cx| cx.notify()),
+				cx.subscribe(&editor, |this, _, _: &Edited, cx| this.draft.keep_soon(cx, |this, cx| this.keep(cx))),
 				// the box that leaves the hooks out is ticked in every window at once
 				cx.observe_global::<SettingsFile>(|_, cx| cx.notify()),
 				// what was typed in the last moment is not written down yet
@@ -277,52 +238,17 @@ impl CommitArea {
 			],
 			session,
 			repository,
-			subject,
-			description,
-			highlight,
-			tab: Tab::Write,
+			editor,
+			draft,
 			amend: Amend::Off,
 			reading: None,
 			sign_off: SignOff::No,
 			prepared: None,
-			keeping: None,
-			writing,
 			restoring: Some(restoring),
-			is_restored: false,
 			committing: None,
 			checking: None,
-			focus,
 			afterwards,
 			unstages: false,
-		}
-	}
-
-	/// the message as git gets it: the subject, and the description after an empty line when there is one
-	fn message(subject: &str, description: &str) -> String {
-		// empty lines before the description would only widen the gap, while the indentation of its first line is kept
-		let lines = description.trim_end().lines().skip_while(|line| line.trim().is_empty());
-		match lines.collect::<Vec<_>>().join("\n") {
-			description if description.is_empty() => format!("{subject}\n"),
-			description => format!("{subject}\n\n{description}\n"),
-		}
-	}
-
-	/// the subject and the description that the fields show for the message of a commit
-	fn fields(message: &str) -> (String, String) {
-		let (subject, rest) = message.split_once('\n').unwrap_or((message, ""));
-		let description = rest.trim_start_matches('\n').trim_end();
-		// a field of one line holds no tab and no line end, and drops them from what it is given, so a subject
-		// that kept them would never be what the field shows, and would count as edited from the start
-		(subject.replace(['\r', '\t'], ""), String::from(description))
-	}
-
-	/// the message of an amend: the one the commit has for as long as the fields show it, so that an amend which
-	/// only adds what is staged keeps every word of it, and otherwise what the fields hold
-	fn amended(last: &str, subject: &str, description: &str) -> String {
-		let (shown_subject, shown_description) = Self::fields(last);
-		match shown_subject == subject && shown_description == description {
-			true => String::from(last),
-			false => Self::message(subject, description),
 		}
 	}
 
@@ -356,11 +282,25 @@ impl CommitArea {
 
 	/// the subject and the description as they stand in the fields
 	pub fn typed(&self, cx: &App) -> (String, String) {
-		(String::from(self.subject.read(cx).value()), String::from(self.description.read(cx).value()))
+		self.editor.read(cx).typed(cx)
+	}
+
+	/// fills the fields, which show the message of the last commit for as long as an amend does
+	pub fn fill(&mut self, typed: &(String, String), window: &mut Window, cx: &mut Context<Self>) {
+		let began_with = match &self.amend {
+			Amend::Shown { last, .. } => Some(last.message.clone()),
+			Amend::Off | Amend::Asked => None,
+		};
+		self.editor.update(cx, |editor, cx| editor.fill(typed, began_with, window, cx));
 	}
 
 	pub fn unsent(&self, cx: &App) -> Unsent {
-		Unsent { typed: self.typed(cx), amend: self.amend.clone(), sign_off: self.sign_off, is_restored: self.is_restored }
+		Unsent {
+			typed: self.typed(cx),
+			amend: self.amend.clone(),
+			sign_off: self.sign_off,
+			is_restored: self.draft.is_restored,
+		}
 	}
 
 	/// goes on where another area stopped, and the next refresh asks git whether an amend is still about the last
@@ -368,40 +308,25 @@ impl CommitArea {
 	pub fn take_over(&mut self, unsent: Unsent, window: &mut Window, cx: &mut Context<Self>) {
 		// the disk only has what that area held, or less, unless that area never heard from it
 		if unsent.is_restored {
-			(self.restoring, self.is_restored) = (None, true);
+			(self.restoring, self.draft.is_restored) = (None, true);
 		}
 		(self.amend, self.sign_off) = (unsent.amend, unsent.sign_off);
 		self.fill(&unsent.typed, window, cx);
 	}
 
-	/// the draft of the last time behind what i typed before the disk had it ready, so that neither is lost
-	/// joining them once more changes nothing
-	fn joined(typed: &(String, String), kept: &(String, String)) -> (String, String) {
-		let is_begun = typed.0 == kept.0 && kept.1.starts_with(&typed.1);
-		if is_begun || *typed == Default::default() {
-			return kept.clone();
-		}
-		let parts = [&typed.1, &kept.0, &kept.1].map(String::as_str);
-		let parts = parts.into_iter().filter(|part| !part.is_empty());
-		(typed.0.clone(), parts.collect::<Vec<_>>().join("\n\n"))
-	}
-
 	/// puts the draft of the last time into the fields, and gives back what i had typed by then
 	/// a message that git prepared gives way to it, because git still has that one and i typed this one
 	fn restore(&mut self, kept: &(String, String), window: &mut Window, cx: &mut Context<Self>) -> (String, String) {
-		self.is_restored = true;
-		let typed = self.draft(cx);
-		let draft = Self::joined(&typed, kept);
+		self.draft.is_restored = true;
+		let typed = self.unwritten(cx);
+		let draft = Draft::joined(&typed, kept);
 		if draft == typed {
 			return typed;
 		}
 		match &mut self.amend {
 			Amend::Shown { draft: before, .. } => *before = draft,
 			Amend::Off | Amend::Asked => {
-				// the cursor stays where i type
-				let cursor = self.description.read(cx).selected_range();
-				self.fill(&draft, window, cx);
-				self.description.update(cx, |field, cx| field.set_selected_range(cursor, cx));
+				self.editor.update(cx, |editor, cx| editor.fill_up(&draft, window, cx));
 			}
 		}
 		typed
@@ -409,58 +334,28 @@ impl CommitArea {
 
 	/// what is to outlive the app: what i typed for the next commit, and neither the message of an amend, which
 	/// is in a commit already, nor one of git's own that i left as it is
-	fn draft(&self, cx: &App) -> (String, String) {
+	fn unwritten(&self, cx: &App) -> (String, String) {
 		let draft = match &self.amend {
 			Amend::Shown { draft, .. } => draft.clone(),
 			Amend::Off | Amend::Asked => self.typed(cx),
 		};
-		let prepared = self.prepared.as_deref().map(Self::fields);
+		let prepared = self.prepared.as_deref().map(MessageEditor::fields);
 		match prepared.is_some_and(|prepared| prepared == draft) {
 			true => Default::default(),
 			false => draft,
 		}
 	}
 
-	/// writes the draft down where it is another one than the disk has, away from the window
-	/// a disk that refuses it changes nothing for the fields, which still hold it, and the next write tries again
 	fn keep(&mut self, cx: &App) {
-		let (now, is_restored) = (self.draft(cx), self.is_restored);
-		let repository = self.repository.clone();
-		let before = mem::replace(&mut self.writing, Task::ready(Default::default()));
-		self.writing = cx.background_spawn(async move {
-			// in turn, or a message that is in a commit by now could be written after it was removed
-			let was = before.await;
-			// a window can close before its fields have what the disk had
-			let now = match is_restored {
-				true => now,
-				false => Self::joined(&now, &repository.draft()),
-			};
-			match was == now || repository.keep_draft(&was, &now).is_ok() {
-				true => now,
-				false => was,
-			}
-		});
+		let now = self.unwritten(cx);
+		self.draft.keep(now, cx);
 	}
 
 	/// writes the draft down for the last time, and gives back what is still being written
 	fn keep_the_last(&mut self, cx: &App) -> Task<(String, String)> {
-		self.keep(cx);
-		let last = mem::replace(&mut self.writing, Task::ready(Default::default()));
-		let repository = self.repository.clone();
-		let mine = (repository.folder().to_path_buf(), self.draft(cx));
-		let committed = cx.try_global::<Committed>();
-		if committed.is_some_and(|committed| committed.0.contains(&mine)) {
-			return last;
-		}
-		cx.background_spawn(async move {
-			let (kept, (_, mine), nothing) = (last.await, mine, Default::default());
-			// a commit in another window can have taken the file away, which held the message of that window by then
-			let is_gone = mine != nothing && repository.draft() == nothing;
-			match is_gone && repository.keep_draft(&nothing, &mine).is_ok() {
-				true => mine,
-				false => kept,
-			}
-		})
+		let mine = (self.repository.folder().to_path_buf(), self.unwritten(cx));
+		let is_committed = cx.try_global::<Committed>().is_some_and(|committed| committed.0.contains(&mine));
+		self.draft.keep_the_last(mine.1, is_committed, cx)
 	}
 
 	/// what was typed in the last moment is not written down yet when the window closes, and a commit that goes on
@@ -475,33 +370,24 @@ impl CommitArea {
 		let Some(sent) = self.committing.take() else {
 			return last.detach();
 		};
-		let is_draft = sent.message == self.draft(cx);
-		let (mut last, repository) = (Some(last), self.repository.clone());
+		let is_draft = sent.message == self.unwritten(cx);
+		let (mut last, file) = (Some(last), self.repository.draft());
 		let hear = move |session: Entity<Session>, finished: &Finished, cx: &mut App| {
 			let ends = finished.ticket == sent.ticket;
 			let Some(last) = last.take_if(|_| ends) else {
 				return;
 			};
 			let is_over = Committed::hear(&sent, &session, finished, cx) && is_draft;
-			let repository = repository.clone();
+			let file = file.clone();
 			let write = async move {
 				let kept = last.await;
 				if is_over {
-					repository.keep_draft(&kept, &Default::default()).ok();
+					file.keep(&kept, &Default::default()).ok();
 				}
 			};
 			cx.background_spawn(write).detach();
 		};
 		cx.subscribe(&self.session, hear).detach();
-	}
-
-	/// writes the draft down once nothing was typed for a moment
-	fn keep_soon(&mut self, cx: &mut Context<Self>) {
-		self.keeping = Some(cx.spawn(async move |this, cx| {
-			cx.background_executor().timer(Self::TYPED).await;
-			// a write that has begun is not called off by the next key
-			this.update(cx, |this, cx| this.keep(cx)).ok();
-		}));
 	}
 
 	/// how i left the box for the commits of this repository
@@ -513,86 +399,6 @@ impl CommitArea {
 		}
 	}
 
-	/// the message that a press on the button sends
-	fn written(&self, cx: &Context<Self>) -> String {
-		let (subject, description) = self.typed(cx);
-		match &self.amend {
-			Amend::Off | Amend::Asked => Self::message(&subject, &description),
-			Amend::Shown { last, .. } => Self::amended(&last.message, &subject, &description),
-		}
-	}
-
-	fn edited(&mut self, event: &input::InputEvent, cx: &mut Context<Self>) {
-		if let input::InputEvent::Change = event {
-			self.read(cx);
-		}
-		cx.notify();
-	}
-
-	/// takes in what the fields hold now
-	fn read(&mut self, cx: &mut Context<Self>) {
-		self.keep_soon(cx);
-		let message = self.written(cx);
-		self.highlight.update(cx, |highlight, cx| highlight.read(&message, cx));
-		// nobody asked for the images of another text yet
-		if let Tab::Preview(_) = self.tab {
-			self.tab = self.preview(cx);
-		}
-	}
-
-	fn preview(&self, cx: &mut Context<Self>) -> Tab {
-		let repository = self.session.read(cx).repository.clone();
-		Tab::Preview(cx.new(|_| MessageImages::new(repository)))
-	}
-
-	fn previewed(message: SharedString, images: &Entity<MessageImages>, cx: &Context<Self>) -> impl IntoElement + use<> {
-		let theme = cx.theme();
-		let content = match message.is_empty() {
-			true => div().text_color(theme.muted_foreground).child("Nothing to preview").into_any_element(),
-			// a name of its own for each message, because a long one shows what had the name before until it is read
-			false => {
-				let name = format!("preview-{}", images.entity_id());
-				MessageView::of(&name, message, images).into_any_element()
-			}
-		};
-		div()
-			.id("preview")
-			.h(Self::HEIGHT)
-			.p_2()
-			.border_1()
-			.border_color(theme.input)
-			.rounded(theme.radius)
-			.overflow_y_scrollbar()
-			.child(content)
-	}
-
-	fn show_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		// a second click must not take away the images that were loaded
-		if let Tab::Write = self.tab {
-			self.tab = self.preview(cx);
-		}
-		// the field goes out of sight, and the keyboard must not go with it
-		if self.description.focus_handle(cx).is_focused(window) {
-			self.focus.focus(window, cx);
-		}
-		cx.notify();
-	}
-
-	fn show_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		self.tab = Tab::Write;
-		// the subject is in sight all the time, so a cursor in it never went away
-		if !self.subject.focus_handle(cx).is_focused(window) {
-			self.description.update(cx, |field, cx| field.focus(window, cx));
-		}
-		cx.notify();
-	}
-
-	pub fn fill(&mut self, (subject, description): &(String, String), window: &mut Window, cx: &mut Context<Self>) {
-		self.subject.update(cx, |field, cx| field.set_value(subject.clone(), window, cx));
-		self.description.update(cx, |field, cx| field.set_value(description.clone(), window, cx));
-		self.read(cx);
-	}
-
 	/// puts the message that git prepared for a merge or a pick into the fields, and takes it out again once that is
 	/// over, where the fields are empty or still hold it, so that nothing that i typed is ever replaced
 	fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -600,7 +406,7 @@ impl CommitArea {
 		if prepared == self.prepared || self.amend != Amend::Off {
 			return;
 		}
-		let fields = |message: &Option<String>| Self::fields(message.as_deref().unwrap_or_default());
+		let fields = |message: &Option<String>| MessageEditor::fields(message.as_deref().unwrap_or_default());
 		let typed = self.typed(cx);
 		if typed == Default::default() || typed == fields(&self.prepared) {
 			self.fill(&fields(&prepared), window, cx);
@@ -619,7 +425,7 @@ impl CommitArea {
 		let has_content = self.amend.has_content(has_staged || ends_a_merge);
 		// one commit at a time, so that the report of the first is not replaced by the failure of a second
 		let is_busy = self.committing.is_some() || self.checking.is_some();
-		Self::is_ready(&self.subject.read(cx).value(), has_content, is_busy)
+		Self::is_ready(&self.typed(cx).0, has_content, is_busy)
 	}
 
 	pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -628,7 +434,7 @@ impl CommitArea {
 		}
 		// read here and nowhere after, because what is typed once the button is pressed belongs to the next commit
 		let typed = self.typed(cx);
-		let message = self.written(cx);
+		let message = self.editor.read(cx).written(cx);
 		let (sign_off, hooks) = (self.sign_off, self.hooks(cx));
 		let last = match &self.amend {
 			Amend::Off => {
@@ -688,11 +494,11 @@ impl CommitArea {
 
 	/// whether the keyboard is in here, where an undo means what was typed
 	pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-		self.focus.contains_focused(window, cx)
+		self.editor.read(cx).has_focus(window, cx)
 	}
 
 	pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		self.subject.update(cx, |subject, cx| subject.focus(window, cx));
+		self.editor.update(cx, |editor, cx| editor.focus(window, cx));
 	}
 
 	/// ticked, the message of the last commit takes the place of the draft, which comes back when it is unticked
@@ -748,7 +554,7 @@ impl CommitArea {
 		};
 		// a message that could not be committed stays as a draft
 		if Committed::hear(&committing, session, finished, cx) {
-			self.tab = Tab::Write;
+			self.editor.update(cx, |editor, cx| editor.end_preview(cx));
 			let typed = self.typed(cx);
 			if let Some(draft) = self.amend.after(&committing.message, &typed) {
 				self.fill(&draft, window, cx);
@@ -776,15 +582,9 @@ impl Render for CommitArea {
 			let is_all_staged = !files.is_empty() && files.iter().all(|file| file.state.is_staged_whole());
 			self.unstages = holds_option || is_all_staged;
 		}
-		let theme = cx.theme();
-		let is_preview = matches!(self.tab, Tab::Preview(_));
 		let skips = self.hooks(cx) == Hooks::Skipped;
 		// a ticked box is never out of sight
-		let open = self.has_focus(window, cx)
-			|| !self.description.read(cx).value().is_empty()
-			|| self.amend != Amend::Off
-			|| self.sign_off == SignOff::Yes
-			|| is_preview;
+		let open = self.editor.read(cx).is_open(window, cx) || self.amend != Amend::Off || self.sign_off == SignOff::Yes;
 		let session = self.session.clone();
 		let all = if self.unstages {
 			Button::new("unstage-all").label("Unstage All").debug_selector(|| String::from("unstage all")).on_click(
@@ -831,30 +631,9 @@ impl Render for CommitArea {
 				SettingsFile::skip_hooks(&folder, Hooked::Commit, *ticked, cx);
 			},
 		));
-		let tab = |label: &'static str, selected: bool| {
-			// the tab key goes from the subject to the description
-			Button::new(label).label(label).custom(Gooey::quiet(cx)).xsmall().selected(selected).tab_stop(false)
-		};
-		let write = tab("Write", !is_preview).on_click(cx.listener(|this, _, window, cx| this.show_field(window, cx)));
-		let preview = tab("Preview", is_preview).on_click(cx.listener(|this, _, window, cx| this.show_preview(window, cx)));
-		let tabs = h_flex().justify_between().child(h_flex().gap_1().child(write).child(preview));
-		let (tabs, description) = match &self.tab {
-			Tab::Write => (tabs, Textarea::new(&self.description).into_any_element()),
-			Tab::Preview(images) => {
-				let message = self.highlight.read(cx).message().clone();
-				let preview = Self::previewed(message, images, cx).into_any_element();
-				(tabs.child(images.clone()), preview)
-			}
-		};
-		let fields = v_flex()
-			.gap_2()
-			// a click on a tick box must not close the area before it arrives
-			.track_focus(&self.focus)
-			// undo from the menu means the text while the cursor is in it, as the key does
-			.on_action(|_: &Undo, window, cx| window.dispatch_action(Box::new(input::Undo), cx))
-			.child(self.highlight.clone())
-			.child(Input::new(&self.subject))
-			.when(open, |fields| fields.child(tabs).child(description).child(amend).child(sign_off))
+		let fields = self.editor.update(cx, |editor, cx| editor.form(open, cx));
+		let fields = fields
+			.when(open, |fields| fields.child(amend).child(sign_off))
 			// ticked for good, it stays in sight above the button and doesn't hold the whole area open
 			.when(open || skips, |fields| {
 				let skip_hooks = div().child(skip_hooks);
@@ -865,7 +644,7 @@ impl Render for CommitArea {
 			.p_3()
 			.gap_2()
 			.border_b_1()
-			.border_color(theme.border)
+			.border_color(cx.theme().border)
 			.child(fields)
 			.child(h_flex().child(CommitterMenu::new(&self.session)))
 			.child(h_flex().justify_between().child(all).child(commit))
@@ -875,19 +654,19 @@ impl Render for CommitArea {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Amend, CommitArea, Tab},
+		super::{Amend, CommitArea},
 		crate::{
 			git::{Action, Done, Hooks, LastCommit, Repository, Rewrite, SignOff},
 			sandbox::Sandbox,
 			settings::{Hooked, SettingsFile},
 			ui::{
-				Commit, Gooey, Undo, announcement::Announcement, main_window::MainWindow, message_view::MessageView,
-				question::Question, session::Session,
+				Commit, Gooey, Undo, announcement::Announcement, draft::Draft, main_window::MainWindow,
+				message_view::MessageView, question::Question, session::Session,
 			},
 			vcs::{self, Failure, Unreadable},
 		},
 		gpui::{
-			AppContext, Context, Entity, EntityId, Focusable, InteractiveElement, IntoElement, KeyBinding, Modifiers,
+			App, AppContext, Context, Entity, EntityId, InteractiveElement, IntoElement, KeyBinding, Modifiers,
 			ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, div, point, px,
 		},
 		gpui_component::{Root, Theme, WindowExt},
@@ -1021,21 +800,12 @@ mod tests {
 	}
 
 	impl CommitArea {
-		/// the images of the preview, where it shows
-		fn images(&self) -> Option<EntityId> {
-			match &self.tab {
-				Tab::Write => None,
-				Tab::Preview(images) => Some(images.entity_id()),
-			}
+		fn images(&self, cx: &App) -> Option<EntityId> {
+			self.editor.read(cx).images().map(Entity::entity_id)
 		}
 
-		/// the pieces of both fields that do not look like plain text
-		fn marked(&self, cx: &Context<Self>) -> Vec<String> {
-			let (subject, description) = (self.subject.read(cx), self.description.read(cx));
-			let (title, body) = (subject.value(), description.value());
-			let title = subject.decorations().iter().map(|piece| &title[piece.range.clone()]);
-			let body = description.decorations().iter().map(|piece| &body[piece.range.clone()]);
-			title.chain(body).map(String::from).collect()
+		fn marked(&self, cx: &App) -> Vec<String> {
+			self.editor.read(cx).marked(cx)
 		}
 	}
 
@@ -1058,54 +828,6 @@ mod tests {
 		fn shown() -> Self {
 			Self::Shown { last: Self::commit("abc", "Subject\n\nBody\n"), draft: Self::text("draft", "of the next commit") }
 		}
-	}
-
-	#[test]
-	fn message_test_subject_and_description_are_separated_and_kept_as_typed() {
-		let cases = [
-			(("Subject", ""), "Subject\n"),
-			(("Subject", " \n\t\n"), "Subject\n"),
-			(("Subject", "Body"), "Subject\n\nBody\n"),
-			// what the description is indented with stays, what is empty around it goes
-			(
-				("Subject", "\n \n\tindented first line\n\nsecond paragraph  \n\n"),
-				"Subject\n\n\tindented first line\n\nsecond paragraph\n",
-			),
-			(("# not a comment", "# neither"), "# not a comment\n\n# neither\n"),
-		];
-		for ((subject, description), expected) in cases {
-			assert_eq!(CommitArea::message(subject, description), expected, "{subject:?} {description:?}");
-		}
-	}
-
-	#[test]
-	fn fields_test_message_of_a_commit_is_split_where_the_fields_would_put_it_together_again() {
-		let cases = [
-			("", ("", "")),
-			("Subject", ("Subject", "")),
-			("Subject\n", ("Subject", "")),
-			("Subject\n\nBody\n", ("Subject", "Body")),
-			("Subject\n\n\tindented\n\nsecond  \n\n", ("Subject", "\tindented\n\nsecond")),
-			// a first paragraph of two lines has no place in a field of one line, so its rest goes below
-			("one\ntwo\n\nthree\n", ("one", "two\n\nthree")),
-			("# hash\n\n# hash\n", ("# hash", "# hash")),
-		];
-		for (message, (subject, description)) in cases {
-			assert_eq!(CommitArea::fields(message), (String::from(subject), String::from(description)), "{message:?}");
-		}
-	}
-
-	#[test]
-	fn amended_test_message_that_was_not_edited_stays_as_the_commit_has_it_to_the_letter() {
-		// each of these would come out changed if the fields put it together again
-		for last in ["one\ntwo\n\nthree\n", "Subject\n\n\n\nBody\n", "Subject\nBody", "Subject  \n\nBody\n\n\n"] {
-			let (subject, description) = CommitArea::fields(last);
-			assert_eq!(CommitArea::amended(last, &subject, &description), last, "{last:?}");
-			assert_ne!(CommitArea::message(&subject, &description), last, "{last:?}");
-		}
-		// an edit in either field is what the commit gets, put together as for any commit
-		assert_eq!(CommitArea::amended("one\ntwo\n\nthree\n", "one!", "two\n\nthree"), "one!\n\ntwo\n\nthree\n");
-		assert_eq!(CommitArea::amended("Subject\n\nBody\n", "Subject", ""), "Subject\n");
 	}
 
 	#[test]
@@ -1359,17 +1081,6 @@ mod tests {
 	}
 
 	#[test]
-	fn amended_test_subject_with_a_tab_that_the_field_can_not_hold_stays_as_the_commit_has_it() {
-		// a field of one line drops line breaks and tabs from whatever it is filled with, as `normalize_input` of
-		// gpui-base does, so it never gives back what it was given here
-		let held = |subject: &str| subject.replace(['\n', '\r', '\t'], "");
-		for last in ["Fix\tthe table\n\nBody\n", "Subject\r\n\r\nBody\r\n"] {
-			let (subject, description) = CommitArea::fields(last);
-			assert_eq!(CommitArea::amended(last, &held(&subject), &description), last, "{last:?}");
-		}
-	}
-
-	#[test]
 	fn after_test_message_that_was_committed_does_not_come_back_as_the_draft() {
 		let sent = Amend::text("Subject", "Body");
 		// the box is ticked while git still makes the commit, so what was sent is taken for the draft
@@ -1382,19 +1093,6 @@ mod tests {
 		amend.take_in(Ok(Some(Amend::commit("abd", "Subject\n\nBody\n"))), shown);
 		// unticked, the fields must not offer the message that is in a commit already
 		assert_ne!(amend.end(), Some(sent));
-	}
-
-	#[test]
-	fn fields_test_subject_is_what_a_field_of_one_line_holds_of_it() {
-		let cases = [
-			("Fix\tthe table\n\nBody\n", ("Fixthe table", "Body")),
-			("\tSubject\t\n", ("Subject", "")),
-			// the line ends of windows stay in the description, which holds any sign
-			("Subject\r\n\r\nBody\twith a tab\r\nmore\r\n", ("Subject", "\r\nBody\twith a tab\r\nmore")),
-		];
-		for (message, (subject, description)) in cases {
-			assert_eq!(CommitArea::fields(message), (String::from(subject), String::from(description)), "{message:?}");
-		}
 	}
 
 	#[test]
@@ -1423,16 +1121,16 @@ mod tests {
 		cx.simulate_keystrokes("left left left");
 		let height = Pane::height(&mut cx);
 		Pane::click("Preview", &mut cx);
-		let images = area.read_with(&cx, |area, _| area.images());
+		let images = area.read_with(&cx, |area, cx| area.images(cx));
 		assert!(images.is_some());
 		assert_eq!(Pane::height(&mut cx), height);
 		// nothing that is typed now gets into a field that is out of sight, and undo changes nothing in it
 		cx.simulate_input("lost");
 		cx.simulate_keystrokes("cmd-z");
 		Pane::click("Preview", &mut cx);
-		assert_eq!(area.read_with(&cx, |area, _| area.images()), images);
+		assert_eq!(area.read_with(&cx, |area, cx| area.images(cx)), images);
 		Pane::click("Write", &mut cx);
-		assert_eq!(area.read_with(&cx, |area, _| area.images()), None);
+		assert_eq!(area.read_with(&cx, |area, cx| area.images(cx)), None);
 		assert_eq!(Pane::height(&mut cx), height);
 		cx.simulate_input("X");
 		let typed = |area: &CommitArea, cx: &Context<CommitArea>| area.typed(cx);
@@ -1459,11 +1157,11 @@ mod tests {
 		cx.simulate_input("**a**");
 		cx.run_until_parked();
 		assert_eq!(Pane::height(&mut cx), open);
-		let message = area.read_with(&cx, |area, cx| area.highlight.read(cx).message().clone());
+		let message = area.read_with(&cx, |area, cx| area.editor.read(cx).highlight.read(cx).message().clone());
 		assert_eq!(message, "**a**  \n");
 		Pane::click("Write", &mut cx);
 		area.update_in(&mut cx, |area, window, cx| {
-			assert!(area.subject.focus_handle(cx).is_focused(window));
+			assert!(area.editor.read(cx).is_in_subject(window, cx));
 			assert_eq!(area.marked(cx), ["**a**"]);
 		});
 	}
@@ -1485,10 +1183,10 @@ mod tests {
 			assert_eq!(Pane::committed(&sandbox, &folder), format!("*Subject* `x`\n\n{description}\n"), "{tab}");
 			// the next message starts in empty fields
 			area.update(&mut cx, |area, cx| {
-				assert_eq!(area.images(), None);
+				assert_eq!(area.images(cx), None);
 				assert_eq!(area.typed(cx), Amend::text("", ""));
 				assert_eq!(area.marked(cx), [""; 0]);
-				assert_eq!(area.highlight.read(cx).message(), "");
+				assert_eq!(area.editor.read(cx).highlight.read(cx).message(), "");
 			});
 		}
 	}
@@ -1587,10 +1285,10 @@ mod tests {
 		Pane::settled(&area, &mut cx);
 		cx.simulate_input("half an idea");
 		cx.run_until_parked();
-		let on_disk = || sandbox.open(&folder).draft();
+		let on_disk = || sandbox.open(&folder).draft().read();
 		// not with every key
 		assert_eq!(on_disk(), Amend::text("", ""));
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		assert_eq!(on_disk(), Amend::text("half an idea", ""));
 		// a crash later the message stands there again
@@ -1600,7 +1298,7 @@ mod tests {
 		// the message of the last commit takes its place in the fields and not on the disk
 		area.update_in(&mut cx, |area, window, cx| area.set_amend(true, window, cx));
 		Pane::until(&area, &mut cx, |area, _| matches!(area.amend, Amend::Shown { .. }));
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		assert_eq!(on_disk(), Amend::text("half an idea", ""));
 		area.update_in(&mut cx, |area, window, cx| {
@@ -1629,7 +1327,7 @@ mod tests {
 				area.keep(cx);
 			});
 			cx.run_until_parked();
-			let kept = sandbox.open(&folder).draft();
+			let kept = sandbox.open(&folder).draft().read();
 			assert_eq!(kept, Amend::text("", ""), "round {round}");
 		}
 	}
@@ -1656,7 +1354,7 @@ mod tests {
 		] {
 			let [older, typed, both] = [older, typed, both].map(|(subject, description)| Amend::text(subject, description));
 			for closes in [false, true] {
-				repository.keep_draft(&was, &older).expect("written");
+				repository.draft().keep(&was, &older).expect("written");
 				let next = cx.update(|window, cx| {
 					let session = cx.new(|cx| Session::new(repository.clone(), cx));
 					let afterwards = cx.focus_handle();
@@ -1667,14 +1365,14 @@ mod tests {
 				if !closes {
 					Pane::settled(&next, &mut cx);
 					assert_eq!(next.read_with(&cx, |next, cx| next.typed(cx)), both);
-					cx.executor().advance_clock(CommitArea::TYPED);
+					cx.executor().advance_clock(Draft::TYPED);
 					cx.run_until_parked();
-					assert_eq!(repository.draft(), both);
+					assert_eq!(repository.draft().read(), both);
 				}
 				drop(next);
 				cx.update(|_, _| {});
 				cx.run_until_parked();
-				was = repository.draft();
+				was = repository.draft().read();
 				// where the window closes first, nobody has asked git about the commit yet
 				if older != Amend::text("**First**", "with `code`") {
 					assert_eq!(was, both, "closes: {closes}");
@@ -1692,7 +1390,7 @@ mod tests {
 			Pane::settled(&area, &mut cx);
 			let repository = sandbox.open(&folder);
 			let [nothing, older] = ["", "a long text"].map(|subject| Amend::text(subject, ""));
-			repository.keep_draft(&nothing, &older).expect("written");
+			repository.draft().keep(&nothing, &older).expect("written");
 			let next = cx.update(|window, cx| {
 				let [first, next] = [(); 2].map(|()| {
 					let session = cx.new(|cx| Session::new(repository.clone(), cx));
@@ -1723,7 +1421,7 @@ mod tests {
 		drop(area);
 		cx.update(|window, _| window.remove_window());
 		cx.run_until_parked();
-		let kept = sandbox.open(&folder).draft();
+		let kept = sandbox.open(&folder).draft().read();
 		assert_eq!(kept, Amend::text("the last word", ""));
 	}
 
@@ -1739,7 +1437,7 @@ mod tests {
 				area.session.update(cx, |session, _| session.prepared = prepared);
 				area.prepare(window, cx);
 			});
-			cx.executor().advance_clock(CommitArea::TYPED);
+			cx.executor().advance_clock(Draft::TYPED);
 			cx.run_until_parked();
 			area.read_with(cx, |area, cx| area.typed(cx))
 		};
@@ -1747,9 +1445,9 @@ mod tests {
 		assert_eq!(prepares(&area, &mut cx), Amend::text("Merge branch 'other'", ""));
 		let repository = sandbox.open(&folder);
 		let nothing = Amend::text("", "");
-		assert_eq!(repository.draft(), nothing);
+		assert_eq!(repository.draft().read(), nothing);
 		let mine = Amend::text("mine", "and more");
-		repository.keep_draft(&nothing, &mine).expect("written");
+		repository.draft().keep(&nothing, &mine).expect("written");
 		let again = Pane::another(repository, &mut cx);
 		assert_eq!(prepares(&again, &mut cx), mine);
 	}
@@ -1792,7 +1490,7 @@ mod tests {
 		cx.simulate_keystrokes("cmd-enter");
 		Pane::until(&area, &mut cx, |area, _| area.committing.is_none());
 		area.update(&mut cx, |area, cx| {
-			assert!(area.images().is_some());
+			assert!(area.images(cx).is_some());
 			assert_eq!(area.typed(cx), Amend::text("Subject", ""));
 		});
 	}
@@ -1804,16 +1502,16 @@ mod tests {
 		let (area, folder, mut cx) = Pane::shown(&sandbox, &mut app);
 		cx.simulate_input("a *draft*");
 		Pane::click("Preview", &mut cx);
-		let images = area.read_with(&cx, |area, _| area.images());
+		let images = area.read_with(&cx, |area, cx| area.images(cx));
 		area.update_in(&mut cx, |area, window, cx| area.set_amend(true, window, cx));
 		Pane::until(&area, &mut cx, |area, _| matches!(area.amend, Amend::Shown { .. }));
 		area.update(&mut cx, |area, cx| {
 			assert_eq!(area.marked(cx), ["**First**", "`code`"]);
-			let message = area.highlight.read(cx).message();
+			let message = area.editor.read(cx).highlight.read(cx).message();
 			assert_eq!(message, "**First**  \n  \nwith `code`  \n");
 			// the images of the draft are not the ones of this message
-			assert!(area.images().is_some());
-			assert_ne!(area.images(), images);
+			assert!(area.images(cx).is_some());
+			assert_ne!(area.images(cx), images);
 		});
 		area.update_in(&mut cx, |area, window, cx| area.set_amend(false, window, cx));
 		area.update(&mut cx, |area, cx| {
@@ -1827,7 +1525,7 @@ mod tests {
 		Pane::until(&area, &mut cx, |area, _| area.amend == Amend::Off);
 		assert_eq!(Pane::committed(&sandbox, &folder), "**First**\n\nwith `code`\n");
 		area.update(&mut cx, |area, cx| {
-			assert_eq!(area.images(), None);
+			assert_eq!(area.images(cx), None);
 			assert_eq!(area.typed(cx), Amend::text("a *draft*", ""));
 			assert_eq!(area.marked(cx), ["*draft*"]);
 		});
@@ -1884,10 +1582,7 @@ mod tests {
 		cx.simulate_keystrokes("tab");
 		cx.simulate_input("![a](https://a.example/a.png) `![b](https://a.example/b)`");
 		Pane::click("Preview", &mut cx);
-		let state = area.read_with(&cx, |area, cx| match &area.tab {
-			Tab::Write => None,
-			Tab::Preview(images) => Some(images.read(cx).state()),
-		});
+		let state = area.read_with(&cx, |area, cx| area.editor.read(cx).images().map(|images| images.read(cx).state()));
 		assert_eq!(state, Some((1, 0, false)));
 		let entries = sandbox.entries().into_iter();
 		let fetches = entries.filter(|entry| entry.command.contains("a.example"));
@@ -1912,10 +1607,8 @@ mod tests {
 			area.fill(&fields, window, cx);
 		});
 		Pane::click("Preview", &mut cx);
-		let state = |area: &CommitArea, cx: &Context<CommitArea>| match &area.tab {
-			Tab::Write => None,
-			Tab::Preview(images) => Some(images.read(cx).state()),
-		};
+		let state =
+			|area: &CommitArea, cx: &Context<CommitArea>| area.editor.read(cx).images().map(|images| images.read(cx).state());
 		assert_eq!(area.update(&mut cx, |area, cx| state(area, cx)), Some((1, 0, false)));
 		area.update_in(&mut cx, |area, window, cx| area.set_amend(true, window, cx));
 		Pane::until(&area, &mut cx, |area, _| matches!(area.amend, Amend::Shown { .. }));
@@ -1935,7 +1628,7 @@ mod tests {
 		cx.simulate_keystrokes("tab");
 		cx.simulate_input(description);
 		Pane::click("Preview", &mut cx);
-		let previewed = area.read_with(&cx, |area, cx| area.highlight.read(cx).message().clone());
+		let previewed = area.read_with(&cx, |area, cx| area.editor.read(cx).highlight.read(cx).message().clone());
 		cx.simulate_keystrokes("cmd-enter");
 		Pane::until(&area, &mut cx, |area, _| area.committing.is_none());
 		let committed = Pane::committed(&sandbox, &folder);
@@ -1978,7 +1671,7 @@ mod tests {
 			area.update_in(cx, |area, window, cx| {
 				area.fill(&Amend::text(subject, ""), window, cx);
 			});
-			cx.executor().advance_clock(CommitArea::TYPED);
+			cx.executor().advance_clock(Draft::TYPED);
 			cx.run_until_parked();
 		};
 		types("half an idea", &mut cx);
@@ -1992,7 +1685,7 @@ mod tests {
 		Pane::until(&area, &mut cx, |area, _| area.committing.is_none());
 		cx.run_until_parked();
 		assert_eq!(Pane::committed(&sandbox, &folder), "the whole idea\n");
-		assert_eq!(sandbox.open(&folder).draft(), Amend::text("", ""));
+		assert_eq!(sandbox.open(&folder).draft().read(), Amend::text("", ""));
 	}
 
 	#[test]
@@ -2005,13 +1698,13 @@ mod tests {
 		fs::create_dir_all(&kept).expect("a folder");
 		fs::set_permissions(&kept, fs::Permissions::from_mode(0o500)).expect("closed");
 		cx.simulate_input("my words");
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		fs::set_permissions(&kept, fs::Permissions::from_mode(0o700)).expect("open");
 		drop(area);
 		cx.update(|window, _| window.remove_window());
 		cx.run_until_parked();
-		let kept = sandbox.open(&folder).draft();
+		let kept = sandbox.open(&folder).draft().read();
 		assert_eq!(kept, Amend::text("my words", ""));
 	}
 
@@ -2027,7 +1720,7 @@ mod tests {
 			area.update_in(&mut cx, |area, window, cx| {
 				area.fill(&Amend::text(subject, ""), window, cx);
 			});
-			cx.executor().advance_clock(CommitArea::TYPED);
+			cx.executor().advance_clock(Draft::TYPED);
 			cx.run_until_parked();
 		}
 		second.update_in(&mut cx, |area, window, cx| {
@@ -2042,7 +1735,7 @@ mod tests {
 		drop(first);
 		cx.update(|window, _| window.remove_window());
 		cx.run_until_parked();
-		let kept = sandbox.open(&folder).draft();
+		let kept = sandbox.open(&folder).draft().read();
 		assert_eq!(kept, Amend::text("a long text", ""));
 	}
 
@@ -2058,7 +1751,7 @@ mod tests {
 		area.update_in(&mut cx, |area, window, cx| {
 			area.fill(&Amend::text("made", ""), window, cx);
 		});
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		area.update_in(&mut cx, |area, window, cx| {
 			area.commit(window, cx);
@@ -2080,7 +1773,7 @@ mod tests {
 		app.update(|_| {});
 		app.run_until_parked();
 		assert_eq!(Pane::committed(&sandbox, &folder), "made\n");
-		assert_eq!(sandbox.open(&folder).draft(), Amend::text("", ""));
+		assert_eq!(sandbox.open(&folder).draft().read(), Amend::text("", ""));
 	}
 
 	#[test]
@@ -2092,7 +1785,7 @@ mod tests {
 		first.update_in(&mut cx, |area, window, cx| {
 			area.fill(&Amend::text("made", ""), window, cx);
 		});
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		let second = Pane::another(sandbox.open(&folder), &mut cx);
 		let typed = second.read_with(&cx, |area, cx| area.typed(cx));
@@ -2107,7 +1800,7 @@ mod tests {
 		drop(second);
 		cx.update(|_, _| {});
 		cx.run_until_parked();
-		assert_eq!(sandbox.open(&folder).draft(), Amend::text("", ""));
+		assert_eq!(sandbox.open(&folder).draft().read(), Amend::text("", ""));
 	}
 
 	#[test]
@@ -2119,11 +1812,11 @@ mod tests {
 		let nothing = Amend::text("", "");
 		let repository = sandbox.open(&folder);
 		let first = Amend::text("**First**", "with `code`");
-		repository.keep_draft(&nothing, &first).expect("written");
+		repository.draft().keep(&nothing, &first).expect("written");
 		let again = Pane::another(sandbox.open(&folder), &mut cx);
-		cx.executor().advance_clock(CommitArea::TYPED);
+		cx.executor().advance_clock(Draft::TYPED);
 		cx.run_until_parked();
 		let typed = again.read_with(&cx, |area, cx| area.typed(cx));
-		assert_eq!((typed, repository.draft()), (nothing.clone(), nothing));
+		assert_eq!((typed, repository.draft().read()), (nothing.clone(), nothing));
 	}
 }

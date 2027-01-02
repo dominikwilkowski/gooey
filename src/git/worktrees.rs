@@ -288,7 +288,7 @@ impl Repository {
 			let settings = branches.into_iter().flat_map(|branch| branch.settings);
 			// the one that holds the repository has no place there, and no action here adds or removes it
 			let kept = self.kept_for(&tree.path).await;
-			let draft = kept.map(|kept| Self::draft_in(&kept)).unwrap_or_default();
+			let draft = kept.map(|kept| Self::draft_in(&kept).read()).unwrap_or_default();
 			return Ok(tree.state(settings.collect(), draft));
 		}
 		let commit = match branch {
@@ -460,7 +460,7 @@ impl Repository {
 		if *draft != Default::default()
 			&& let Ok(linked) = self.linked(&folder).await
 		{
-			linked.keep_draft(&Default::default(), draft)?;
+			linked.draft().keep(&Default::default(), draft)?;
 		}
 		// a hook that runs after the checkout can fail, and then the working tree is back all the same
 		if self.tree_at(path, branch).await? != entry.before {
@@ -3829,14 +3829,14 @@ mod tests {
 		};
 		let mine = Sandbox::draft("half an idea", "and why");
 		let nothing = Sandbox::draft("", "");
-		there().keep_draft(&nothing, &mine).expect("written");
+		there().draft().keep(&nothing, &mine).expect("written");
 		let agreed = sandbox.at_stake(&folder, &tree).expect("read");
 		assert_eq!(agreed, AtStake::default());
 		let removed = sandbox.apply(&folder, Sandbox::removal(&tree, &agreed));
 		assert!(matches!(removed, Ok(Done::Deleted(_))), "{removed:?}");
 		let undone = sandbox.apply(&folder, Action::Undo(None));
 		assert_eq!(undone, Ok(Done::Undone(String::from("Remove worktree tree"))));
-		assert_eq!(there().draft(), mine);
+		assert_eq!(there().draft().read(), mine);
 	}
 
 	#[test]
@@ -3866,9 +3866,9 @@ mod tests {
 		};
 		let mine = Sandbox::draft("half an idea", "");
 		let nothing = Sandbox::draft("", "");
-		there().keep_draft(&nothing, &mine).expect("written");
+		there().draft().keep(&nothing, &mine).expect("written");
 		let title = String::from("Add worktree tree");
 		assert_eq!(sandbox.apply(&folder, Action::Undo(None)), Err(Failure::UndoStale(title)));
-		assert_eq!(there().draft(), mine);
+		assert_eq!(there().draft().read(), mine);
 	}
 }
