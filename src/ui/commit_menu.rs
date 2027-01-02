@@ -36,6 +36,8 @@ pub enum CommitMenu {
 	CherryPick,
 	CreateBranch,
 	CreateTag,
+	/// pushes this and what is below it, while the rest waits
+	Push,
 }
 
 /// what an entry of a menu leads to
@@ -49,6 +51,8 @@ pub enum Chosen {
 	Describe(String),
 	/// shows what a push of it brings, before anything goes
 	Push(PushWanted),
+	/// asks which remote branch gets this commit and what is below it
+	PushTo(String),
 	/// asks before some branches of mine go
 	Delete(Vec<OsString>),
 	/// asks for a worktree that has to do with a branch
@@ -71,6 +75,7 @@ impl Chosen {
 			Self::Push(wanted) => {
 				session.update(cx, |_, cx| cx.emit(wanted)).ok();
 			}
+			Self::PushTo(commit) => Session::ask_to_push_to(session, commit, window, cx),
 			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
 			Self::Worktree(branch) => WorktreeSheet::ask(session, branch, window, cx),
 			Self::AboutRemote(task, name) => Session::ask_about_remote(session, task, name, window, cx),
@@ -81,18 +86,20 @@ impl Chosen {
 
 impl CommitMenu {
 	/// the entries that stand together, with a line between one group and the next
-	const GROUPS: [&'static [Self]; 4] = [
+	const GROUPS: [&'static [Self]; 5] = [
 		&[Self::CopyHash, Self::CopyInfo],
 		&[Self::CheckOut],
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
+		&[Self::Push],
 	];
-	const OF_JJ: [&'static [Self]; 5] = [
+	const OF_JJ: [&'static [Self]; 6] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
 		&[Self::New, Self::Edit],
 		&[Self::Describe, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
 		&[Self::CreateBranch, Self::CreateTag],
+		&[Self::Push],
 	];
 
 	fn groups(tool: Tool) -> &'static [&'static [Self]] {
@@ -130,6 +137,7 @@ impl CommitMenu {
 			Self::CreateTag if commit.revision.is_some() => format!("{}\u{2026}", of_change("Create New Tag at")),
 			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
 			Self::CreateTag => format!("{}\u{2026}", named("Create New Tag from")),
+			Self::Push => String::from("Push to Here\u{2026}"),
 		}
 	}
 
@@ -159,6 +167,10 @@ impl CommitMenu {
 			Self::CherryPick => Chosen::Ask(Box::new(Question::cherry_pick(&commit.hash))),
 			Self::CreateBranch => Chosen::Ask(Box::new(Question::create_branch(&commit.hash))),
 			Self::CreateTag => Chosen::Ask(Box::new(Question::create_tag(&commit.hash))),
+			Self::Push if commit.revision.is_some() => {
+				Chosen::Push(PushWanted { change: Self::target(commit), picked: None })
+			}
+			Self::Push => Chosen::PushTo(commit.hash.clone()),
 		}
 	}
 
@@ -294,6 +306,7 @@ mod tests {
 					String::from("Create New Branch from \u{201c}01234567\u{201d}\u{2026}"),
 					String::from("Create New Tag from \u{201c}01234567\u{201d}\u{2026}")
 				],
+				vec![String::from("Push to Here\u{2026}")],
 			]
 		);
 	}
@@ -324,6 +337,7 @@ mod tests {
 				"Duplicate \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Create New Bookmark at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Create New Tag at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Push to Here\u{2026}",
 			]
 		);
 		let (copies, actions) = entries.split_at(3);

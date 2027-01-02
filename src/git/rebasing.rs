@@ -527,7 +527,7 @@ impl Repository {
 	}
 
 	/// whether a commit has another one among the commits before it, or is that very one
-	async fn is_built_on(&self, commit: &str, other: &str) -> Result<bool, Failure> {
+	pub async fn is_built_on(&self, commit: &str, other: &str) -> Result<bool, Failure> {
 		let options = ["merge-base", "--is-ancestor"];
 		let asked = Invocation::git(Effect::Reads, &self.folder, &options);
 		let answer = self.optional(asked.operand(other)?.operand(commit)?).await?;

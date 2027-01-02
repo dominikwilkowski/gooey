@@ -694,6 +694,28 @@ impl Question {
 		})
 	}
 
+	/// asks which remote branch gets a commit and what is below it, where no branch of mine has to stand
+	pub fn push_to(commit: &str, destination: Option<String>) -> Self {
+		Self {
+			fields: vec![(Field::Destination, destination.unwrap_or_default())],
+			..Self::plain(
+				"Push to Here",
+				format!("Pushes {} and the commits below it. Newer commits stay here.", Commit::short(commit)),
+				"Push",
+				Action::Push(PushTo {
+					// with a sign behind it that no name can hold, so that no branch of that name goes instead
+					branch: OsString::from(format!("{commit}^{{commit}}")),
+					// the one that is picked takes its place
+					place: Place { remote: OsString::new(), branch: OsString::new() },
+					fetched_as: None,
+					tags: false,
+					follows: false,
+					hooks: Hooks::Run,
+				}),
+			)
+		}
+	}
+
 	/// asks for the place and the name that a branch of mine gets on a remote
 	pub fn publish(branch: &str) -> Self {
 		// the usual name of the one remote that most repositories have
@@ -1102,6 +1124,8 @@ impl Question {
 				kept_in: Some(|ticks| &mut ticks.rebases),
 				..TickBox::new(Tick::Rebases, "Rebase Instead of Merge", Some("Rebases \0 onto the fetched branch."))
 			}],
+			// a push that stops at a commit neither takes what stands above it along nor replaces anything
+			Action::Push(push) if push.branch.as_bytes().ends_with(b"^{commit}") => vec![TickBox::skips_hooks(Hooked::Push)],
 			Action::Push(_) if self.folds_the_boxes() => vec![
 				TickBox::new(Tick::Tags, "Push All Tags", Some("Pushes your local tags too.")),
 				TickBox::new(
@@ -1278,7 +1302,7 @@ impl Question {
 				Action::Push(PushTo {
 					place: self.references.place_of(destination)?,
 					fetched_as: Some(References::full("refs/remotes", &destination.name)),
-					tags: is_ticked(Tick::Tags)?,
+					tags: is_ticked(Tick::Tags).unwrap_or_default(),
 					hooks,
 					..asked
 				})
@@ -3180,6 +3204,27 @@ mod tests {
 			sandbox.text(&bare, &["for-each-ref", "--format=%(refname) %(objectname)"]),
 			format!("refs/heads/main {old}\nrefs/heads/team/work {mine}")
 		);
+	}
+
+	#[test]
+	fn push_to_test_commit_goes_with_what_is_below_it_and_the_newer_one_stays() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.with_remote("here");
+		sandbox.commit(&folder, "file", "2\n");
+		let here = sandbox.text(&folder, &["rev-parse", "HEAD"]);
+		sandbox.commit(&folder, "file", "3\n");
+		// a branch with the hash as its name never goes instead
+		let named = Invocation::git(Effect::Writes, &folder, &["update-ref"]).operand(format!("refs/heads/{here}"));
+		sandbox.run(named.and_then(|named| named.operand("HEAD")).expect("a name"));
+		let references = smol::block_on(sandbox.open(&folder).references()).expect("references");
+		let question = Question::push_to(&here, None).among(references);
+		// neither all tags nor a force push, which would be about the branch and not about this commit
+		assert_eq!(question.tick_boxes(&["origin/main"]).len(), 1);
+		assert_eq!(question.answered(&[false], &[""]), None);
+		let push = question.answered(&[false], &["origin/main"]).expect("a push");
+		assert_eq!(sandbox.apply(&folder, push), Ok(Done::Pushed));
+		let there = sandbox.root().join("here.git");
+		assert_eq!(sandbox.text(&there, &["rev-parse", "main"]), here);
 	}
 
 	#[test]

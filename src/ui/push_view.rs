@@ -754,6 +754,25 @@ mod tests {
 	}
 
 	#[test]
+	fn offer_test_change_picked_in_the_history_goes_and_the_one_above_stays() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let one = sandbox.jj_id(&folder, "@--");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
+		session.update(shown.cx, |_, cx| cx.emit(PushWanted { change: Target::Commit(one.clone()), picked: None }));
+		let view = shown.looked();
+		assert_eq!(shown.told(&view).1, ["one"]);
+		shown.click("push bookmark", Modifiers::none());
+		shown.until("closed", |shown| shown.push_view().is_none().then_some(()));
+		assert_eq!(sandbox.on_remote("main"), one);
+	}
+
+	#[test]
 	fn offer_test_empty_current_change_offers_its_parent_and_an_edit_makes_it_count() {
 		let sandbox = Sandbox::new();
 		let (folder, _) = sandbox.jj_clone();

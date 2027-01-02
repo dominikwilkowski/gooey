@@ -984,6 +984,23 @@ impl Session {
 		}
 	}
 
+	/// asks which remote branch gets a commit and what is below it
+	pub fn ask_to_push_to(this: &WeakEntity<Self>, commit: String, window: &mut Window, cx: &mut App) {
+		let (session, asked) = (this.clone(), commit.clone());
+		let look = |repository: Repository| async move { repository.is_built_on("HEAD", &asked).await };
+		Self::look(this, "Push", window, cx, look, move |is_mine, window, cx| {
+			let question = session.read_with(cx, |session, _| {
+				let references = session.references.ready()?;
+				// a commit of another branch has nothing to do with what the checked-out one follows
+				let followed = is_mine.then(|| references.followed()).flatten();
+				Some(Question::push_to(&commit, followed.map(|name| name.to_string_lossy().into_owned())))
+			});
+			if let Ok(Some(question)) = question {
+				Self::ask(&session, question, window, cx);
+			}
+		});
+	}
+
 	/// shows what the remote loses before a push replaces what is there, and pushes at once where that is nothing
 	fn ask_to_overwrite(this: &WeakEntity<Self>, push: PushTo, window: &mut Window, cx: &mut App) {
 		let session = this.clone();
