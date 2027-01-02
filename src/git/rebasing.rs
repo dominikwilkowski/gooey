@@ -562,11 +562,12 @@ mod tests {
 		crate::{
 			command::{Effect, Invocation, InvocationError},
 			git::{
-				Action, Back, Done, Failure, FileState, Hooks, NewBranch, NewTag, Operation, PullFrom, Repository, SignOff,
-				Stopped, Unreadable,
+				Action, Done, Failure, FileState, Hooks, NewBranch, NewTag, Operation, PullFrom, Repository, SignOff, Stopped,
+				Unreadable,
 			},
 			sandbox::{Sandbox, Snapshot},
 			undo::{Journal, Kind, State},
+			vcs::Back,
 		},
 		std::{
 			ffi::{OsStr, OsString},

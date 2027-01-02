@@ -7,14 +7,14 @@ use {
 		main_window::MainWindow,
 		off::Off,
 		open_menu::OpenMenu,
-		session::{Finished, Session},
+		session::{Finished, Refreshed, Session},
 		sticky::StickyHeading,
 	},
 	crate::{
-		git::{Action, Back, Done, Past},
+		git::{Action, Done},
+		jj,
 		settings::{Settings, SettingsFile},
-		undo::Journal,
-		vcs::{Failure, Tool},
+		vcs::{self, Back, Failure, Past, Tool},
 	},
 	gpui::{
 		AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Global, IntoElement,
@@ -78,6 +78,11 @@ pub struct UndoWindow {
 	session: Option<WeakEntity<Session>>,
 	/// nothing until it was read
 	past: Option<Result<Vec<Past>, Failure>>,
+	/// how many operations of jj are read, and whether there are more, while the undo information of git is read whole
+	count: usize,
+	has_more: bool,
+	/// the state of the repository of jj that a refresh told of last
+	operation: Option<String>,
 	rows: Vec<Row>,
 	selected: Option<u64>,
 	open: BTreeSet<u64>,
@@ -87,7 +92,7 @@ pub struct UndoWindow {
 	scroll: UniformListScrollHandle,
 	focus: FocusHandle,
 	_reading: Task<()>,
-	_following: Option<[Subscription; 2]>,
+	_following: Option<[Subscription; 3]>,
 	_subscriptions: [Subscription; 3],
 }
 
@@ -95,7 +100,9 @@ impl UndoWindow {
 	/// how long the undo information is left alone after a look at whether it changed
 	const PAUSE: Duration = Duration::from_millis(300);
 	const ROW: f32 = 28.;
-	const TITLE: &'static str = "Undo History";
+	/// of how many open actions of jj the files are looked up, while of more it is only the selected one, because each
+	/// takes two commands after every save
+	const LOOKED_UP: usize = 10;
 
 	/// opens the window, or brings the one that is already open to the front
 	pub fn open(cx: &mut App) {
@@ -105,7 +112,7 @@ impl UndoWindow {
 		let options = WindowOptions {
 			window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(480.)), cx))),
 			window_min_size: Some(size(px(460.), px(240.))),
-			titlebar: Some(TitlebarOptions { title: Some(Self::TITLE.into()), ..TitlebarOptions::default() }),
+			titlebar: Some(TitlebarOptions { title: Some(Tool::Git.past().into()), ..TitlebarOptions::default() }),
 			..WindowOptions::default()
 		};
 		// if it can't open there is nothing to say it in, and nothing is lost
@@ -119,6 +126,9 @@ impl UndoWindow {
 		let mut undo = Self {
 			session: None,
 			past: None,
+			count: jj::Repository::OPERATIONS,
+			has_more: false,
+			operation: None,
 			rows: Vec::new(),
 			selected: None,
 			open: BTreeSet::new(),
@@ -154,11 +164,10 @@ impl UndoWindow {
 	fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.session = Front::session(cx);
 		let session = self.session.as_ref().and_then(WeakEntity::upgrade);
+		let title = self.tool(cx).past();
 		window.set_window_title(&match &session {
-			Some(session) => {
-				format!("{} \u{2013} {}", Self::TITLE, MainWindow::name(session.read(cx)))
-			}
-			None => String::from(Self::TITLE),
+			Some(session) => format!("{title} \u{2013} {}", MainWindow::name(session.read(cx))),
+			None => String::from(title),
 		});
 		self._following = session.map(|session| {
 			[
@@ -170,11 +179,20 @@ impl UndoWindow {
 						cx.notify();
 					}
 				}),
+				cx.subscribe(&session, |this, session, _: &Refreshed, cx| {
+					let operation = session.read(cx).operation.clone();
+					// most refreshes find nothing new
+					if operation != this.operation {
+						this.operation = operation;
+						this.read_operations(cx);
+					}
+				}),
 			]
 		});
 		(self.asked, self.outcome, self.selected) = (None, None, None);
 		self.open.clear();
 		self.past = None;
+		(self.count, self.has_more, self.operation) = (jj::Repository::OPERATIONS, false, None);
 		self.read(cx);
 		self.arrange(cx);
 	}
@@ -185,10 +203,8 @@ impl UndoWindow {
 			self._reading = Task::ready(());
 			return;
 		};
-		// what is written down here are the actions of git alone
-		if self.tool(cx) != Tool::Git {
-			(self.past, self._reading) = (Some(Ok(Vec::new())), Task::ready(()));
-			return;
+		if self.tool(cx) == Tool::Jj {
+			return self.read_operations(cx);
 		}
 		self._reading = cx.spawn(async move |this, cx| {
 			let mut known = None::<Option<SystemTime>>;
@@ -225,6 +241,57 @@ impl UndoWindow {
 		});
 	}
 
+	/// reads what jj wrote down, which a refresh tells of, and which files the open actions would change now
+	fn read_operations(&mut self, cx: &mut Context<Self>) {
+		let session = self.session.as_ref().and_then(WeakEntity::upgrade);
+		let Some(vcs::Repository::Jj(jj)) = session.map(|session| session.read(cx).repository.clone()) else {
+			return;
+		};
+		let (count, selected) = (self.count, self.selected);
+		let open = self.open.iter().copied();
+		let open = open.filter(|id| self.open.len() <= Self::LOOKED_UP || Some(*id) == selected);
+		let open = open.collect::<BTreeSet<_>>();
+		let read = cx.background_spawn(async move {
+			let (mut past, has_more) = jj.past(count).await?;
+			for action in &mut past {
+				let Some(step) = &action.step else {
+					continue;
+				};
+				action.back.extend(match open.contains(&action.id) {
+					true => jj.files_to_go_back(&step.to).await.unwrap_or_else(|error| vec![Back::Words(error.to_string())]),
+					false => vec![Back::Words(String::from("Select it to see which files change"))],
+				});
+			}
+			Ok((past, has_more))
+		});
+		self._reading = cx.spawn(async move |this, cx| {
+			let read = read.await;
+			this
+				.update(cx, |this, cx| {
+					this.has_more = matches!(read, Ok((_, true)));
+					this.past = Some(read.map(|(past, _)| past));
+					this.arrange(cx);
+				})
+				.ok();
+		});
+	}
+
+	/// looks up the files of what is open now, and has nothing to do for a selected action that is closed
+	fn look_up(&mut self, cx: &mut Context<Self>) {
+		if self.selected.is_some_and(|id| self.open.contains(&id)) {
+			self.read_operations(cx);
+		}
+	}
+
+	/// reads on in the operation log once its end comes in sight
+	fn read_on(&mut self, seen: usize, cx: &mut Context<Self>) {
+		if self.has_more && seen >= self.rows.len() {
+			self.has_more = false;
+			self.count *= 2;
+			self.read_operations(cx);
+		}
+	}
+
 	/// puts the rows below each other again after something came, went, opened or closed
 	fn arrange(&mut self, cx: &mut Context<Self>) {
 		let past = || self.past.iter().flatten().flatten();
@@ -233,7 +300,7 @@ impl UndoWindow {
 		self.rows.clear();
 		let mut last = None;
 		for (place, action) in past().enumerate() {
-			let day = Self::moment(action.id);
+			let day = Self::moment(action);
 			let day = day.map(|moment| moment.to_zoned_datetime(TimeZone::system()).date());
 			if day != last {
 				self.rows.extend(day.map(Row::Day));
@@ -248,9 +315,8 @@ impl UndoWindow {
 		cx.notify();
 	}
 
-	/// when an action began, which is what its number says
-	fn moment(id: u64) -> Option<Timestamp> {
-		Timestamp::try_from(Journal::moment(id)).ok()
+	fn moment(past: &Past) -> Option<Timestamp> {
+		Timestamp::try_from(past.began).ok()
 	}
 
 	fn past(&self) -> &[Past] {
@@ -277,6 +343,7 @@ impl UndoWindow {
 			let nearest = ScrollStrategy::Nearest;
 			self.scroll.scroll_to_item_with_offset(row, nearest, 1);
 		}
+		self.look_up(cx);
 		cx.notify();
 	}
 
@@ -297,6 +364,7 @@ impl UndoWindow {
 			false => self.open.remove(&id),
 		};
 		self.arrange(cx);
+		self.look_up(cx);
 	}
 
 	/// opens every action, or closes all of them as soon as one is open
@@ -306,6 +374,9 @@ impl UndoWindow {
 			false => BTreeSet::new(),
 		};
 		self.arrange(cx);
+		if !self.open.is_empty() {
+			self.read_operations(cx);
+		}
 	}
 
 	/// how many actions go when this one is taken back, and nothing where one of them stands in the way
@@ -339,9 +410,11 @@ impl UndoWindow {
 		if let Some(place) = place
 			&& !self.is_busy(cx)
 		{
-			let going = self.past()[..=place].iter().map(|past| past.id);
-			let going = going.collect();
-			self.act(|session, cx| Some(session.act(Action::UndoTo(going), cx)), cx);
+			let undo: vcs::Action = match self.past()[place].step.clone() {
+				Some(step) => jj::Action::Undo(step).into(),
+				None => Action::UndoTo(self.past()[..=place].iter().map(|past| past.id).collect()).into(),
+			};
+			self.act(|session, cx| Some(session.act(undo, cx)), cx);
 		}
 	}
 
@@ -392,7 +465,7 @@ impl UndoWindow {
 				this.set_open(id, !is_open, cx);
 			}))
 			.child(Icon::new(arrow).xsmall().text_color(quiet))
-			.child(div().flex_none().w(px(82.)).text_color(quiet).child(ActivityWindow::time(Self::moment(id))))
+			.child(div().flex_none().w(px(82.)).text_color(quiet).child(ActivityWindow::time(Self::moment(past))))
 			.child(
 				div()
 					.flex_1()
@@ -408,7 +481,7 @@ impl UndoWindow {
 	fn back_row(row: usize, back: &Back, cx: &App) -> AnyElement {
 		let theme = cx.theme();
 		let line = match back {
-			Back::Words(words) => Line::drawn(words.as_bytes()),
+			Back::Words(words) | Back::Command(words) => Line::drawn(words.as_bytes()),
 			Back::File(path) => Line::drawn(path.as_os_str().as_bytes()),
 		};
 		let whole = line.clone();
@@ -419,14 +492,14 @@ impl UndoWindow {
 			.w_full()
 			// in line with the words of the action, and a file below the words about it
 			.pl(px(match back {
-				Back::Words(_) => 111.,
+				Back::Words(_) | Back::Command(_) => 111.,
 				Back::File(_) => 127.,
 			}))
 			.pr_3()
 			.line_height(px(Self::ROW))
 			.truncate()
 			.text_color(theme.muted_foreground)
-			.when(matches!(back, Back::File(_)), |file| file.font_family(theme.mono_font_family.clone()).text_size(px(12.)))
+			.when(!matches!(back, Back::Words(_)), |code| code.font_family(theme.mono_font_family.clone()).text_size(px(12.)))
 			.tooltip(OpenMenu::hint(whole))
 			.child(line)
 			.into_any_element()
@@ -469,6 +542,7 @@ impl UndoWindow {
 				.into_any_element();
 		}
 		let rows = cx.processor(|this: &mut Self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>| {
+			this.read_on(range.end, cx);
 			let rows = range.filter_map(|row| this.row(row, cx));
 			rows.collect::<Vec<_>>()
 		});
@@ -484,12 +558,17 @@ impl UndoWindow {
 		h_flex().flex_none().h(px(44.)).px_3().justify_end().border_b_1().border_color(cx.theme().border).child(toggle)
 	}
 
-	/// how the last undo of this window went, and otherwise how long an action stays in the list
+	/// how the last undo of this window went, and otherwise how long an action stays in the list, which is for good in jj
 	fn foot(&self, cx: &App) -> impl IntoElement + use<> {
 		let theme = cx.theme();
 		let (words, color) = match &self.outcome {
 			Some(Ok(done)) => (done.to_string(), theme.foreground),
 			Some(Err(error)) => (error.to_string(), theme.danger),
+			None if self.tool(cx) == Tool::Jj => {
+				let (count, more) = (self.past().len(), if self.has_more { ", and there are more" } else { "" });
+				let actions = if count == 1 { "action" } else { "actions" };
+				(format!("{count} {actions}{more}"), theme.muted_foreground)
+			}
 			None => (format!("You can undo an action for {}", Settings::current(cx).undo_kept), theme.muted_foreground),
 		};
 		div()
@@ -584,17 +663,19 @@ mod tests {
 	use {
 		super::{Front, Row, UndoWindow},
 		crate::{
-			git::{Action, Back, Hooks, NewBranch, Past, SignOff},
+			git::{Action, Hooks, NewBranch, SignOff},
 			sandbox::Sandbox,
 			settings::{SettingsFile, UndoKept},
 			ui::{Gooey, session::Session},
+			undo::Journal,
+			vcs::{self, Back, Past},
 		},
 		gpui::{
 			AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, Task, TestAppContext, TouchPhase,
 			VisualTestContext, point, px, size,
 		},
 		gpui_component::Root,
-		jiff::tz::TimeZone,
+		jiff::{Timestamp, tz::TimeZone},
 		std::{
 			ffi::OsString,
 			fs::{self, Permissions},
@@ -617,7 +698,10 @@ mod tests {
 				gpui_component::init(cx);
 				cx.bind_keys(Gooey::keys());
 			});
-			let repository = sandbox.open(folder);
+			let repository = match folder.join(".jj").exists() {
+				true => vcs::Repository::from(sandbox.open_jj(folder)),
+				false => sandbox.open(folder).into(),
+			};
 			let session = app.new(|cx| Session::new(repository, cx));
 			let (root, cx) = app.add_window_view(|window, cx| {
 				Front::follow(Some(&session), window, cx);
@@ -674,6 +758,68 @@ mod tests {
 			sandbox.apply(&folder, action).expect("done");
 		}
 		folder
+	}
+
+	#[test]
+	fn list_test_operation_log_goes_along_with_jj_and_goes_back_by_its_buttons() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("logged");
+		sandbox.jj(&folder, &["new"]);
+		let mut app = TestAppContext::single();
+		let (view, session, mut cx) = UndoWindow::shown(&sandbox, &folder, &mut app);
+		let cx = &mut cx;
+		let count = |count| move |this: &UndoWindow| this.past().len() == count;
+		UndoWindow::until(&view, cx, count(2));
+		assert_eq!(cx.window_title().as_deref(), Some("Operation Log \u{2013} logged"));
+		assert!(cx.debug_bounds("outcome 2 actions").is_some());
+		// what made the repository can't go
+		view.read_with(cx, |this, _| {
+			assert_eq!((0..3).map(|place| this.takes_back(place)).collect::<Vec<_>>(), [Some(1), None, None]);
+		});
+		// a save shows by itself, and another one is the same row, which stays open
+		let edit = |words: &str, cx: &mut VisualTestContext| {
+			fs::write(folder.join("edit"), words).expect("a file");
+			session.update(cx, Session::refresh);
+		};
+		edit("1", cx);
+		UndoWindow::until(&view, cx, count(3));
+		UndoWindow::click(cx, "action File edits");
+		let has_file = |this: &UndoWindow| this.past()[0].back.contains(&Back::File(PathBuf::from("edit")));
+		UndoWindow::until(&view, cx, has_file);
+		assert!(cx.debug_bounds("back These files are deleted").is_some());
+		let (row, seen) = view.read_with(cx, |this, _| (this.selected, this.past()[0].step.clone()));
+		edit("2", cx);
+		UndoWindow::until(&view, cx, |this| this.past()[0].step != seen);
+		view.read_with(cx, |this, _| {
+			assert_eq!((this.past().len(), this.selected), (3, row));
+			assert!(this.open.contains(&row.expect("a row")) && has_file(this));
+		});
+		UndoWindow::click(cx, "undo to File edits");
+		UndoWindow::until(&view, cx, count(4));
+		assert!(!folder.join("edit").exists());
+		assert!(cx.debug_bounds("outcome Undone: File edits").is_some());
+	}
+
+	#[test]
+	fn read_on_test_operation_log_goes_on_once_its_end_comes_in_sight() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("long");
+		for _ in 0..30 {
+			sandbox.jj(&folder, &["new"]);
+		}
+		let mut app = TestAppContext::single();
+		let (view, _session, mut cx) = UndoWindow::shown(&sandbox, &folder, &mut app);
+		let cx = &mut cx;
+		cx.simulate_resize(size(px(720.), px(480.)));
+		UndoWindow::until(&view, cx, |this| this.past().len() == 31);
+		view.update(cx, |this, cx| {
+			this.count = 25;
+			this.read_operations(cx);
+		});
+		UndoWindow::until(&view, cx, |this| this.past().len() == 25 && this.has_more);
+		assert!(cx.debug_bounds("outcome 25 actions, and there are more").is_some());
+		view.update(cx, |this, _| this.scroll.scroll_to_bottom());
+		UndoWindow::until(&view, cx, |this| this.past().len() == 31 && !this.has_more);
 	}
 
 	#[test]
@@ -925,10 +1071,12 @@ mod tests {
 			this._reading = Task::ready(());
 			let past = (0..120).map(|place| Past {
 				id: id(place),
+				began: Journal::moment(id(place)),
 				title: format!("action {place}"),
 				has_ended: true,
 				is_readable: true,
 				back: vec![Back::Words(format!("line {place}"))],
+				step: None,
 			});
 			this.past = Some(Ok(past.collect()));
 			this.arrange(cx);
@@ -939,7 +1087,7 @@ mod tests {
 		};
 		refresh(cx);
 		let days = [0, 20].map(|place| {
-			let day = UndoWindow::moment(id(place)).expect("a moment");
+			let day = Timestamp::try_from(Journal::moment(id(place))).expect("a moment");
 			let day = day.to_zoned_datetime(TimeZone::system()).date();
 			&*format!("day {day}").leak()
 		});

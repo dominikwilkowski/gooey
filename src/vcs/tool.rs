@@ -55,6 +55,14 @@ impl Tool {
 		}
 	}
 
+	/// what it calls the list of what was done
+	pub fn past(self) -> &'static str {
+		match self {
+			Self::Git => "Undo History",
+			Self::Jj => "Operation Log",
+		}
+	}
+
 	/// the name of its file, and what i type for it
 	pub fn program(self) -> &'static str {
 		match self {

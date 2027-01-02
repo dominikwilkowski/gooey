@@ -3,10 +3,16 @@ use {
 	crate::{
 		command::{Effect, Invocation},
 		undo::Entry,
-		vcs::{Commit, Failure, Field, Unreadable},
+		vcs::{Back, Commit, Failure, Field, Past, Unreadable},
 	},
 	smol::future,
-	std::path::Path,
+	std::{
+		collections::BTreeMap,
+		ffi::OsStr,
+		os::unix::ffi::OsStrExt,
+		path::{Path, PathBuf},
+		time::{Duration, UNIX_EPOCH},
+	},
 };
 
 /// one entry of the operation log, where jj writes down everything that changes the repository
@@ -15,6 +21,8 @@ pub struct Operation {
 	pub id: String,
 	/// more than one where two were written at the same time, and none for the first one of all
 	pub parents: Vec<String>,
+	/// in seconds since 1970
+	pub ended: u64,
 	/// whether it only took the files on the disk into the current change
 	pub is_save: bool,
 	/// the name of the workspace as jj writes it, with its sign, and nothing for what made the first one
@@ -28,6 +36,8 @@ pub struct Operation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
 	pub title: String,
+	/// what is as it was after it was taken back, which is to be said then
+	pub leaves: Option<&'static str>,
 	/// the newest operation when this was worked out, without which it would take back something else
 	pub seen: String,
 	/// the operation whose state comes back
@@ -35,9 +45,10 @@ pub struct Step {
 }
 
 impl Operation {
-	const TEMPLATE: [&'static str; 6] = [
+	const TEMPLATE: [&'static str; 7] = [
 		"self.id()",
 		"parents.map(|parent| parent.id()).join(\",\")",
+		"self.time().end().format(\"%s\")",
 		"if(self.snapshot(), \"+\", \"-\")",
 		"self.workspace_name()",
 		"self.description()",
@@ -45,7 +56,7 @@ impl Operation {
 	];
 
 	fn parse(fields: &[&[u8]]) -> Option<Self> {
-		let [id, parents, is_save, workspace, description, command] = fields else {
+		let [id, parents, ended, is_save, workspace, description, command] = fields else {
 			return None;
 		};
 		let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -53,6 +64,7 @@ impl Operation {
 		Some(Self {
 			id: Field::hash(id)?,
 			parents: parents.map(Field::hash).collect::<Option<_>>()?,
+			ended: Field::number(ended)?.try_into().ok()?,
 			is_save: *is_save == b"+",
 			workspace: text(workspace),
 			description: text(description),
@@ -87,11 +99,60 @@ impl Operation {
 	}
 }
 
+impl Operation {
+	/// how many of these belong to one action with the first one, and nothing where it takes more than these to tell
+	/// each pause while i edit leaves a save behind, and nobody knows one from the next
+	fn together(operations: &[Self]) -> Option<usize> {
+		let mut count = 1;
+		loop {
+			let oldest = operations.get(count - 1)?;
+			if !oldest.is_save || oldest.parents.iter().all(|parent| Repository::is_root(parent)) {
+				return Some(count);
+			}
+			let before = operations.get(count)?;
+			if !before.is_save || before.workspace != oldest.workspace || oldest.parents != [before.id.as_str()] {
+				return Some(count);
+			}
+			count += 1;
+		}
+	}
+
+	/// the operation that an undo of this one goes back to, which is none for the one that made the repository, and
+	/// for two that were done at the same time
+	fn before(&self) -> Option<&str> {
+		match &self.parents[..] {
+			[before] if !Repository::is_root(before) => Some(before),
+			_ => None,
+		}
+	}
+
+	/// whether it was done in the workspace with this name, where an old jj never wrote it down
+	/// jj takes nothing back that was done in another one, whose files would no longer fit to its change
+	fn is_of(&self, workspace: &str) -> bool {
+		self.workspace.is_empty() || self.workspace == workspace
+	}
+
+	/// the remote that it pushed to
+	fn pushed_to(&self) -> Option<&str> {
+		self.description.strip_prefix("push ")?.rsplit_once(" to git remote ").map(|(_, remote)| remote)
+	}
+
+	/// what is as it was once this is taken back, because jj never changes it back
+	fn leaves(&self) -> Option<&'static str> {
+		// add, remove and rename
+		let is_about_a_remote = self.description.split(' ').skip(1).take(2).eq(["git", "remote"]);
+		match self.pushed_to() {
+			Some(_) => Some("The remote still has it"),
+			None => is_about_a_remote.then_some("The remotes in Git's config are still the same"),
+		}
+	}
+}
+
 impl Step {
 	/// what an undo takes back, by the operations so far with the newest first
 	/// nothing where that lies further back than these go, and no step where there is none to take back
 	fn of(operations: &[Operation], workspace: &str) -> Option<Option<Self>> {
-		let newest = operations.first()?;
+		let seen = operations.first()?.id.clone();
 		// what an undo left behind is the state of an older operation, and the next undo goes on from there
 		let mut step = 0;
 		loop {
@@ -101,23 +162,10 @@ impl Step {
 				None => break,
 			};
 		}
-		let (mut oldest, mut earlier) = (&operations[step], operations[step + 1..].iter());
-		let title = oldest.title();
-		// each pause while i edit leaves a save behind, and nobody knows one from the next
-		while oldest.is_save && !oldest.parents.iter().all(|parent| Repository::is_root(parent)) {
-			let before = earlier.next()?;
-			if !before.is_save || before.workspace != oldest.workspace || oldest.parents != [before.id.as_str()] {
-				break;
-			}
-			oldest = before;
-		}
-		// jj refuses the same: what another workspace did, and what two did at the same time
-		Some(match &oldest.parents[..] {
-			[to] if !Repository::is_root(to) && oldest.workspace == workspace => {
-				Some(Self { title, seen: newest.id.clone(), to: to.clone() })
-			}
-			_ => None,
-		})
+		let newest = &operations[step];
+		let oldest = &operations[step + Operation::together(&operations[step..])? - 1];
+		let to = oldest.before().filter(|_| oldest.is_of(workspace));
+		Some(to.map(|to| Self { title: newest.title(), leaves: newest.leaves(), seen, to: String::from(to) }))
 	}
 
 	/// whether the newest operation only took from git again what an undo had taken out of jj before, such as a remote
@@ -129,22 +177,60 @@ impl Step {
 		let is_import = |operation: &Operation| operation.description == "import git refs";
 		is_import(again) && undo.brought_back().is_some() && is_import(before)
 	}
+}
 
-	/// what is as it was after this step was taken back, because jj never changes it back
-	pub fn leaves(&self) -> Option<&'static str> {
-		match &self.title {
-			title if title.starts_with("Push ") => Some("The remote still has it"),
-			title if title.split(' ').skip(1).take(2).eq(["git", "remote"]) => {
-				Some("The remotes in Git's config are still the same")
-			}
-			_ => None,
+impl Past {
+	/// the actions that these operations were, the newest first, where the oldest ones may be missing
+	/// those of another workspace only show here, and what came before them can't go back without them
+	fn of_operations(operations: &[Operation], workspace: &str, has_more: bool) -> Vec<Self> {
+		let mut past = Vec::new();
+		let (mut rest, mut leaves) = (operations, None);
+		// going back to before two that were done at the same time would mean to choose one of them
+		let mut is_one_line = true;
+		// the root is nothing that was done
+		while let Some(newest) = rest.first().filter(|newest| !newest.parents.is_empty()) {
+			// a part of the saves would be another action once the rest of them is read
+			let Some(count) = Operation::together(rest).or((!has_more).then_some(rest.len())) else {
+				break;
+			};
+			let (action, older) = rest.split_at(count);
+			let oldest = &action[count - 1];
+			rest = older;
+			leaves = leaves.or(newest.leaves());
+			is_one_line &= oldest.before().is_some() && oldest.is_of(workspace);
+			let title = newest.title();
+			let step = oldest.before().filter(|_| is_one_line).map(|to| Step {
+				title: match past.len() {
+					0 => title.clone(),
+					newer => format!("{} actions, down to {title}", newer + 1),
+				},
+				leaves,
+				seen: operations[0].id.clone(),
+				to: String::from(to),
+			});
+			// a save has the command that it came before, which has a row of its own
+			let command = newest.command.strip_prefix("args: ").filter(|_| !newest.is_save);
+			let command = command.map(|command| Entry::shown(command).to_string());
+			let remote = newest.pushed_to().map(|remote| format!("{remote} keeps it, whatever you undo"));
+			let elsewhere = (!oldest.is_of(workspace)).then(|| format!("Done in the workspace {}", oldest.workspace));
+			let words = remote.into_iter().chain(elsewhere).map(Back::Words);
+			past.push(Self {
+				id: u64::from_str_radix(oldest.id.get(..16).unwrap_or(&oldest.id), 16).unwrap_or_default(),
+				began: UNIX_EPOCH + Duration::from_secs(newest.ended),
+				title,
+				has_ended: step.is_some(),
+				is_readable: step.is_some(),
+				back: command.map(Back::Command).into_iter().chain(words).collect(),
+				step,
+			});
 		}
+		past
 	}
 }
 
 impl Repository {
-	/// how many operations are read at first to find the step that an undo takes back
-	const OPERATIONS: usize = 200;
+	/// how many operations are read at first, to list them and to find the step that an undo takes back
+	pub const OPERATIONS: usize = 200;
 
 	/// the newest operations in one state of the repository, the newest first
 	pub async fn operations(&self, at: &str, count: usize) -> Result<Vec<Operation>, Failure> {
@@ -160,15 +246,68 @@ impl Repository {
 		operations.collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::Log))
 	}
 
-	/// what an undo takes back in one state of the repository
-	pub(super) async fn step(&self, at: &str) -> Result<Option<Step>, Failure> {
+	/// the name of this workspace as an operation has it
+	async fn workspace(&self, at: &str) -> Result<String, Failure> {
 		let name = ["workspace", "list", "--template=if(current_workspace, name ++ \"@\")"];
 		let name = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &name).option("--at-operation", at));
-		let mut count = Self::OPERATIONS;
-		let (name, operations) = future::zip(name, self.operations(at, count)).await;
-		let (name, mut operations) = (String::from_utf8_lossy(&name?).into_owned(), operations?);
+		Ok(String::from_utf8_lossy(&name.await?).into_owned())
+	}
+
+	/// the newest actions in the operation log, and whether there are more
+	pub async fn past(&self, mut count: usize) -> Result<(Vec<Past>, bool), Failure> {
+		let latest = self.latest_operation().await?;
+		let workspace = self.workspace(&latest).await?;
 		loop {
-			match Step::of(&operations, &name) {
+			let operations = self.operations(&latest, count).await?;
+			let has_more = operations.len() == count;
+			let past = Past::of_operations(&operations, &workspace, has_more);
+			// so many saves in a row can be one action that no end is in sight
+			if !past.is_empty() || !has_more {
+				return Ok((past, has_more));
+			}
+			count *= 10;
+		}
+	}
+
+	/// the files on the disk that change when the state at an operation comes back, in words and below them the files
+	pub async fn files_to_go_back(&self, to: &str) -> Result<Vec<Back>, Failure> {
+		let current = ["log", "--no-graph", "--revisions=@", "--template=commit_id"];
+		let current = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &current).option("--at-operation", to));
+		let to = Self::revset(Some(OsStr::from_bytes(&current.await?)))?;
+		let parts = ["self.status_char()", "self.source().path()", "self.target().path()"];
+		let template = format!("{} ++ \"\\0\"", Self::template(&parts));
+		let diff = |folder: &Path| {
+			Invocation::jj(Effect::Reads, folder, &["diff", "--from=@"]).option("--to", to).option("--template", template)
+		};
+		let mut found = BTreeMap::<_, Vec<_>>::new();
+		for file in Self::fields(&self.ask(diff).await?, parts.len()) {
+			let [state, old, new] = file[..] else {
+				return Err(Failure::Unreadable(Unreadable::Files));
+			};
+			let [old, new] = [old, new].map(|path| Back::File(PathBuf::from(OsStr::from_bytes(path))));
+			let (deleted, changed, back) =
+				("These files are deleted", "These files go back to what they were", "These files come back");
+			match state {
+				b"D" => found.entry(deleted).or_default().push(old),
+				b"A" | b"C" => found.entry(back).or_default().push(new),
+				b"R" => {
+					found.entry(deleted).or_default().push(old);
+					found.entry(back).or_default().push(new);
+				}
+				_ => found.entry(changed).or_default().push(new),
+			}
+		}
+		let found = found.into_iter().map(|(words, files)| [vec![Back::Words(String::from(words))], files].concat());
+		Ok(found.flatten().collect())
+	}
+
+	/// what an undo takes back in one state of the repository
+	pub(super) async fn step(&self, at: &str) -> Result<Option<Step>, Failure> {
+		let mut count = Self::OPERATIONS;
+		let (workspace, operations) = future::zip(self.workspace(at), self.operations(at, count)).await;
+		let (workspace, mut operations) = (workspace?, operations?);
+		loop {
+			match Step::of(&operations, &workspace) {
 				Some(step) => return Ok(step),
 				None if operations.len() < count => return Ok(None),
 				None => count *= 10,
@@ -182,8 +321,16 @@ impl Repository {
 mod tests {
 	use {
 		super::{Operation, Step},
-		crate::{sandbox::Sandbox, vcs::Commit},
-		std::{fs, path::Path},
+		crate::{
+			jj::Action,
+			sandbox::Sandbox,
+			vcs::{Back, Commit, Done, Past},
+		},
+		std::{
+			fs,
+			path::{Path, PathBuf},
+			time::Duration,
+		},
 	};
 
 	impl Operation {
@@ -202,6 +349,7 @@ mod tests {
 			let first = Self {
 				id: Self::numbered(1),
 				parents: vec![Self::numbered(0)],
+				ended: 1,
 				is_save: false,
 				workspace: String::new(),
 				description: String::from("add workspace 'default'"),
@@ -218,6 +366,7 @@ mod tests {
 			let next = Self {
 				id: Self::numbered(all.len() + 1),
 				parents: vec![all[0].id.clone()],
+				ended: 1,
 				is_save: description == Self::SAVE,
 				workspace: String::from("default@"),
 				description: String::from(description),
@@ -340,6 +489,146 @@ mod tests {
 		operations[1].is_save = false;
 		assert_eq!(Step::named(&operations), Some((String::from("File edits"), 4)));
 		assert_eq!(Step::named(&operations[1..]), None);
+	}
+
+	impl Past {
+		/// the title of each action, with the title of its step and the number of the operation that one goes back to
+		fn named(operations: &[Operation], has_more: bool) -> Vec<(String, Option<(String, usize)>)> {
+			let past = Self::of_operations(operations, "default@", has_more).into_iter();
+			let named = past.map(|past| {
+				let step = past.step.map(|step| {
+					assert_eq!(step.seen, operations[0].id);
+					(step.title, usize::from_str_radix(&step.to, 16).expect("a number"))
+				});
+				assert_eq!((past.has_ended, past.is_readable), (step.is_some(), step.is_some()));
+				(past.title, step)
+			});
+			named.collect()
+		}
+	}
+
+	#[test]
+	fn past_test_saves_in_a_row_are_one_row_also_over_two_pages() {
+		let save = Operation::SAVE;
+		let operations = Operation::all(&["one", save, save, save, "two", save]);
+		let row = |title: &str, step: &str, to| (String::from(title), Some((String::from(step), to)));
+		let whole = [
+			row("File edits", "File edits", 6),
+			row("Two", "2 actions, down to Two", 5),
+			row("File edits", "3 actions, down to File edits", 2),
+			row("One", "4 actions, down to One", 1),
+			(String::from("Add workspace 'default'"), None),
+		];
+		assert_eq!(Past::named(&operations, false), whole);
+		// a page that ends among the saves leaves them to the next one
+		for count in 3..5 {
+			assert_eq!(Past::named(&operations[..count], true), whole[..2], "{count}");
+		}
+		assert_eq!(Past::named(&operations[..6], true), whole[..4]);
+		assert_eq!(Past::named(&operations[2..4], true), []);
+	}
+
+	#[test]
+	fn past_test_new_save_keeps_the_id_of_the_row() {
+		let save = Operation::SAVE;
+		// the numbers here are too small for the start of an id, which is what a row goes by
+		let long = |mut operations: Vec<Operation>| {
+			for operation in &mut operations {
+				operation.id = operation.id.chars().rev().collect();
+				operation.parents = operation.parents.iter().map(|parent| parent.chars().rev().collect()).collect();
+			}
+			Past::of_operations(&operations, "default@", false).into_iter().map(|past| past.id).collect::<Vec<_>>()
+		};
+		let (before, after) = (long(Operation::all(&["one", save])), long(Operation::all(&["one", save, save])));
+		assert_eq!(before, after);
+		assert_eq!(before.len(), 3);
+		assert!(before[0] != before[1] && before[1] != before[2], "{before:?}");
+	}
+
+	#[test]
+	fn past_test_oldest_operation_and_what_is_below_a_merge_have_no_button() {
+		let mut operations = Operation::all(&["one", "two", "three"]);
+		operations[1].parents.push(Operation::numbered(2));
+		let can_go = Past::named(&operations, false).into_iter().map(|(title, step)| (title, step.is_some()));
+		let expected = [("Three", true), ("Two", false), ("One", false), ("Add workspace 'default'", false)];
+		assert_eq!(can_go.collect::<Vec<_>>(), expected.map(|(title, can_go)| (String::from(title), can_go)));
+	}
+
+	#[test]
+	fn past_test_work_of_another_workspace_has_no_button_and_nothing_below_it_has() {
+		let mut operations = Operation::all(&["one", Operation::SAVE, "two"]);
+		operations[1].workspace = String::from("second@");
+		let past = Past::of_operations(&operations, "default@", false);
+		assert_eq!(past.iter().map(|past| past.step.is_some()).collect::<Vec<_>>(), [true, false, false, false]);
+		// and a save doesn't claim the command that it came before
+		assert_eq!(past[1].back, [Back::Words(String::from("Done in the workspace second@"))]);
+		// what an old jj did names none
+		operations[1].workspace = String::new();
+		assert!(Past::of_operations(&operations, "default@", false)[1].step.is_some());
+	}
+
+	#[test]
+	fn past_test_push_stays_on_its_remote_and_no_password_shows_in_a_command() {
+		let mut operations = Operation::all(&["one", "push bookmark main to git remote origin", "two"]);
+		operations[0].command = String::from("args: jj git remote add it https://me:hunter2@example.invalid/it");
+		let past = Past::of_operations(&operations, "default@", false);
+		let Back::Command(command) = &past[0].back[0] else { panic!("no command: {:?}", past[0].back) };
+		assert!(command.starts_with("jj git remote add it https://") && !command.contains("hunter2"), "{command}");
+		assert_eq!(past[1].back[1..], [Back::Words(String::from("origin keeps it, whatever you undo"))]);
+		// also where the push goes along with something newer or older
+		let leaves = past.iter().map(|past| past.step.as_ref().and_then(|step| step.leaves).is_some());
+		assert_eq!(leaves.collect::<Vec<_>>(), [false, true, true, false]);
+	}
+
+	#[test]
+	fn past_test_undo_to_here_and_back_again_ends_where_it_began() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("there");
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		fs::write(folder.join("one.txt"), "other").expect("a file");
+		let jj = sandbox.open_jj(&folder);
+		smol::block_on(async {
+			jj.reading(false).await;
+			let (past, has_more) = jj.past(200).await.expect("a log");
+			let titles = past.iter().map(|past| past.title.split(' ').next().expect("a word")).collect::<Vec<_>>();
+			assert_eq!(titles, ["File", "Commit", "File", "Commit", "File", "Add"]);
+			assert!(!has_more);
+			assert!(past.iter().all(|past| past.began.elapsed().expect("it was before") < Duration::from_secs(600)));
+			let step = past[2].step.clone().expect("a step");
+			let words = |words: &str| Back::Words(String::from(words));
+			let file = |name: &str| Back::File(PathBuf::from(name));
+			assert_eq!(
+				jj.files_to_go_back(&step.to).await,
+				Ok(vec![
+					words("These files are deleted"),
+					file("two.txt"),
+					words("These files go back to what they were"),
+					file("one.txt"),
+				])
+			);
+			let Ok(Done::SteppedBack(back)) = jj.apply(Action::Undo(step)).await else { panic!("not undone") };
+			assert_eq!(back.title, "3 actions, down to File edits");
+			assert!(!folder.join("two.txt").exists());
+			assert_eq!(fs::read_to_string(folder.join("one.txt")).expect("a file"), "one");
+			// the undo is the newest row now, and its button leads to the same place as the card
+			let (past, _) = jj.past(200).await.expect("a log");
+			let undo = past[0].step.clone().expect("a step");
+			assert_eq!((&undo.seen, &undo.to), (&back.seen, &back.to));
+			assert_eq!(
+				jj.files_to_go_back(&undo.to).await,
+				Ok(vec![
+					words("These files come back"),
+					file("two.txt"),
+					words("These files go back to what they were"),
+					file("one.txt"),
+				])
+			);
+			jj.apply(Action::Undo(undo)).await.expect("back again");
+		});
+		assert!(folder.join("two.txt").exists());
+		assert_eq!(fs::read_to_string(folder.join("one.txt")).expect("a file"), "other");
 	}
 
 	#[test]

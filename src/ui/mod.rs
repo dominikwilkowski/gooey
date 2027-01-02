@@ -384,7 +384,7 @@ impl Gooey {
 				MenuItem::action("Open in Terminal", OpenInTerminal),
 			]),
 			Menu::new("Edit")
-				.items([MenuItem::action(String::from(undo), Undo), MenuItem::action("Undo History", ShowUndoList)]),
+				.items([MenuItem::action(String::from(undo), Undo), MenuItem::action(tool.past(), ShowUndoList)]),
 			Menu::new("View").items(show),
 			Menu::new("Repository").items([
 				MenuItem::action("Fetch…", Fetch),

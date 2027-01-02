@@ -1,14 +1,14 @@
 use {
 	super::{
 		AtStake, Done, Failure, FetchFrom, Field, FileDiff, Hooks, InProgress, IndexEntry, IndexPath, Lands, LastCommit,
-		LineId, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, Overwrite, OwnCommits, PartialError, Past,
-		PatternFile, PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch,
-		SignOff, Solution, StagedPath, Stash, StashedFile, Undoable, Unreadable, Upto, Warnings, branches::OnDisk,
-		signing::ConfigFile,
+		LineId, MergeCommit, NewBranch, NewPattern, NewTag, NewWorktree, Overwrite, OwnCommits, PartialError, PatternFile,
+		PullFrom, PushTo, References, Remote, Repository, Resolved, Risk, Setting, Setup, SharedBranch, SignOff, Solution,
+		StagedPath, Stash, StashedFile, Undoable, Unreadable, Upto, Warnings, branches::OnDisk, signing::ConfigFile,
 	},
 	crate::{
 		command::{Effect, Invocation, InvocationError, Outcome, Runner},
 		undo::{Entry, FileCopy, Journal, JournalError, Kind, ListedStash, Own, State, WorkingCopy},
+		vcs::Past,
 	},
 	smol::{channel::Receiver, future},
 	std::{

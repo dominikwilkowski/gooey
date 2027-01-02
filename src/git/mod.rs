@@ -65,7 +65,6 @@ pub use {
 	moving::{Stays, Still, WorkingTree},
 	new_key::NewKey,
 	news::News,
-	past::{Back, Past},
 	picking::Lands,
 	programs::{Allowed, NamedProgram},
 	reading::Reading,

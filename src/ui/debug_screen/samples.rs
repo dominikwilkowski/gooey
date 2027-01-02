@@ -302,8 +302,12 @@ impl Samples {
 		let title = || String::from("Commit");
 		let files = || vec![Self::path("src/main.rs"), Self::path("README.md")];
 		let next = || Undoable { entries: vec![Self::ENTRY], title: Some(title()), step: None };
-		let step =
-			|title| Step { title: String::from(title), seen: String::from(Self::HASH), to: String::from(Self::OTHER) };
+		let step = |title, leaves| Step {
+			title: String::from(title),
+			leaves,
+			seen: String::from(Self::HASH),
+			to: String::from(Self::OTHER),
+		};
 		let entry = Self::ENTRY;
 		samples! {
 			Done::Quietly => [Done::Quietly],
@@ -341,8 +345,12 @@ impl Samples {
 			Done::UndoneTo { .. } => [Done::UndoneTo { actions: 3, last: title(), here_only: false }],
 			Done::NothingLeft { .. } => [Done::NothingLeft { title: title(), has_happened: true, next: next() }],
 			Done::NothingToUndo => [Done::NothingToUndo],
-			Done::SteppedBack(_) => [step("File edits"), step("Push bookmark main to git remote origin")].map(Done::SteppedBack),
-			Done::SteppedForward(_) => [Done::SteppedForward(step("File edits"))],
+			Done::SteppedBack(_) => [
+				step("File edits", None),
+				step("Push bookmark main to git remote origin", Some("The remote still has it")),
+			]
+			.map(Done::SteppedBack),
+			Done::SteppedForward(_) => [Done::SteppedForward(step("File edits", None))],
 			Done::GitSays(_) => [Done::GitSays(String::from("Already up to date."))],
 		}
 	}

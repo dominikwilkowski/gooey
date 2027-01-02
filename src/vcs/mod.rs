@@ -9,6 +9,7 @@ mod failure;
 mod field;
 mod graph;
 mod partial;
+mod past;
 mod references;
 mod repository;
 mod revision;
@@ -28,6 +29,7 @@ pub use {
 	failure::{Failure, Unreadable},
 	graph::{Graph, GraphRow, Segment, Stroke},
 	partial::{Applied, LineId, PartialError, Take},
+	past::{Back, Past},
 	references::{Branch, Mapping, Place, References, RemoteBranch, Tag, Workspace},
 	repository::Repository,
 	revision::{ChangeId, Immutable, Revision},

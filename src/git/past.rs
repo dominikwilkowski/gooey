@@ -3,31 +3,10 @@ use {
 	crate::{
 		command::Redacted,
 		undo::{BranchState, Entry, Journal, JournalError, Kind, State},
+		vcs::{Back, Past},
 	},
 	std::{collections::BTreeSet, iter, path::PathBuf},
 };
-
-/// one thing that an undo brings back
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Back {
-	Words(String),
-	/// a file by its path from the top of the repository, below the words that say what becomes of it
-	File(PathBuf),
-}
-
-/// one action that can be undone, for the list of them
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Past {
-	/// the number of the action, or that of the newest step of a change with several
-	pub id: u64,
-	/// what was done, in the words of the undo menu
-	pub title: String,
-	/// whether an undo can be expected to work, which it can't for an action that has no end
-	pub has_ended: bool,
-	/// whether its entry can be read, without which no undo can even clear it away
-	pub is_readable: bool,
-	pub back: Vec<Back>,
-}
 
 impl Past {
 	const NOT_OVER: &'static str = "Still running, or Gooey quit before it finished";
@@ -50,10 +29,12 @@ impl Past {
 					first = None;
 					past.push(Self {
 						id,
+						began: Journal::moment(id),
 						title: String::from("An action that can't be read"),
 						has_ended: false,
 						is_readable: false,
 						back: vec![Back::Words(error.to_string())],
+						step: None,
 					});
 					continue;
 				}
@@ -69,7 +50,15 @@ impl Past {
 				continue;
 			}
 			first = entry.part_of.as_ref().map(|whole| whole.first);
-			past.push(Self { id, title: String::from(entry.name()), has_ended, is_readable: true, back });
+			past.push(Self {
+				id,
+				began: Journal::moment(id),
+				title: String::from(entry.name()),
+				has_ended,
+				is_readable: true,
+				back,
+				step: None,
+			});
 		}
 		// the journal keeps what was typed, and the list shows it as the activity log would
 		for past in &mut past {
@@ -434,7 +423,7 @@ mod tests {
 			let past = sandbox.open(&folder).past().expect("readable");
 			let back = past[0].back.iter().map(|back| match back {
 				Back::Words(words) => words.clone(),
-				Back::File(file) => panic!("{said}: {}", file.display()),
+				other => panic!("{said}: {other:?}"),
 			});
 			back.collect::<Vec<_>>()
 		};

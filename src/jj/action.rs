@@ -109,7 +109,7 @@ impl Repository {
 		// jj saves once more as it begins, and the way back leads to that, or to where i am if nothing changed
 		Ok(match self.operations("@", 1).await?.pop() {
 			Some(newest) if newest.id != step.seen => {
-				Step { title: step.title, seen: newest.id, to: newest.parents.into_iter().next().unwrap_or(step.seen) }
+				Step { to: newest.parents.into_iter().next().unwrap_or(step.seen), seen: newest.id, ..step }
 			}
 			_ => Step { to: step.seen.clone(), ..step },
 		})

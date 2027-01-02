@@ -316,7 +316,7 @@ impl Display for Done {
 				}
 			}
 			Self::NothingToUndo => formatter.write_str("Nothing to undo"),
-			Self::SteppedBack(step) => match step.leaves() {
+			Self::SteppedBack(step) => match step.leaves {
 				Some(still_there) => write!(formatter, "Undone in jj: {}. {still_there}", step.title),
 				None => write!(formatter, "Undone: {}", step.title),
 			},
