@@ -1230,7 +1230,9 @@ impl Session {
 		let running = running.and_then(|running| activity.find(|activity| activity.ticket == running.ticket));
 		let goes_over_the_network =
 			|activity: &Activity| matches!(activity.reach, Reach::Fetch | Reach::BackgroundFetch | Reach::Push);
-		if !running.is_none_or(goes_over_the_network) {
+		// what a command of jj writes can only be read well once it is done, because a look at it saves first
+		let is_read_meanwhile = |activity| self.repository.git().is_some() && goes_over_the_network(activity);
+		if !running.is_none_or(is_read_meanwhile) {
 			return;
 		}
 		if self.refreshing.is_some() {

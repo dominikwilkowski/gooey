@@ -1001,7 +1001,7 @@ impl MainWindow {
 	}
 
 	/// asks the open repository for a change, and does nothing while none is open
-	fn act(&self, action: Action, cx: &mut Context<Self>) {
+	fn act(&self, action: impl Into<vcs::Action>, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready() {
 			open.session.update(cx, |session, cx| {
 				session.act(action, cx);
@@ -1010,7 +1010,33 @@ impl MainWindow {
 	}
 
 	fn fetch(&mut self, _: &Fetch, window: &mut Window, cx: &mut Context<Self>) {
-		self.ask(Question::fetch(), window, cx);
+		match self.tool(cx) {
+			Tool::Git => self.ask(Question::fetch(), window, cx),
+			// with one remote there is nothing to ask
+			Tool::Jj if self.remotes(cx).len() > 1 => self.ask(Question::fetch_jj(), window, cx),
+			Tool::Jj => self.quick_fetch(&QuickFetch, window, cx),
+		}
+	}
+
+	/// fetches from every remote without a question
+	fn quick_fetch(&mut self, _: &QuickFetch, _: &mut Window, cx: &mut Context<Self>) {
+		let prunes = cx.global::<Ticks>().prunes;
+		match (self.tool(cx), self.remotes(cx).to_vec()) {
+			(Tool::Git, _) => self.act(Action::Fetch(FetchFrom { remote: None, prunes }), cx),
+			(Tool::Jj, remotes) if remotes.is_empty() => {}
+			(Tool::Jj, remotes) => self.act(jj::Action::Fetch(remotes), cx),
+		}
+	}
+
+	/// git says itself what there is without a remote
+	fn can_fetch(&self, cx: &App) -> bool {
+		self.ready().is_some() && (self.tool(cx) == Tool::Git || !self.remotes(cx).is_empty())
+	}
+
+	/// the remotes of the repository that is open, and none before they are read
+	fn remotes<'app>(&self, cx: &'app App) -> &'app [OsString] {
+		let references = self.session().and_then(|session| session.read(cx).references.ready());
+		references.map(|references| &references.remotes[..]).unwrap_or_default()
 	}
 
 	fn pull(&mut self, _: &Pull, window: &mut Window, cx: &mut Context<Self>) {
@@ -1353,11 +1379,12 @@ impl MainWindow {
 		let going = |label, icon, action| ToolbarButton::sends(label, icon, action).enabled(self.ready().is_some());
 		let finder = going("Finder", IconName::Folder, Box::new(ShowInFinder));
 		let terminal = going("Terminal", IconName::SquareTerminal, Box::new(OpenInTerminal));
+		let fetch = remote("Fetch", IconName::CloudDownload, Box::new(Fetch), Box::new(QuickFetch));
 		let groups = match self.tool(cx) {
 			Tool::Git => vec![
 				vec![open],
 				vec![
-					remote("Fetch", IconName::CloudDownload, Box::new(Fetch), Box::new(QuickFetch)),
+					fetch,
 					remote("Pull", IconName::ArrowDownToLine, Box::new(Pull), Box::new(QuickPull)),
 					remote("Push", IconName::ArrowUpFromLine, Box::new(Push), Box::new(QuickPush)).enabled(self.knows_head(cx)),
 				],
@@ -1371,7 +1398,12 @@ impl MainWindow {
 				],
 				vec![finder, terminal, activity, undo],
 			],
-			Tool::Jj => vec![vec![open], vec![new.enabled(self.ready().is_some())], vec![finder, terminal, activity, undo]],
+			Tool::Jj => vec![
+				vec![open],
+				vec![fetch.enabled(self.can_fetch(cx))],
+				vec![new.enabled(self.ready().is_some())],
+				vec![finder, terminal, activity, undo],
+			],
 		};
 		let apart = |width| div().w(px(width)).into_any_element();
 		let buttons = groups.into_iter().flat_map(|group| {
@@ -1898,6 +1930,7 @@ impl Render for MainWindow {
 		self.set_undo(window, cx);
 		let is_undoable = self.undoable(cx).is_some();
 		let is_git = self.tool(cx) == Tool::Git;
+		let can_fetch = self.can_fetch(cx);
 		let body = match (&self.runner, &self.open) {
 			(Err(error), _) => {
 				Self::message(format!("{error}. Gooey doesn't run Git without its activity log"), cx).into_any_element()
@@ -1980,11 +2013,6 @@ impl Render for MainWindow {
 			.when(is_git && self.knows_head(cx), |window| window.on_action(cx.listener(Self::push)))
 			.when(is_git && self.ready().is_some(), |window| {
 				window
-					.on_action(cx.listener(Self::fetch))
-					.on_action(cx.listener(|this, _: &QuickFetch, _, cx| {
-						let fetch = FetchFrom { remote: None, prunes: cx.global::<Ticks>().prunes };
-						this.act(Action::Fetch(fetch), cx)
-					}))
 					.on_action(cx.listener(Self::pull))
 					.on_action(cx.listener(Self::quick_pull))
 					.on_action(cx.listener(Self::quick_push))
@@ -2005,6 +2033,7 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::discard_all))
 					.on_action(cx.listener(Self::show_head_branch))
 			})
+			.when(can_fetch, |window| window.on_action(cx.listener(Self::fetch)).on_action(cx.listener(Self::quick_fetch)))
 			.on_action(cx.listener(Self::commit))
 			.on_action(cx.listener(Self::focus_commit))
 			.on_action(cx.listener(Self::pick_all))
@@ -6346,7 +6375,7 @@ mod tests {
 				on.map(|(name, _)| name).collect::<Vec<_>>()
 			})
 		};
-		let of_jj = ["Describe\u{2026}"].map(String::from);
+		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Describe\u{2026}"].map(String::from);
 		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
 		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
@@ -6408,11 +6437,11 @@ mod tests {
 		let (folder, _) = sandbox.jj_clone();
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
-		let of_both = ["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo"];
+		let of_both = ["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo", "toolbar Fetch"];
 		for name in of_both {
 			shown.place(name);
 		}
-		let of_git = ["toolbar Fetch", "toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase"];
+		let of_git = ["toolbar Pull", "toolbar Push", "toolbar Merge", "toolbar Rebase"];
 		for name in of_git {
 			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
 		}
@@ -6420,6 +6449,43 @@ mod tests {
 		for name in of_git.into_iter().chain(of_both) {
 			shown.place(name);
 		}
+	}
+
+	#[test]
+	fn fetch_test_jj_asks_only_where_there_is_more_than_one_remote() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let brings = |shown: &mut Shown| {
+			let before = sandbox.pushed_from(&elsewhere, "theirs", &format!("{:?}", Instant::now()));
+			let button = shown.place("toolbar Fetch");
+			shown.cx.simulate_click(button, Modifiers::none());
+			before
+		};
+		let newest = brings(&mut shown);
+		assert!(!shown.asks());
+		shown.until("fetched", |_| (sandbox.jj_id(&folder, "main") == newest).then_some(()));
+		shown.until("said", |shown| {
+			let said = shown.session(|session| session.activity.last()?.outcome());
+			said.filter(|said| said == "Fetched origin")
+		});
+		sandbox.jj(&folder, &["git", "remote", "add", "second", "../names.git"]);
+		shown.until("read", |shown| {
+			shown.main.update(shown.cx, |main, cx| main.session().expect("open").update(cx, Session::refresh));
+			let count = shown.session(|session| session.references.ready().map(|references| references.remotes.len()));
+			(count == Some(2)).then_some(())
+		});
+		let newest = brings(&mut shown);
+		assert!(shown.asks());
+		assert_ne!(sandbox.jj_id(&folder, "main"), newest);
+		shown.cx.simulate_keystrokes("enter");
+		shown.until("fetched from both", |_| {
+			// there is no such name before
+			let there = ["for-each-ref", "--format=%(objectname)", "refs/remotes/second/main"];
+			(sandbox.text(&folder, &there) == newest).then_some(())
+		});
+		assert_eq!(sandbox.jj_id(&folder, "main@origin"), newest);
 	}
 
 	#[test]

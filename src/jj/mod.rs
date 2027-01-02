@@ -15,7 +15,7 @@ use {
 	},
 	history::Listed,
 	reading::LastSave,
-	smol::fs,
+	smol::{fs, future},
 	std::{
 		ffi::OsStr,
 		os::unix::ffi::OsStrExt,
@@ -68,7 +68,7 @@ impl Repository {
 	pub async fn colocate(folder: &Path, runner: &Arc<Runner>) -> Result<(), Failure> {
 		let asked = Invocation::jj(Effect::Writes, folder, &["git", "colocation", "enable"]);
 		// the app opens no repository like that, so nothing else of it can be at work there
-		let outcome = Self::run_to_the_end(runner, asked, ()).await?;
+		let outcome = Self::run_to_the_end(runner, asked, future::pending(), ()).await?;
 		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 

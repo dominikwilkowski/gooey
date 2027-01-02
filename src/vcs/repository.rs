@@ -138,7 +138,7 @@ impl Repository {
 	) -> Result<Done, Failure> {
 		match (self, action) {
 			(Self::Git(repository), Action::Git(action)) => repository.apply_until(action, seen, undoable, stopped).await,
-			(Self::Jj(repository), Action::Jj(action)) => repository.apply(action).await,
+			(Self::Jj(repository), Action::Jj(action)) => repository.apply(action, stopped).await,
 			(Self::Git(_) | Self::Jj(_), action) => Err(Failure::OnlyIn(action.tool())),
 		}
 	}

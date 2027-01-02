@@ -114,7 +114,7 @@ impl Sandbox {
 		sandbox
 	}
 
-	fn write_script(file: &Path, script: &str) {
+	pub fn write_script(file: &Path, script: &str) {
 		fs::write(file, format!("#!/bin/sh\n{script}\n")).expect("the fake program is written");
 		Self::make_executable(file);
 	}

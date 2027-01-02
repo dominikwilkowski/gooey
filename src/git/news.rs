@@ -195,7 +195,7 @@ mod tests {
 			ffi::OsString,
 			fs::{self, File},
 			io::{BufRead, BufReader, Write},
-			net::TcpListener,
+			net::{SocketAddr, TcpListener},
 			path::Path,
 			sync::mpsc,
 			thread,
@@ -331,21 +331,29 @@ mod tests {
 		assert!(matches!(next, Err(Failure::Refused(_))), "{next:?}");
 	}
 
+	impl Sandbox {
+		/// the address of a server that only answers whoever logs in
+		pub fn asks_for_a_login() -> SocketAddr {
+			let server = TcpListener::bind("127.0.0.1:0").expect("a free local port");
+			let address = server.local_addr().expect("the address of the port");
+			// the thread ends with the test process
+			thread::spawn(move || {
+				for connection in server.incoming().flatten() {
+					let mut connection = connection;
+					let mut lines = BufReader::new(&connection).lines();
+					while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+					let answer = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+					connection.write_all(answer).ok();
+				}
+			});
+			address
+		}
+	}
+
 	#[test]
 	fn fetch_in_background_test_login_that_would_ask_fails_and_the_password_program_is_told_not_to_ask() {
 		let sandbox = Sandbox::new();
-		let server = TcpListener::bind("127.0.0.1:0").expect("a free local port");
-		let address = server.local_addr().expect("the address of the port");
-		// the thread ends with the test process
-		thread::spawn(move || {
-			for connection in server.incoming().flatten() {
-				let mut connection = connection;
-				let mut lines = BufReader::new(&connection).lines();
-				while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
-				let answer = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-				connection.write_all(answer).ok();
-			}
-		});
+		let address = Sandbox::asks_for_a_login();
 		let folder = sandbox.committed("login", &[("file", b"1\n")]);
 		sandbox.set(&folder, "remote.origin.url", format!("http://{address}/repository"));
 		let told = sandbox.root().join("told");

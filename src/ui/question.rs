@@ -12,6 +12,7 @@ use {
 			Action, AtStake, FetchFrom, Hooks, Lands, MergeCommit, NewBranch, NewTag, Overwrite, OwnCommits, PullFrom,
 			PushTo, Repository, Rewrite, SigningFailure, Stash, StashedFile, Upto,
 		},
+		jj,
 		settings::{Hooked, SettingsFile, Ticks},
 		vcs::{self, Change, Commit, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, References, Status},
 	},
@@ -566,6 +567,13 @@ impl Question {
 		}
 	}
 
+	/// the same in a repository of jj, which has nothing to clear away, because that happens with every fetch
+	pub fn fetch_jj() -> Self {
+		let text = "Fetches from the remote you pick. Your bookmarks that track it move along.";
+		let fields = vec![(Field::Remote, String::from(Self::EVERY_REMOTE))];
+		Self { fields, ..Self::plain("Fetch", text, "Fetch", jj::Action::Fetch(Vec::new())) }
+	}
+
 	/// asks which remote branch to pull, which is the followed one at first, where there is one
 	pub fn pull(references: &References) -> Self {
 		let followed = references.followed();
@@ -909,7 +917,7 @@ impl Question {
 			}
 			Field::LocalTag => references.tags.iter().map(|tag| shown(&tag.name)).collect(),
 			Field::Remote => {
-				let every = matches!(self.action.git(), Some(Action::Fetch(_)));
+				let every = matches!(&self.action, vcs::Action::Git(Action::Fetch(_)) | vcs::Action::Jj(jj::Action::Fetch(_)));
 				let every = every.then_some(SharedString::from(Self::EVERY_REMOTE));
 				every.into_iter().chain(references.remotes.iter().map(shown)).collect()
 			}
@@ -1092,7 +1100,14 @@ impl Question {
 	fn chosen(&self, ticks: &[bool], texts: &[&str]) -> Option<vcs::Action> {
 		match &self.action {
 			vcs::Action::Git(_) => self.answered(ticks, texts).map(vcs::Action::from),
-			// no question about jj has a box or a field
+			vcs::Action::Jj(jj::Action::Fetch(_)) => {
+				let remotes = match self.written(Field::Remote, texts)? {
+					Self::EVERY_REMOTE => self.references.remotes.clone(),
+					remote => vec![OsString::from(self.references.remote(remote)?)],
+				};
+				Some(jj::Action::Fetch(remotes).into())
+			}
+			// no other question about jj has a box or a field
 			action @ vcs::Action::Jj(_) => Some(action.clone()),
 		}
 	}
@@ -1567,6 +1582,7 @@ mod tests {
 				Action, Done, Hooks, Lands, LastCommit, NewBranch, Overwrite, PullFrom, PushTo, Rewrite, Risk, Side, SignOff,
 				Stash, StashedFile, Upto,
 			},
+			jj,
 			sandbox::Sandbox,
 			settings::{Hooked, Settings, SettingsFile, Ticks},
 			ui::{
@@ -3176,6 +3192,19 @@ mod tests {
 				assert_eq!(fetch.remote, remote.map(OsString::from));
 				assert_eq!(fetch.prunes, prunes);
 			}
+		}
+	}
+
+	#[test]
+	fn chosen_test_fetch_in_jj_names_the_remotes_themselves() {
+		let references = References { remotes: ["fork", "origin"].map(OsString::from).to_vec(), ..References::default() };
+		let question = Question { references, ..Question::fetch_jj() };
+		assert_eq!(question.choices(Field::Remote).expect("a list"), ["All Remotes", "fork", "origin"]);
+		assert!(question.tick_boxes(&["All Remotes"]).is_empty());
+		for (chosen, remotes) in [("All Remotes", &["fork", "origin"][..]), ("fork", &["fork"]), ("gone", &[])] {
+			let expected = jj::Action::Fetch(remotes.iter().map(OsString::from).collect());
+			let expected = (!remotes.is_empty()).then(|| vcs::Action::from(expected));
+			assert_eq!(question.chosen(&[], &[chosen]), expected, "{chosen}");
 		}
 	}
 

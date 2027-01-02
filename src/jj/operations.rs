@@ -326,6 +326,7 @@ mod tests {
 			sandbox::Sandbox,
 			vcs::{Back, Commit, Done, Past},
 		},
+		smol::channel,
 		std::{
 			fs,
 			path::{Path, PathBuf},
@@ -588,7 +589,7 @@ mod tests {
 			sandbox.jj_commit(&folder, name);
 		}
 		fs::write(folder.join("one.txt"), "other").expect("a file");
-		let jj = sandbox.open_jj(&folder);
+		let (jj, (_stop, stopped)) = (sandbox.open_jj(&folder), channel::bounded(1));
 		smol::block_on(async {
 			jj.reading(false).await;
 			let (past, has_more) = jj.past(200).await.expect("a log");
@@ -608,7 +609,7 @@ mod tests {
 					file("one.txt"),
 				])
 			);
-			let Ok(Done::SteppedBack(back)) = jj.apply(Action::Undo(step)).await else { panic!("not undone") };
+			let Ok(Done::SteppedBack(back)) = jj.apply(Action::Undo(step), &stopped).await else { panic!("not undone") };
 			assert_eq!(back.title, "3 actions, down to File edits");
 			assert!(!folder.join("two.txt").exists());
 			assert_eq!(fs::read_to_string(folder.join("one.txt")).expect("a file"), "one");
@@ -625,7 +626,7 @@ mod tests {
 					file("one.txt"),
 				])
 			);
-			jj.apply(Action::Undo(undo)).await.expect("back again");
+			jj.apply(Action::Undo(undo), &stopped).await.expect("back again");
 		});
 		assert!(folder.join("two.txt").exists());
 		assert_eq!(fs::read_to_string(folder.join("one.txt")).expect("a file"), "other");

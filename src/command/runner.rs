@@ -28,7 +28,7 @@ use {
 			atomic::{AtomicBool, AtomicU64, Ordering},
 		},
 		thread,
-		time::Duration,
+		time::{Duration, Instant},
 	},
 };
 
@@ -111,6 +111,25 @@ impl Group {
 			thread::sleep(Self::GRACE);
 			kill_process_group(group, Signal::KILL).ok();
 		});
+	}
+
+	/// has the git end that a jj started, and lets jj go on, which then takes back what it began or ends well
+	/// jj itself is never told to end, because halfway through the files it leaves a working copy behind that is no
+	/// longer the one it knows
+	/// it goes on until whoever waits for jj drops it, because that git may not have started yet
+	async fn end_git_of_jj(&self) {
+		let Some(jj) = self.0 else {
+			return future::pending().await;
+		};
+		let began = Instant::now();
+		loop {
+			let signal = if began.elapsed() < Self::GRACE { "-TERM" } else { "-KILL" };
+			let mut end = Command::new("/usr/bin/pkill");
+			end.args([signal, "-P", &jj.as_raw_nonzero().to_string()]).env_clear();
+			// it also fails where there is nothing to end
+			end.stdout(Stdio::null()).stderr(Stdio::null()).status().await.ok();
+			Timer::after(Self::GRACE / 4).await;
+		}
 	}
 
 	/// waits until nothing of the group runs anymore
@@ -440,7 +459,8 @@ impl Runner {
 					Program::Gh => None,
 					_ => i32::try_from(child.id()).ok().and_then(Pid::from_raw),
 				});
-				let output = Self::communicate(child, &invocation.input, &group, stop).await;
+				let is_jj = invocation.program == Program::Jj;
+				let output = Self::communicate(child, &invocation.input, &group, is_jj, stop).await;
 				// a command that ended by itself may leave a helper running on purpose
 				if output.is_ok() {
 					group.0 = None;
@@ -467,6 +487,7 @@ impl Runner {
 		mut child: Child,
 		input: &[u8],
 		group: &Group,
+		is_jj: bool,
 		stop: impl Future<Output = ()>,
 	) -> io::Result<Output> {
 		let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -499,6 +520,13 @@ impl Runner {
 				None
 			};
 			match future::or(async { Some(ended.as_mut().await) }, stopped).await {
+				None if is_jj => {
+					let never = async {
+						group.end_git_of_jj().await;
+						None
+					};
+					future::or(async { Some(ended.await) }, never).await
+				}
 				None => {
 					group.end();
 					let all_gone = async { Some(future::zip(ended, group.gone()).await.0) };
@@ -634,7 +662,7 @@ mod tests {
 			path::{Path, PathBuf},
 			sync::Arc,
 			thread,
-			time::Duration,
+			time::{Duration, Instant},
 		},
 	};
 
@@ -683,6 +711,27 @@ mod tests {
 			self.environment.retain(|(name, _)| name != "GIT_CONFIG_GLOBAL");
 			self
 		}
+	}
+
+	#[test]
+	fn run_until_test_stop_ends_what_jj_started_and_lets_jj_go_on() {
+		let sandbox = Sandbox::new();
+		let (jj, done) = (sandbox.root().join("jj"), sandbox.root().join("done"));
+		// the shell would end with the signal too, and never write this
+		Sandbox::write_script(&jj, "touch began\nsleep 600\nsleep 1\necho yes > done");
+		sandbox.runner().use_jj(jj);
+		let began = sandbox.root().join("began");
+		let stop = async {
+			while !began.exists() {
+				Timer::after(Duration::from_millis(10)).await;
+			}
+		};
+		let asked = Invocation::jj(Effect::Writes, sandbox.root(), &["git", "fetch"]);
+		let clock = Instant::now();
+		let outcome = smol::block_on(sandbox.runner().run_until(asked, stop)).expect("an end");
+		assert!(clock.elapsed() < Duration::from_secs(120));
+		assert!(outcome.succeeded());
+		assert_eq!(fs::read_to_string(done).expect("it went on"), "yes\n");
 	}
 
 	#[test]

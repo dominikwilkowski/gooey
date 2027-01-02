@@ -2,10 +2,18 @@ use {
 	super::{Repository, Step},
 	crate::{
 		activities::Stops,
-		command::{Effect, Invocation},
+		command::{Effect, Invocation, Runner},
 		vcs::{Commit, Consequences, Described, Done, Failure, Reach},
 	},
-	std::{fs::File, sync::Arc},
+	smol::{channel::Receiver, future},
+	std::{
+		ffi::{OsStr, OsString},
+		fs::File,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+	},
 };
 
 /// one change of a repository that the app makes with jj
@@ -19,6 +27,8 @@ pub enum Action {
 	Describe { target: Target, was: String, message: String },
 	/// gives the current change a description and begins a new one on top of it
 	Commit { change: String, was: String, message: String },
+	/// gets what is new on these remotes, each in an operation of its own
+	Fetch(Vec<OsString>),
 	/// goes back to the state before a step
 	Undo(Step),
 	/// goes forward again to the state before an undo
@@ -58,6 +68,13 @@ impl Action {
 	/// a change in words, as far as it can be told before jj is asked
 	pub fn described(&self) -> Described {
 		let (words, what) = match self {
+			Self::Fetch(remotes) => {
+				let words = ["Fetching", "Fetched", "Fetch failed:"];
+				match &remotes[..] {
+					[remote] => (words, &*remote.to_string_lossy()),
+					_ => (words, "all remotes"),
+				}
+			}
 			Self::New(_) => (["Creating a new change", "Created a new change", "New failed:"], ""),
 			Self::Edit(target) => (["Editing", "Edited", "Edit failed:"], target.short()),
 			Self::Describe { target, .. } => (["Describing", "Described", "Describe failed:"], target.short()),
@@ -65,13 +82,21 @@ impl Action {
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], &step.title[..]),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], &step.title[..]),
 		};
-		Described { reach: Reach::Local, words, what: String::from(what) }
+		let reach = match self {
+			Self::Fetch(_) => Reach::Fetch,
+			_ => Reach::Local,
+		};
+		Described { reach, words, what: String::from(what) }
 	}
 
 	/// what it can bring with it
 	pub fn consequences(&self) -> Consequences {
-		// each of them can make another change the current one, and none can be stopped
-		Consequences { moves_head: true, stops: Stops::Never, ..Consequences::default() }
+		// each of them can make another change the current one, and only what waits for a remote can be stopped
+		let stops = match self {
+			Self::Fetch(_) => Stops::ByItself,
+			_ => Stops::Never,
+		};
+		Consequences { moves_head: true, stops, ..Consequences::default() }
 	}
 }
 
@@ -80,9 +105,11 @@ impl Repository {
 	/// that the repository names were allowed
 	/// it saves first, as every command of jj does, and what keeps a click on refresh from saving keeps it from
 	/// changing anything
-	pub async fn apply(&self, action: Action) -> Result<Done, Failure> {
+	pub async fn apply(&self, action: Action, stopped: &Receiver<()>) -> Result<Done, Failure> {
 		self.git.check_programs().await?;
-		let alone = Arc::new(self.git.alone().await?);
+		// another window can be at work here for as long as a remote takes
+		let alone = Runner::unless_stopped(self.git.alone(), stopped, false).await;
+		let alone = Arc::new(alone.unwrap_or(Err(Failure::Stopped))?);
 		self.save_alone(&alone).await?;
 		match action {
 			Action::New(target) => self.run_on("new", &target, &alone).await,
@@ -101,6 +128,20 @@ impl Repository {
 				let commit = Invocation::jj(Effect::Writes, self.folder(), &["commit"]).option("--message", message);
 				self.run_quietly(commit, &alone).await
 			}
+			Action::Fetch(remotes) => {
+				let mut failed = None;
+				for remote in remotes {
+					let fetch = Invocation::jj(Effect::Writes, self.folder(), &["git", "fetch"]);
+					let fetch = fetch.option("--remote", Self::exactly(&remote));
+					match self.on_a_remote(fetch, &alone, stopped).await {
+						Ok(()) => {}
+						Err(Failure::Stopped) => return Err(Failure::Stopped),
+						// one that can't be reached keeps none of the others from being fetched
+						Err(failure) => failed = failed.or(Some(failure)),
+					}
+				}
+				failed.map_or(Ok(Done::Quietly), Err)
+			}
 			// the edits since then are saved by now, and are what the button names next
 			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
 			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
@@ -116,8 +157,37 @@ impl Repository {
 
 	/// a command that says all that there is to say by what shows afterwards
 	async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, Arc::clone(alone)).await?;
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
+	}
+
+	/// a name as jj takes it where it would read a pattern
+	fn exactly(name: &OsStr) -> String {
+		format!("exact:{}", Invocation::quoted(&name.to_string_lossy()))
+	}
+
+	/// a command that reaches a remote, with the git that i chose instead of the first one that jj would find, which
+	/// a stop ends before anything else can begin here
+	async fn on_a_remote(&self, asked: Invocation, alone: &Arc<File>, stopped: &Receiver<()>) -> Result<(), Failure> {
+		// a path is never a value of toml, which jj takes as it is then
+		let git = self.git.runner().git();
+		let asked = asked.option("--config", format!("git.executable-path={}", git.display()));
+		let (stop, heard) = (stopped.clone(), Arc::new(AtomicBool::new(false)));
+		let hears = Arc::clone(&heard);
+		let until = async move {
+			// a session that goes away is no stop
+			if stop.recv().await.is_err() {
+				future::pending().await
+			}
+			hears.store(true, Ordering::Relaxed);
+		};
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, until, Arc::clone(alone)).await?;
+		match (heard.load(Ordering::Relaxed), outcome.succeeded()) {
+			// jj was done with the remote by then, or not
+			(true, _) => Err(Failure::Stopped),
+			(false, true) => Ok(()),
+			(false, false) => Err(Failure::Refused(outcome)),
+		}
 	}
 
 	/// brings the state back that a step leads to, unless something was done since, and gives the step that leads here
@@ -127,7 +197,7 @@ impl Repository {
 			return Err(Failure::NotTheLastAction);
 		}
 		let asked = Invocation::jj(Effect::Writes, self.folder(), &["operation", "restore"]).operand(step.to)?;
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, Arc::clone(alone)).await?;
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if !outcome.succeeded() {
 			return Err(Failure::Refused(outcome));
 		}
@@ -173,13 +243,21 @@ mod tests {
 			sandbox::Sandbox,
 			vcs::{Done, Failure},
 		},
-		std::{fs, path::Path, thread, time::Duration},
+		smol::channel,
+		std::{
+			ffi::OsString,
+			fs,
+			path::{Path, PathBuf},
+			process, thread,
+			time::{Duration, Instant},
+		},
 	};
 
 	impl Sandbox {
 		/// carries out an action of jj as another window would, which knows nothing of this one
 		fn jj_apply(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
-			smol::block_on(self.open_jj(folder).apply(action))
+			let (_stop, stopped) = channel::bounded(1);
+			smol::block_on(self.open_jj(folder).apply(action, &stopped))
 		}
 
 		/// how many versions the change with these letters has
@@ -552,5 +630,106 @@ mod tests {
 		assert_ne!(sandbox.jj_id(&folder, "main@origin"), pushed);
 		// the bookmark was moved before that, which is a step of its own
 		assert_eq!(sandbox.jj_id(&folder, "main"), pushed);
+	}
+
+	impl Sandbox {
+		/// a sandbox whose git goes its own way for a fetch, with a clone of jj in it
+		fn with_fetch(script: &str) -> (Self, PathBuf, PathBuf) {
+			let sandbox = Self::with_program(&format!("case \"$*\" in *fetch*) {script};; esac\nexec git \"$@\""));
+			let (folder, elsewhere) = sandbox.jj_clone();
+			(sandbox, folder, elsewhere)
+		}
+
+		fn jj_fetch(&self, folder: &Path, remotes: &[&str]) -> Result<Done, Failure> {
+			self.jj_apply(folder, Action::Fetch(remotes.iter().map(OsString::from).collect()))
+		}
+	}
+
+	#[test]
+	fn fetch_test_bookmark_moves_along_and_each_remote_is_an_operation() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		let (before, states) = (sandbox.jj_id(&folder, "main"), sandbox.jj_states(&folder));
+		assert_eq!(sandbox.jj_fetch(&folder, &["origin"]), Ok(Done::Quietly));
+		assert_eq!(sandbox.jj_id(&folder, "main-"), before);
+		assert_eq!(sandbox.jj_id(&folder, "main"), sandbox.jj_id(&folder, "main@origin"));
+		assert_eq!(sandbox.jj_states(&folder), states + 1);
+		// with nothing new there is nothing to undo
+		assert_eq!(sandbox.jj_fetch(&folder, &["origin"]), Ok(Done::Quietly));
+		assert_eq!(sandbox.jj_states(&folder), states + 1);
+	}
+
+	#[test]
+	fn fetch_test_remote_that_is_gone_keeps_no_other_one_from_being_fetched() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		sandbox.jj(&folder, &["git", "remote", "add", "gone", "../gone.git"]);
+		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		let before = sandbox.jj_id(&folder, "main");
+		let refused = sandbox.jj_fetch(&folder, &["gone", "origin"]).expect_err("one is gone");
+		assert!(refused.is_from_tool() && refused.to_string().contains("gone.git"), "{refused}");
+		assert_eq!(sandbox.jj_id(&folder, "main-"), before);
+	}
+
+	#[test]
+	fn fetch_test_name_that_is_a_pattern_means_only_itself() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["*", "~origin", "a:b"] {
+			let refused = sandbox.jj_fetch(&folder, &[name]).expect_err("no remote has that name");
+			assert!(refused.is_from_tool(), "{refused:?}");
+		}
+	}
+
+	#[test]
+	fn fetch_test_stop_ends_jj_and_its_git_and_leaves_no_lock() {
+		let hangs = "[ ! -e ../hangs ] || { echo $$ > ../pid; exec sleep 600; }";
+		let (sandbox, folder, elsewhere) = Sandbox::with_fetch(hangs);
+		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		let (hangs, pid) = (sandbox.root().join("hangs"), sandbox.root().join("pid"));
+		fs::write(&hangs, "").expect("a file");
+		let (before, states) = (sandbox.jj_id(&folder, "main"), sandbox.jj_states(&folder));
+		let (stop, stopped) = channel::bounded(1);
+		let repository = sandbox.open_jj(&folder);
+		thread::scope(|threads| {
+			let fetch = Action::Fetch(vec![OsString::from("origin"), OsString::from("never")]);
+			let fetching = threads.spawn(|| smol::block_on(repository.apply(fetch, &stopped)));
+			let began = Instant::now();
+			while !fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n')) {
+				assert!(began.elapsed() < Duration::from_secs(120), "never fetched");
+				thread::sleep(Duration::from_millis(20));
+			}
+			stop.try_send(()).expect("room for one");
+			// the one behind it, which there is none of, is not asked anymore
+			assert_eq!(fetching.join().expect("an end"), Err(Failure::Stopped));
+		});
+		let pid = fs::read_to_string(&pid).expect("a number");
+		let asked = process::Command::new("/bin/ps").args(["-p", pid.trim()]).output().expect("the list");
+		assert!(!asked.status.success(), "{}", String::from_utf8_lossy(&asked.stdout));
+		fs::remove_file(&hangs).expect("removed");
+		assert_eq!((sandbox.jj_id(&folder, "main"), sandbox.jj_states(&folder)), (before.clone(), states));
+		assert_eq!(sandbox.jj_fetch(&folder, &["origin"]), Ok(Done::Quietly));
+		assert_eq!(sandbox.jj_id(&folder, "main-"), before);
+	}
+
+	#[test]
+	fn fetch_test_git_that_i_chose_is_the_one_that_runs() {
+		let (sandbox, folder, _) = Sandbox::with_fetch("echo mine >> ../ran");
+		let ran = sandbox.root().join("ran");
+		// the clone was made by jj alone, which knows nothing of my choice
+		assert!(!ran.exists());
+		assert_eq!(sandbox.jj_fetch(&folder, &["origin"]), Ok(Done::Quietly));
+		assert_eq!(fs::read_to_string(ran).expect("it ran"), "mine\n");
+	}
+
+	#[test]
+	fn fetch_test_login_that_would_ask_fails_with_the_words_of_git() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let address = Sandbox::asks_for_a_login();
+		sandbox.git(&folder, &["config", "remote.origin.url", format!("http://{address}/repository").leak()]);
+		let refused = sandbox.jj_fetch(&folder, &["origin"]).expect_err("nobody can answer");
+		assert!(refused.is_from_tool() && refused.to_string().contains("could not read Username"), "{refused}");
 	}
 }

@@ -320,7 +320,7 @@ impl Repository {
 			return Err(HeldBack::OtherJj(others));
 		}
 		let asked = Invocation::jj(Effect::Writes, self.folder(), &["util", "snapshot"]);
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, Arc::clone(alone)).await?;
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
 			let saved = Saved::parse(&said).ok_or(Failure::Unreadable(Unreadable::Status))?;
@@ -343,22 +343,23 @@ impl Repository {
 	pub async fn update_stale(&self) -> Result<(), Failure> {
 		let alone = self.git.alone().await?;
 		let asked = Invocation::jj(Effect::Writes, self.folder(), &["workspace", "update-stale"]);
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, alone).await?;
+		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), alone).await?;
 		if outcome.succeeded() { Ok(()) } else { Err(Failure::Refused(outcome)) }
 	}
 
 	/// runs what writes, also when whoever asked is gone before it has ended, because a jj that is stopped while it
-	/// writes leaves locks behind
+	/// writes leaves locks behind, and only `stop` tells it to end before that
 	/// what is `held` is let go of after that, and not when whoever asked is gone
 	pub(super) async fn run_to_the_end(
 		runner: &Arc<Runner>,
 		asked: Invocation,
+		stop: impl Future<Output = ()> + Send + 'static,
 		held: impl Send + 'static,
 	) -> Result<Outcome, Failure> {
 		let (ended, end) = channel::bounded(1);
 		let runner = Arc::clone(runner);
 		smol::spawn(async move {
-			let outcome = runner.run(asked).await;
+			let outcome = runner.run_until(asked, stop).await;
 			drop(held);
 			ended.send(outcome).await
 		})
