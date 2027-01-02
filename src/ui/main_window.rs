@@ -213,6 +213,7 @@ impl RenderOnce for SidebarRow {
 			true => (white(), Hsla::from(rgb(Gooey::SELECTED))),
 			false => (theme.muted_foreground, theme.sidebar),
 		};
+		let is_off = self.takes.as_ref().is_some_and(|takes| takes.refuses(cx));
 		// a folder has an arrow in front, and a name beside a folder stands in line with it
 		let arrow = self.depth.map(|_| {
 			let arrow = self.open.map(|is_open| match is_open {
@@ -236,10 +237,11 @@ impl RenderOnce for SidebarRow {
 			.when(self.selected, |row| row.bg(theme.sidebar_foreground.opacity(0.15)))
 			.when(!self.selected && self.on_click.is_some(), |row| row.hover(|row| row.bg(Gooey::hovered(cx))))
 			.children(arrow)
-			.child(Icon::new(self.icon).small().text_color(quiet))
+			.child(Icon::new(self.icon).small().text_color(quiet.opacity(if is_off { 0.5 } else { 1. })))
 			.child({
 				let label = div().flex_auto().truncate().child(self.label.clone());
-				label.when(self.marks.contains(&Mark::Gone), |label| label.text_color(quiet))
+				let label = label.when(self.marks.contains(&Mark::Gone) || is_off, |label| label.text_color(quiet));
+				label.when(is_off, |label| label.debug_selector(|| format!("pale {}", self.label)))
 			})
 			.children(Mark::behind(&self.marks, quiet))
 			.children(Mark::pill(&self.marks, around).filter(|_| !self.arrives))

@@ -88,9 +88,7 @@ impl Dragged {
 	/// what is drawn under the pointer, which took hold of its row at this place
 	pub fn held_at(&self, place: Point<Pixels>, window: &Window, cx: &mut App) -> Held {
 		DropPlace::begin(window, cx);
-		if let Self::InJj(carried) = self {
-			cx.default_global::<Drag>().held = Some(carried.spot.clone());
-		}
+		cx.default_global::<Drag>().held = Some(self.clone());
 		Held { dragged: self.clone(), place, look: None }
 	}
 }
@@ -119,8 +117,8 @@ struct Drag {
 	keys: Modifiers,
 	/// the ones that the last move told of
 	moved_with: Modifiers,
-	/// what is held of jj, whose row turns pale
-	held: Option<Spot>,
+	/// what is held, whose row turns pale
+	held: Option<Dragged>,
 }
 
 impl Global for Drag {}
@@ -142,10 +140,25 @@ impl DropPlace {
 		cx.try_global::<Drag>().map(|drag| drag.keys).unwrap_or_default()
 	}
 
+	fn held(cx: &App) -> Option<&Dragged> {
+		cx.try_global::<Drag>().filter(|_| cx.has_active_drag())?.held.as_ref()
+	}
+
 	/// whether this is what is held
 	pub fn holds(spot: &Spot, cx: &App) -> bool {
-		let drag = cx.try_global::<Drag>().filter(|_| cx.has_active_drag());
-		drag.and_then(|drag| drag.held.as_ref()).is_some_and(|held| held.is(spot))
+		matches!(Self::held(cx), Some(Dragged::InJj(carried)) if carried.spot.is(spot))
+	}
+
+	/// whether a row can't take the branch or the tag that is held, with option or without it, as it can't take itself
+	/// jj has to be asked about every place, so that there only the row of what is held is known to be one
+	pub fn refuses(&self, cx: &App) -> bool {
+		match (Self::held(cx), &self.target) {
+			(Some(held @ Dragged::Row(_)), Target::Row(_)) => {
+				[false, true].iter().all(|option| held.dropped_on(&self.target, *option, self.rebase_waits).is_none())
+			}
+			(Some(_), Target::Spot(spot)) => Self::holds(spot, cx),
+			_ => false,
+		}
 	}
 
 	/// gpui leaves out a key that changed back while another app was in front, and then only a move tells of it

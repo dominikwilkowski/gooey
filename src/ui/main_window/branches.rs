@@ -2307,6 +2307,26 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn refuses_test_branches_that_cannot_take_what_is_held_are_pale_until_it_is_let_go() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_other_branch("pale");
+		sandbox.git(&folder, &["branch", "third"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		let pale =
+			|shown: &mut Shown| ["pale main", "pale other", "pale third"].map(|name| shown.cx.debug_bounds(name).is_some());
+		assert_eq!(pale(&mut shown), [false; 3]);
+		shown.carry("Branches other", "Branches third", Modifiers::none());
+		// what is checked out takes it, also with option
+		assert_eq!(pale(&mut shown), [false, true, true]);
+		shown.drop("Branches third", Modifiers::none());
+		assert_eq!(pale(&mut shown), [false; 3]);
+		assert!(!shown.asks());
+		shown.carry("Branches main", "Branches third", Modifiers::none());
+		assert_eq!(pale(&mut shown), [true; 3]);
+	}
+
+	#[test]
 	fn drop_test_escape_ends_the_drag_and_letting_go_of_the_button_then_does_nothing() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.with_other_branch("escape");
