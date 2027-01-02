@@ -91,6 +91,10 @@ impl EvolutionView {
 		view
 	}
 
+	pub fn is_for(&self, change: &Target) -> bool {
+		self.change == *change
+	}
+
 	fn read(&mut self, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);
 		let Some(repository) = session.repository.jj().cloned() else {

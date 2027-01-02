@@ -207,26 +207,53 @@ impl Trouble {
 		letters.get(..8).unwrap_or(letters)
 	}
 
+	/// what it is about, in a word or two
+	pub fn what(&self) -> String {
+		match &self.about {
+			About::Divergent(letters) => String::from(Self::short(letters)),
+			About::Bookmark(name) => name.to_string_lossy().into_owned(),
+			About::Stranded(_) => match self.versions.len() {
+				1 => String::from("1 change"),
+				count => format!("{count} changes"),
+			},
+			About::Twice { change, .. } => String::from(Self::short(change)),
+		}
+	}
+
+	/// the forms of its words, the last one for the undo of it, and what it is done to
+	fn words(&self, fix: Fix) -> ([&'static str; 4], String) {
+		let words = match (&self.about, fix) {
+			(About::Divergent(_), Fix::Keep(_)) => {
+				["Keeping one version of", "Kept one version of", "Keep failed:", "Keep one version of"]
+			}
+			(About::Twice { .. }, _) => ["Abandoning", "Abandoned", "Abandon failed:", "Abandon"],
+			(_, Fix::Keep(_)) => ["Setting bookmark", "Set bookmark", "Set failed:", "Set bookmark"],
+			(_, Fix::Squash { .. }) => {
+				["Squashing both versions of", "Squashed both versions of", "Squash failed:", "Squash both versions of"]
+			}
+			(_, Fix::Separate) => {
+				["Giving a new change ID to", "Gave a new change ID to", "New change ID failed:", "Give a new change ID to"]
+			}
+			(_, Fix::Delete) => ["Deleting bookmark", "Deleted bookmark", "Delete failed:", "Delete bookmark"],
+			(_, Fix::Rebase) => ["Rebasing", "Rebased", "Rebase failed:", "Rebase"],
+		};
+		let what = match fix {
+			Fix::Separate => format!("a version of {}", self.what()),
+			_ => self.what(),
+		};
+		(words, what)
+	}
+
 	/// what the undo of it says
 	pub(super) fn title(&self, fix: Fix) -> String {
-		let what = match &self.about {
-			About::Divergent(letters) => Self::short(letters).into(),
-			About::Bookmark(name) => name.to_string_lossy(),
-			About::Stranded(_) => match self.versions.len() {
-				1 => "1 change".into(),
-				count => format!("{count} changes").into(),
-			},
-			About::Twice { change, .. } => Self::short(change).into(),
-		};
-		match (&self.about, fix) {
-			(About::Divergent(_), Fix::Keep(_)) => format!("Keep one version of {what}"),
-			(About::Twice { .. }, _) => format!("Abandon {what}"),
-			(_, Fix::Keep(_)) => format!("Set bookmark {what}"),
-			(_, Fix::Squash { .. }) => format!("Squash both versions of {what}"),
-			(_, Fix::Separate) => format!("Keep the versions of {what} separately"),
-			(_, Fix::Delete) => format!("Delete bookmark {what}"),
-			(_, Fix::Rebase) => format!("Rebase {what}"),
-		}
+		let ([.., does], what) = self.words(fix);
+		format!("{does} {what}")
+	}
+
+	/// the three forms of its words and what it is done to
+	pub(super) fn described(&self, fix: Fix) -> ([&'static str; 3], String) {
+		let ([doing, done, failed, _], what) = self.words(fix);
+		([doing, done, failed], what)
 	}
 
 	/// the commands of a way out, in which every version goes by its commit id, because its number is another one once

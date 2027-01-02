@@ -933,9 +933,13 @@ impl ConflictView {
 			_ => "Use All From",
 		};
 		let (name, tool) = (&side.in_words, self.tool());
+		// the first line of the description tells more than letters do, as long as it tells the sides apart
+		let is_told = tool == Tool::Jj && side.detail.is_some() && side.name != "(no description set)";
+		let is_alone = self.columns().filter(|other| self.side(*other).name == side.name).count() == 1;
+		let told = if is_told && is_alone { side.name.clone() } else { side.in_words.clone() };
 		let hint = format!("Uses {name} in every conflict of this file. Lines that {tool} merged on its own stay.");
 		let dot = div().flex_none().size_2().rounded_full().bg(column.strong(cx));
-		let name = div().min_w_0().overflow_hidden().text_ellipsis_middle().child(FileRow::one_line(&side.in_words));
+		let name = div().min_w_0().overflow_hidden().text_ellipsis_middle().child(FileRow::one_line(&told));
 		let button = Button::new(("all", column.place()))
 			.accessibility_label(format!("{words} {}", FileRow::one_line(&side.in_words)))
 			.child(dot)

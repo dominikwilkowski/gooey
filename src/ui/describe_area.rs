@@ -394,6 +394,11 @@ impl DescribeArea {
 		cx.notify();
 	}
 
+	#[cfg(test)]
+	pub fn typed_for_test(&self, cx: &App) -> (String, String) {
+		self.editor.read(cx).typed(cx)
+	}
+
 	/// whether the keyboard is in here, where an undo means what was typed
 	pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
 		self.editor.read(cx).has_focus(window, cx)

@@ -821,9 +821,10 @@ impl Changeset {
 		};
 		let refs = match content.change {
 			None => [refs("Refs", |_| true), None],
-			Some(_) => {
-				[refs("Bookmarks", |badge| badge.kind != BadgeKind::Tag), refs("Tags", |badge| badge.kind == BadgeKind::Tag)]
-			}
+			Some(_) => [
+				refs("Bookmarks", |badge| !matches!(badge.kind, BadgeKind::Tag | BadgeKind::Workspace)),
+				refs("Tags", |badge| badge.kind == BadgeKind::Tag),
+			],
 		};
 		let signature = signature.map(|[words, key]| {
 			let words = SelectableText::new("Signature", words).in_paint_order();

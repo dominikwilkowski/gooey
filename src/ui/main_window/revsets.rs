@@ -530,4 +530,93 @@ mod tests {
 		shown.cx.simulate_keystrokes("escape tab shift-tab tab");
 		assert_eq!(shown.typed_revset(&view), "author(\"Test Author\") & author() | top");
 	}
+
+	#[test]
+	fn save_test_while_another_repository_shows_is_over_when_i_come_back() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.cx.simulate_input("mine");
+		shown.cx.simulate_keystrokes("tab");
+		shown.cx.simulate_input("topic");
+		let view = shown.checked();
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("topic", window, cx));
+		shown.checked();
+		shown.click_on("save revset");
+		let was_saving = view.read_with(shown.cx, |view, _| view.is_saving());
+		shown.open(&sandbox.root().join("beside"));
+		shown.until("saved", |_| {
+			let known = smol::block_on(sandbox.open_jj(&folder).revsets()).ok()?;
+			known.find(Some("mine")).map(|_| ())
+		});
+		for _ in 0..40 {
+			std::thread::sleep(std::time::Duration::from_millis(25));
+			shown.cx.run_until_parked();
+		}
+		shown.open(&folder);
+		shown.settle();
+		shown.click_on("Revsets New Revset");
+		let now = shown.revset_view().expect("the view");
+		assert_eq!((was_saving, shown.typed_revset(&now)), (true, String::new()));
+	}
+
+	#[test]
+	fn resume_test_revset_that_i_come_back_to_has_the_keyboard() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.cx.simulate_input("abc");
+		shown.click_on("Workspace History");
+		shown.click_on("Revsets New Revset");
+		let has_input = shown.cx.update(gpui_component::WindowExt::has_focused_input);
+		assert!(has_input, "no field has the keyboard");
+	}
+
+	#[test]
+	fn save_test_command_return_makes_no_new_change() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let current = sandbox.jj_change(&folder, "@");
+		shown.click_on("Revsets New Revset");
+		shown.cx.simulate_input("abc");
+		shown.cx.simulate_keystrokes("cmd-enter");
+		shown.settle();
+		shown.settle();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current);
+	}
+
+	#[test]
+	fn save_test_revset_that_changed_in_a_terminal_while_i_wrote_can_still_be_saved() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "single", "topic");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets single");
+		shown.main.clone().update_in(shown.cx, |main, window, cx| {
+			main.revset_wanted(&crate::ui::history::RevsetWanted(Some(String::from("single"))), window, cx)
+		});
+		let view = shown.checked();
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("topic | @", window, cx));
+		sandbox.jj(&folder, &["config", "set", "--user", "revset-aliases.single", "topic+"]);
+		shown.settle();
+		shown.checked();
+		let mut tries = Vec::new();
+		for _ in 0..2 {
+			shown.click_on("save revset");
+			shown.until("saved", |shown| {
+				(shown.revset_view().is_none() || view.read_with(shown.cx, |view, _| !view.is_saving())).then_some(())
+			});
+			shown.settle();
+			tries.push(shown.revset_view().is_none());
+		}
+		// the first one says what happened, and the second one is meant
+		assert_eq!(tries, [false, true]);
+	}
 }

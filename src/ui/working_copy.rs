@@ -1004,7 +1004,7 @@ impl WorkingCopy {
 			.map(|row| match is_git {
 				true => row.child(tick_box).child(staged).child(unstaged),
 				// everything is part of the change, so there is nothing to tick and one letter says it all
-				false => row.pl_4().child(div().w(Self::ONE_LETTER).child(staged)),
+				false => row.pl_4().child(div().flex_none().w(Self::ONE_LETTER).child(staged)),
 			})
 			.children(moved_in)
 			.child(Icon::new(icon).small().text_color(match selected {
@@ -1058,7 +1058,7 @@ impl WorkingCopy {
 			.border_color(theme.muted_foreground.opacity(0.6))
 			.rounded(theme.radius)
 			.text_color(theme.muted_foreground)
-			.child(div().w(Self::ONE_LETTER).child(Self::badge("A", theme.muted_foreground, cx)))
+			.child(div().flex_none().w(Self::ONE_LETTER).child(Self::badge("A", theme.muted_foreground, cx)))
 			.child(Icon::new(IconName::File).small())
 			.child(div().truncate().child(FileRow::one_line(label)));
 		div()

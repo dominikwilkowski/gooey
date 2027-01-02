@@ -278,6 +278,8 @@ pub enum BadgeKind {
 	Branch,
 	Remote,
 	Tag,
+	/// the current change of another workspace
+	Workspace,
 }
 
 /// a name that stands at a commit
@@ -340,7 +342,7 @@ impl Badge {
 	pub fn render(&self, cx: &App) -> Div {
 		let theme = cx.theme();
 		let color = match self.kind {
-			BadgeKind::Head | BadgeKind::Branch => theme.blue,
+			BadgeKind::Head | BadgeKind::Branch | BadgeKind::Workspace => theme.blue,
 			BadgeKind::Remote => theme.muted_foreground,
 			BadgeKind::Tag => theme.yellow,
 		};
@@ -448,6 +450,11 @@ impl Badges {
 			add(commit, BadgeKind::Head, OsStr::new("HEAD"));
 		}
 		if let Some(references) = &seen.references {
+			for workspace in references.workspaces.iter().filter(|workspace| !workspace.is_current) {
+				let mut name = workspace.name.clone();
+				name.push("@");
+				add(&workspace.commit, BadgeKind::Workspace, &name);
+			}
 			for branch in &references.branches {
 				let mut name = branch.name.clone();
 				if branch.also_at.is_some() {
@@ -1273,6 +1280,7 @@ impl History {
 				.label(words)
 				.ghost()
 				.xsmall()
+				.text_color(cx.theme().danger)
 				.on_click(cx.listener(move |this, _, _, cx| {
 					this.session.update(cx, |_, cx| cx.emit(ScreenWanted(Topic::Repair(about.clone()))));
 				}))
@@ -1423,7 +1431,7 @@ mod tests {
 			git::Allowed,
 			sandbox::{Random, Sandbox},
 			ui::{describe_area::DescribeArea, signatures::Signatures},
-			vcs::{ChangeId, Commit, Failure, Head, Search, Tool},
+			vcs::{ChangeId, Commit, Failure, Head, References, Search, Tool, Workspace},
 		},
 		gpui::{
 			App, AppContext, Context, Entity, FontWeight, Modifiers, TestAppContext, VisualTestContext, Window, point, px,
@@ -1996,6 +2004,7 @@ mod tests {
 					BadgeKind::Branch => 'B',
 					BadgeKind::Remote => 'R',
 					BadgeKind::Tag => 'T',
+					BadgeKind::Workspace => 'W',
 				};
 				format!("{kind} {}", badge.name)
 			});
@@ -2305,6 +2314,21 @@ mod tests {
 		assert!(has_waiting(&["fetch", "--quiet"]));
 		// git would refuse to compare with a branch that is gone
 		assert!(!has_waiting(&["update-ref", "-d", "refs/remotes/origin/main"]));
+	}
+
+	#[test]
+	fn of_test_other_workspaces_stand_at_their_change_and_this_one_does_not() {
+		let workspace = |name: &str, commit: &str, is_current| Workspace {
+			name: name.into(),
+			folder: None,
+			commit: commit.into(),
+			is_current,
+		};
+		let workspaces = vec![workspace("default", "abc", true), workspace("second", "def", false)];
+		let references = Some(References { workspaces, ..References::default() });
+		let badges = Badges::of(&Seen { references, ..Seen::default() }, Tool::Jj);
+		assert_eq!(badges.drawn("def"), ["W second@"]);
+		assert!(badges.at("abc").is_empty());
 	}
 
 	#[test]

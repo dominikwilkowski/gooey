@@ -116,17 +116,6 @@ impl Screen {
 		cx.subscribe_in(view, window, move |this, view, _: &Closed, window, cx| closed(this, view.entity_id(), window, cx))
 	}
 
-	/// whether it has asked for something that isn't over yet
-	pub fn is_sending(&self, cx: &App) -> bool {
-		match self {
-			Self::Push(view) => view.read(cx).is_sending(),
-			Self::Rewrite(view) => view.read(cx).is_sending(),
-			Self::Resolve(_) | Self::Evolution(_) => false,
-			Self::Repair(view) => view.read(cx).is_solving(),
-			Self::Revset(view) => view.read(cx).is_saving(),
-		}
-	}
-
 	/// what was written in it and has to be in sight now
 	pub fn written(&self, cx: &App) -> Option<Revset> {
 		match self {
@@ -160,6 +149,7 @@ impl Screen {
 			(Self::Resolve(view), Topic::Resolve(wanted)) => {
 				view.update(cx, |view, cx| view.resume(wanted.path.as_ref(), window, cx));
 			}
+			(Self::Revset(view), _) => view.update(cx, |view, cx| view.resume(window, cx)),
 			_ => {}
 		}
 	}
@@ -169,7 +159,9 @@ impl Screen {
 			(Self::Rewrite(view), Topic::Rewrite(way, change)) => view.read(cx).is_for(*way, change, cx),
 			(Self::Resolve(view), Topic::Resolve(wanted)) => view.read(cx).is_about(&wanted.target),
 			(Self::Repair(view), Topic::Repair(about)) => view.read(cx).is_about(about),
+			(Self::Evolution(view), Topic::Evolution(change)) => view.read(cx).is_for(change),
 			// a second click must not take away what was typed
+			(Self::Push(view), Topic::Push(wanted)) => view.read(cx).is_for(wanted.as_ref()),
 			(Self::Revset(view), Topic::Revset { before, .. }) => view.read(cx).before() == before.as_ref(),
 			_ => false,
 		}

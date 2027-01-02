@@ -1129,8 +1129,7 @@ impl MainWindow {
 		let Some(Loaded::Ready(open)) = &mut self.open else {
 			return;
 		};
-		// what is on its way keeps its view
-		if open.screen.as_ref().is_some_and(|(screen, _)| screen.is_sending(cx) || screen.is_for(&topic, cx)) {
+		if open.screen.as_ref().is_some_and(|(screen, _)| screen.is_for(&topic, cx)) {
 			return;
 		}
 		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
@@ -1161,18 +1160,28 @@ impl MainWindow {
 		for open in all.chain(&mut self.kept) {
 			open.left.retain(|(screen, _)| screen.id() != closed);
 		}
+		for open in &mut self.kept {
+			let over = open.screen.take_if(|(screen, _)| screen.id() == closed);
+			open.left.extend(over.filter(|(screen, _)| matches!(screen, Screen::Resolve(_)) && screen.leave(cx)));
+		}
+		// a dialog that is open by now keeps the keyboard
+		let asked = window.focused(cx).filter(|_| window.has_active_dialog(cx));
 		if let Some(Loaded::Ready(open)) = &mut self.open
 			&& let Some((screen, closed_by)) = open.screen.take_if(|(screen, _)| screen.id() == closed)
 		{
 			// the way back from picks that aren't used yet is no end of them
 			if matches!(screen, Screen::Resolve(_)) && screen.leave(cx) {
 				open.left.push((screen, closed_by));
-				return self.bring(self.section, window, cx);
+				self.bring(self.section, window, cx);
+			} else {
+				// what was written there is shown right away
+				match screen.written(cx) {
+					Some(revset) => self.show_revset(&revset, window, cx),
+					None => self.bring(self.section, window, cx),
+				}
 			}
-			// what was written there is shown right away
-			match screen.written(cx) {
-				Some(revset) => self.show_revset(&revset, window, cx),
-				None => self.bring(self.section, window, cx),
+			if let Some(asked) = asked {
+				asked.focus(window, cx);
 			}
 		}
 	}
@@ -1238,10 +1247,15 @@ impl MainWindow {
 		}
 	}
 
+	/// whether the files of the working copy are in sight, and not behind a screen that is there for now
+	fn shows_files(&self) -> bool {
+		self.section == Section::WorkingCopy && self.ready().is_some_and(|open| open.screen.is_none())
+	}
+
 	/// commits what is typed and staged, while both are in sight
 	fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready()
-			&& self.section == Section::WorkingCopy
+			&& self.shows_files()
 		{
 			let working_copy = open.working_copy.clone();
 			working_copy.update(cx, |working_copy, cx| working_copy.commit(window, cx));
@@ -1251,7 +1265,7 @@ impl MainWindow {
 	/// asks before the changes of the picked files are thrown away, while they are the files in sight
 	fn discard_selected(&mut self, _: &DiscardSelected, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready()
-			&& self.section == Section::WorkingCopy
+			&& self.shows_files()
 		{
 			let working_copy = open.working_copy.clone();
 			working_copy.update(cx, |working_copy, cx| working_copy.discard_picked(window, cx));
@@ -1261,7 +1275,7 @@ impl MainWindow {
 	/// picks every file of the working copy, while it is in sight
 	fn pick_all(&mut self, _: &PickAll, window: &mut Window, cx: &mut Context<Self>) {
 		match self.ready() {
-			Some(open) if self.section == Section::WorkingCopy => {
+			Some(open) if self.shows_files() => {
 				let working_copy = open.working_copy.clone();
 				working_copy.update(cx, |working_copy, cx| working_copy.pick_all(window, cx));
 			}
@@ -1474,8 +1488,9 @@ impl MainWindow {
 		});
 		let undo = ToolbarButton { tooltip: undoing.clone(), ..undo.enabled(undoing.is_some()) };
 		let current = self.session().map(Entity::downgrade);
-		let new = ToolbarButton::new("New", IconName::Plus, move |_, window, cx| {
-			if let Some(session) = &current {
+		let new = ToolbarButton::new("New", IconName::Plus, move |click, window, cx| {
+			// each press would begin a change, and the second one of a double click is never meant that way
+			if let Some(session) = current.as_ref().filter(|_| click.click_count() < 2) {
 				Session::begin(session, jj::Action::New(jj::Target::Current), window, cx);
 			}
 		});
@@ -1496,7 +1511,8 @@ impl MainWindow {
 		// the field searches the history or the stashes, and the other views have nothing yet that it could look
 		// through
 		let search = match &self.open {
-			Some(Loaded::Ready(open)) if self.section == Section::History => {
+			// behind a screen nobody would see what it finds
+			Some(Loaded::Ready(open)) if self.section == Section::History && open.screen.is_none() => {
 				let history = open.history.clone();
 				let field = Self::in_the_bar(History::search_field(&history, cx), cx);
 				// the badge must leave room for what is typed
@@ -2197,11 +2213,11 @@ impl Render for MainWindow {
 					.on_action(cx.listener(Self::pull))
 					.on_action(cx.listener(Self::quick_pull))
 					.on_action(cx.listener(Self::quick_push))
-					.on_action(cx.listener(Self::create_worktree))
 					.on_action(cx.listener(Self::publish_tag))
 			})
 			.when(self.ready().is_some(), |window| {
 				window
+					.on_action(cx.listener(Self::create_worktree))
 					.on_action(cx.listener(Self::create_tag))
 					.on_action(cx.listener(Self::add_remote))
 					.on_action(cx.listener(Self::discard_selected))
@@ -6566,6 +6582,7 @@ mod tests {
 			"Add New Remote\u{2026}",
 			"Create New Bookmark\u{2026}",
 			"Create New Tag\u{2026}",
+			"Add New Workspace\u{2026}",
 			"Rebase\u{2026}",
 			"Restore All Files\u{2026}",
 			"Describe\u{2026}",
@@ -6957,9 +6974,8 @@ mod tests {
 		let message = (String::from("Subject"), String::from("Body"));
 		MainWindow::write(&shown.main, &message, shown.cx);
 		for (to, before) in [(Tool::Jj, Tool::Git), (Tool::Git, Tool::Jj)] {
-			shown.main.update_in(shown.cx, |main, window, cx| main.show(Section::Settings, window, cx));
 			assert_eq!(shown.tool(), before);
-			shown.click("use other", Modifiers::none());
+			shown.use_other();
 			shown.click("switch", Modifiers::none());
 			shown.until("the other tool", |shown| {
 				let is_there =
@@ -6973,6 +6989,19 @@ mod tests {
 		assert!(plain.join(".jj").is_dir());
 	}
 
+	impl Shown<'_> {
+		/// asks for the other tool in the settings, once nothing there moves the button anymore
+		fn use_other(&mut self) {
+			self.main.update_in(self.cx, |main, window, cx| main.show(Section::Settings, window, cx));
+			self.until("the page", |shown| {
+				let settings = shown.main.read_with(shown.cx, |main, _| main.ready().map(|open| open.settings.clone()))?;
+				settings.read_with(shown.cx, |settings, _| settings.is_read()).then_some(())
+			});
+			self.settle();
+			self.click("use other", Modifiers::none());
+		}
+	}
+
 	#[test]
 	fn carry_out_test_repository_that_gooey_is_changing_stays_with_git() {
 		let sandbox = Sandbox::new();
@@ -6981,8 +7010,7 @@ mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::new(&sandbox, &folder, &mut app);
 		shown.place("Workspace Stashes");
-		shown.main.update_in(shown.cx, |main, window, cx| main.show(Section::Settings, window, cx));
-		shown.click("use other", Modifiers::none());
+		shown.use_other();
 		shown.place("switch");
 		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("open");
 		// begun while the question was open

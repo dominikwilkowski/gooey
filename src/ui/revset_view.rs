@@ -193,6 +193,7 @@ impl RevsetView {
 		self.session.read(cx).revsets.as_ref()?.find(self.saved.as_ref()?.as_deref()).cloned()
 	}
 
+	#[cfg(test)]
 	pub fn is_saving(&self) -> bool {
 		self.is_saving
 	}
@@ -417,6 +418,7 @@ impl RevsetView {
 		self.is_saving = true;
 		cx.notify();
 		let session = self.session.clone();
+		let look = repository.clone();
 		cx.spawn(async move |this, cx| match write(repository).await {
 			Ok(revsets) => {
 				session.update(cx, |session, cx| session.take_revsets(revsets, cx));
@@ -429,7 +431,15 @@ impl RevsetView {
 			}
 			Err(failure) => {
 				let refused = failure.clone();
+				// what is there by now is what the next try replaces, and where it is gone that one makes it anew
+				let known = match failure {
+					Failure::RevsetChangedSince => look.revsets().await.ok(),
+					_ => None,
+				};
 				let shown = this.update(cx, |this, cx| {
+					if let (Some(known), Some(before)) = (&known, &this.before) {
+						this.before = known.find(before.name.as_deref()).cloned();
+					}
 					(this.is_saving, this.is_looking, this._checking) = (false, false, None);
 					this.said = Some(Err(refused));
 					this.found = Loaded::Loading;
@@ -441,6 +451,14 @@ impl RevsetView {
 			}
 		})
 		.detach();
+	}
+
+	/// goes on writing where i left it
+	pub fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let is_here = [&self.name, &self.text].into_iter().any(|input| input.focus_handle(cx).is_focused(window));
+		if !is_here {
+			self.text.update(cx, |input, cx| input.focus(window, cx));
+		}
 	}
 
 	fn close(&mut self, cx: &mut Context<Self>) {
@@ -582,8 +600,9 @@ impl RevsetView {
 			.children(presets)
 			.child(name)
 			.child(Self::field("Revset:", text))
-			.children(self.said(cx))
 			.child(h_flex().justify_end().gap_2().children(reset).child(cancel).child(save))
+			// it comes and goes while i type, and below the buttons it moves none of them
+			.children(self.said(cx))
 	}
 
 	/// how many changes there are, in words
@@ -658,7 +677,12 @@ impl RevsetView {
 			.rounded_md()
 			.hover(|row| row.bg(Gooey::hovered(cx)))
 			.on_click(cx.listener(move |this, _, window, cx| this.insert(before, behind, window, cx)))
-			.child(div().font_family(theme.mono_font_family.clone()).text_sm().child(name))
+			.child(div().font_family(theme.mono_font_family.clone()).text_sm().child(
+				match behind.is_empty() || name.contains('(') {
+					true => SharedString::from(name),
+					false => format!("{name}()").into(),
+				},
+			))
 			.child(div().text_xs().text_color(theme.muted_foreground).child(about))
 	}
 

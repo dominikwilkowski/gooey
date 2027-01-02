@@ -284,7 +284,7 @@ impl Page {
 			Offer { title: title.into(), text, fix: Fix::Separate, label: label.into(), is_usual: false }
 		});
 		Self {
-			title: String::from("This change is divergent"),
+			title: format!("Change {} is divergent", trouble.what()),
 			heading: None,
 			text: format!(
 				"It exists in {count} versions, because it was changed in {places} places, for example on two computers. \
@@ -363,7 +363,7 @@ impl Page {
 			});
 		}
 		Self {
-			title: String::from("This bookmark has a conflict"),
+			title: format!("Bookmark {name} has a conflict"),
 			heading: None,
 			text: format!("{moved} Nothing is blocked. Only pushing {name} has to wait until this is solved."),
 			cards: cards.collect(),
@@ -757,7 +757,7 @@ mod tests {
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
 		shown.click("Bookmarks main", Modifiers::none());
-		shown.place("This bookmark has a conflict");
+		shown.place("Bookmark main has a conflict");
 		shown.click("leave it", Modifiers::none());
 		shown.until("left alone", |shown| shown.repair_view().is_none().then_some(()));
 		// it is still in conflict, which the list says as well

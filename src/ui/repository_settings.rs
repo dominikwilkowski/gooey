@@ -234,6 +234,12 @@ impl RepositorySettings {
 		Some(Preferences::row("Programs:", programs))
 	}
 
+	/// whether the keys or the remotes are there, which move everything below them
+	#[cfg(test)]
+	pub fn is_read(&self) -> bool {
+		self.reading.as_ref().is_some_and(Task::is_ready)
+	}
+
 	/// what the repository is worked on with, and the way to the other tool
 	/// without a jj there is none, and the app doesn't speak of it
 	fn tool(&self, cx: &Context<Self>) -> Option<Div> {

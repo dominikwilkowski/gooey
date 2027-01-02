@@ -255,7 +255,7 @@ impl Action {
 			Self::RemoveWorkspace(leaving) => {
 				(["Removing workspace", "Removed workspace", "Remove failed:"], leaving.name.to_string_lossy().into_owned())
 			}
-			Self::Repair(trouble, fix) => (["Solving:", "Solved:", "Solving failed:"], trouble.title(*fix)),
+			Self::Repair(trouble, fix) => trouble.described(*fix),
 			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], step.title.clone()),

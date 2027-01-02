@@ -334,6 +334,10 @@ impl RewriteView {
 			}
 			(Way::Split, _) => jj::Action::Split { change, parts: self.picker.picks.parts(), message },
 		};
+		// what i wrote for a change that stays isn't used up, whatever stood in the fields before
+		if self.way == Way::Squash && !self.is_whole() {
+			self.used[1] = None;
+		}
 		self.sending = Some(self.session.update(cx, |session, cx| session.act(action, cx)));
 		cx.notify();
 	}
@@ -454,7 +458,6 @@ impl RewriteView {
 			.flex_none()
 			.p_3()
 			.gap_3()
-			.on_action(cx.listener(|this, _: &Commit, _, cx| this.go(cx)))
 			.children(others)
 			.children(picked)
 			.children(lost)
@@ -476,10 +479,12 @@ impl Render for RewriteView {
 		let heading = Screen::heading(icon, title, change, cx);
 		let left = v_flex().size_full().border_r_1().border_color(cx.theme().border).child(heading);
 		let left = left.child(self.form(cx)).child(self.part_list(cx));
-		h_resizable("rewrite")
+		let halves = h_resizable("rewrite")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(self.part_lines(cx)))
+			.child(resizable_panel().child(self.part_lines(cx)));
+		// also with the keyboard in the list of files
+		div().size_full().on_action(cx.listener(|this, _: &Commit, _, cx| this.go(cx))).child(halves)
 	}
 }
 
@@ -696,5 +701,220 @@ mod tests {
 		assert_eq!(RewriteView::joined("one\n", ""), "one\n");
 		assert_eq!(RewriteView::joined("", "two\n"), "two\n");
 		assert_eq!(RewriteView::joined("", ""), "");
+	}
+
+	// hostile tests of what lies between the screens
+
+	#[test]
+	fn go_test_command_return_in_the_file_list_makes_no_new_change() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_edited();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let current = sandbox.jj_change(&folder, "@");
+		let _view = shown.rewrite("toolbar Squash");
+		shown.click("part edit", Modifiers::none());
+		shown.cx.simulate_keystrokes("cmd-enter");
+		shown.settle();
+		shown.settle();
+		let log =
+			sandbox.jj(&folder, &["log", "--no-graph", "--template=description.first_line() ++ \"|\" ++ empty ++ \"\\n\""]);
+		let log = String::from_utf8_lossy(&log.output).into_owned();
+		let is_open = shown.rewrite_view().is_some();
+		let now = sandbox.jj_change(&folder, "@");
+		assert!(now == current || !is_open, "screen open: {is_open}, a new change began behind it:\n{log}");
+	}
+
+	#[test]
+	fn pick_all_test_keys_in_the_file_list_reach_no_hidden_file() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_edited();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.rewrite("toolbar Squash");
+		shown.click("part edit", Modifiers::none());
+		shown.cx.simulate_keystrokes("cmd-a");
+		let has_focus = view.update_in(shown.cx, |view, window, _| view.picker.focus.is_focused(window));
+		shown.cx.simulate_keystrokes("cmd-shift-backspace");
+		shown.cx.run_until_parked();
+		let asks = shown.asks();
+		assert!(has_focus && !asks, "focus stays: {has_focus}, asks about hidden files: {asks}");
+	}
+
+	/// two files in the change so that one can go
+	fn two_files(sandbox: &Sandbox) -> PathBuf {
+		let folder = sandbox.jj_edited();
+		fs::write(folder.join("other"), "1\n").expect("written");
+		folder
+	}
+
+	#[test]
+	fn finished_test_squash_that_ends_while_another_repository_shows_is_over_when_i_come_back() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.rewrite("toolbar Squash");
+		shown.click("pick edit", Modifiers::none());
+		shown.write(&view, "two with the other", "");
+		let held = shown.holds_up(crate::jj::Action::Describe {
+			target: crate::jj::Target::Change(sandbox.jj_change(&folder, "@--")),
+			was: String::from("one\n"),
+			message: String::from("one\n"),
+		});
+		shown.click("rewrite", Modifiers::none());
+		assert!(view.read_with(shown.cx, |view, _| view.is_sending()));
+		shown.open(&sandbox.root().join("beside"));
+		held.try_send(Ok(())).expect("held");
+		shown.until("squashed", |_| {
+			let found = sandbox.jj(&folder, &["log", "--no-graph", "--revisions=@-", "--template=description"]);
+			(found.output == b"two with the other\n").then_some(())
+		});
+		shown.until("heard", |shown| view.read_with(shown.cx, |view, _| !view.is_sending()).then_some(()));
+		shown.open(&folder);
+		shown.settle();
+		let again = shown.rewrite("toolbar Squash");
+		let typed = shown.typed(&again);
+		assert!(again != view && typed == Sandbox::draft("two with the other", ""), "same: {}, {typed:?}", again == view);
+	}
+
+	#[test]
+	fn finished_test_screen_that_closes_leaves_the_keyboard_in_a_dialog() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let _view = shown.rewrite("toolbar Squash");
+		let held = shown.holds_up(crate::jj::Action::Describe {
+			target: crate::jj::Target::Change(sandbox.jj_change(&folder, "@--")),
+			was: String::from("one\n"),
+			message: String::from("one\n"),
+		});
+		shown.click("rewrite", Modifiers::none());
+		shown.cx.simulate_keystrokes("cmd-b");
+		shown.cx.run_until_parked();
+		assert!(shown.asks());
+		shown.cx.simulate_input("na");
+		let before = shown.cx.update(gpui_component::WindowExt::has_focused_input);
+		assert!(before, "the field of the dialog has the keyboard at first");
+		held.try_send(Ok(())).expect("held");
+		shown.until("closed", |shown| shown.rewrite_view().is_none().then_some(()));
+		shown.cx.run_until_parked();
+		let after = shown.cx.update(gpui_component::WindowExt::has_focused_input);
+		assert!(shown.asks() && after, "the dialog is open and lost the keyboard");
+	}
+
+	#[test]
+	fn finished_test_words_in_the_history_go_along_only_where_they_belong() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_edited();
+		let two = sandbox.jj_id(&folder, "subject(two)");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_keystrokes("cmd-1");
+		shown.settle();
+		let two_row = shown.row_of(&two);
+		shown.click(two_row, Modifiers::none());
+		shown.click("details Describe", Modifiers::none());
+		shown.place("cancel describe");
+		shown.cx.simulate_input("X");
+		shown.cx.run_until_parked();
+		// the current change goes into the one whose words are half written
+		shown.cx.simulate_keystrokes("cmd-2");
+		let view = shown.rewrite("toolbar Squash");
+		let typed = shown.typed(&view);
+		assert!(typed.0.contains('X'), "{typed:?}");
+		shown.click("rewrite", Modifiers::none());
+		shown.until("closed", |shown| shown.rewrite_view().is_none().then_some(()));
+		shown.settle();
+		shown.cx.simulate_keystrokes("cmd-1");
+		shown.settle();
+		let now = sandbox.jj_id(&folder, "@-");
+		let row = shown.row_of(&now);
+		shown.click(row, Modifiers::none());
+		shown.place("details Describe");
+		shown.cx.executor().advance_clock(std::time::Duration::from_secs(1));
+		shown.cx.run_until_parked();
+		assert!(shown.cx.debug_bounds("cancel describe").is_none(), "fields with words that were used are there again");
+	}
+
+	#[test]
+	fn render_test_search_field_is_not_there_beside_a_screen() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_keystrokes("cmd-1");
+		shown.settle();
+		shown.place("search field");
+		shown.rewrite("toolbar Squash");
+		assert!(shown.cx.debug_bounds("search field").is_none());
+	}
+
+	#[test]
+	fn go_test_words_for_the_change_that_stays_outlast_a_squash_of_some_files() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let change = sandbox.jj_change(&folder, "@");
+		shown.cx.simulate_keystrokes("cmd-shift-c");
+		shown.cx.simulate_input("about the rest");
+		shown.cx.run_until_parked();
+		let view = shown.rewrite("toolbar Squash");
+		assert_eq!(shown.typed(&view), Sandbox::draft("two", "about the rest"));
+		// the words come first, and only then the files
+		shown.write(&view, "two with the other", "");
+		shown.click("pick edit", Modifiers::none());
+		shown.click("rewrite", Modifiers::none());
+		shown.until("closed", |shown| shown.rewrite_view().is_none().then_some(()));
+		shown.settle();
+		assert_eq!(sandbox.jj_change(&folder, "@"), change);
+		let area = shown.working_copy();
+		let typed = area.read_with(shown.cx, |view, cx| {
+			let area = view.describe_area(cx).expect("fields");
+			area.read(cx).typed_for_test(cx)
+		});
+		let all = sandbox.jj(&folder, &["log", "--no-graph", "--template=description ++ \"|\""]);
+		assert_eq!(typed, Sandbox::draft("about the rest", ""), "{}", String::from_utf8_lossy(&all.output));
+	}
+
+	#[test]
+	fn new_test_double_click_begins_one_change() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let mut counts = Vec::new();
+		for button in ["toolbar New", "new change"] {
+			let count = |sandbox: &Sandbox| sandbox.jj(&folder, &["log", "--no-graph", "--template=\".\""]).output.len();
+			let before = count(&sandbox);
+			let place = shown.place(button);
+			shown.click_twice(place, Modifiers::none());
+			shown.settle();
+			counts.push(count(&sandbox) - before);
+		}
+		assert_eq!(counts, [1, 1]);
+	}
+
+	#[test]
+	fn close_test_button_of_the_evolution_log_is_in_sight_beside_a_long_description() {
+		let sandbox = Sandbox::new();
+		let folder = two_files(&sandbox);
+		let words = String::leak("words and ".repeat(60));
+		sandbox.jj(&folder, &["describe", "--message", words]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
+		let topic = crate::ui::screen::Topic::Evolution(crate::jj::Target::Current);
+		session.update(shown.cx, |_, cx| cx.emit(crate::ui::screen::ScreenWanted(topic)));
+		shown.place("version 0");
+		let place = shown.place("close evolution");
+		assert!(place.x < gpui::px(680.), "{place:?}");
+		let current = sandbox.jj_change(&folder, "@");
+		shown.cx.simulate_keystrokes("cmd-enter");
+		shown.settle();
+		shown.settle();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current, "a new change behind the evolution log");
 	}
 }

@@ -3,6 +3,7 @@ use {
 		Gooey, SelectNext, SelectPrevious,
 		changeset::Changeset,
 		off::Off,
+		open_menu::OpenMenu,
 		preferences::Preferences,
 		question::Choice,
 		session::{Finished, Loaded, Refreshed, Session},
@@ -61,6 +62,8 @@ impl EventEmitter<Closed> for PushView {}
 /// what goes to a remote and under which bookmark, in place of the other views until it is pushed or called off
 pub struct PushView {
 	session: Entity<Session>,
+	/// what it was opened for
+	wanted: Option<PushWanted>,
 	/// the change that is to get there, and nothing for the latest one of mine
 	change: Option<Target>,
 	/// the state of the repository that the offer is from
@@ -111,7 +114,7 @@ impl PushView {
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) -> Self {
-		let (change, picked) = wanted.map(|wanted| (wanted.change, wanted.picked)).unzip();
+		let (change, picked) = wanted.clone().map(|wanted| (wanted.change, wanted.picked)).unzip();
 		let (bookmark, remote) = picked.flatten().unzip();
 		let name = cx.new(|cx| InputState::new(window, cx));
 		let hearing = [
@@ -125,6 +128,7 @@ impl PushView {
 		let changeset = cx.new(|_| Changeset::new(session.clone()));
 		let mut view = Self {
 			session,
+			wanted,
 			change,
 			operation: None,
 			offer: Loaded::Loading,
@@ -152,6 +156,10 @@ impl PushView {
 		};
 		view.read(window, cx);
 		view
+	}
+
+	pub fn is_for(&self, wanted: Option<&PushWanted>) -> bool {
+		self.wanted.as_ref() == wanted
 	}
 
 	/// the bookmark and the remote that stand in the lists, once they are filled
@@ -387,6 +395,7 @@ impl PushView {
 		}
 	}
 
+	#[cfg(test)]
 	pub fn is_sending(&self) -> bool {
 		self.sending.is_some()
 	}
@@ -610,6 +619,17 @@ impl PushView {
 			}))
 			.child(id.when(!is_picked, |id| id.text_color(theme.muted_foreground)))
 			.child(div().flex_1().truncate().child(change.words()))
+			// jj won't push it
+			.children(change.revision.as_ref().filter(|revision| revision.is_conflicted).map(|_| {
+				let icon = Icon::new(IconName::TriangleAlert).small();
+				let icon = icon.text_color(if is_picked { white() } else { theme.warning });
+				div()
+					.id("conflict")
+					.debug_selector(|| format!("outgoing conflict {place}"))
+					.flex_none()
+					.child(icon)
+					.tooltip(OpenMenu::hint("In conflict"))
+			}))
 	}
 
 	fn list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -789,6 +809,31 @@ mod tests {
 	}
 
 	#[test]
+	fn row_test_change_in_conflict_is_marked_before_jj_refuses_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		let write = |words: &str| fs::write(folder.join("one.txt"), words).expect("the file is written");
+		write("here");
+		sandbox.jj(&folder, &["commit", "--message", "here"]);
+		sandbox.jj(&folder, &["bookmark", "create", "here", "--revision", "@-"]);
+		sandbox.jj(&folder, &["new", "@--"]);
+		write("there");
+		sandbox.jj(&folder, &["commit", "--message", "there"]);
+		sandbox.jj(&folder, &["new", "@-", "here", "--message", "both"]);
+		let both = sandbox.jj_id(&folder, "@");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
+		let wanted = PushWanted { change: Target::Commit(both), picked: None };
+		session.update(shown.cx, |_, cx| cx.emit(ScreenWanted(Topic::Push(Some(wanted)))));
+		let view = shown.looked();
+		assert_eq!(shown.told(&view).1[0], "(empty) both");
+		shown.place("outgoing conflict 0");
+		assert!(shown.cx.debug_bounds("outgoing conflict 1").is_none());
+	}
+
+	#[test]
 	fn offer_test_empty_current_change_offers_its_parent_and_an_edit_makes_it_count() {
 		let sandbox = Sandbox::new();
 		let (folder, _) = sandbox.jj_clone();
@@ -904,5 +949,94 @@ mod tests {
 			assert!(shown.push_view().is_none(), "{way}");
 		}
 		assert_eq!((sandbox.on_remote("main"), sandbox.jj_states(&folder)), (before, states));
+	}
+
+	#[test]
+	fn push_test_command_return_makes_no_new_change_behind_it() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_keystrokes("cmd-shift-c");
+		shown.cx.simulate_input("half a thou");
+		shown.cx.run_until_parked();
+		let current = sandbox.jj_change(&folder, "@");
+		shown.open_push();
+		shown.cx.simulate_keystrokes("cmd-enter");
+		shown.settle();
+		shown.settle();
+		let said = sandbox.jj(&folder, &["log", "--no-graph", "--revisions=@-", "--template=description"]).output;
+		let said = String::from_utf8_lossy(&said).into_owned();
+		let is_open = shown.push_view().is_some();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current, "push open: {is_open}, the change below says {said:?}");
+	}
+
+	#[test]
+	fn is_for_test_second_ask_keeps_what_i_typed() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("clone");
+		sandbox.with_remote("names");
+		sandbox.jj(&folder, &["git", "remote", "add", "origin", "../names.git"]);
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.open_push();
+		view.update_in(shown.cx, |view, window, cx| {
+			assert!(view.bookmark.is_none());
+			view.name.update(cx, |name, cx| {
+				name.set_value("", window, cx);
+				name.focus(window, cx);
+			});
+		});
+		shown.cx.simulate_input("my-name");
+		shown.cx.simulate_keystrokes("cmd-shift-u");
+		let now = shown.looked();
+		let name = now.read_with(shown.cx, |view, cx| view.name.read(cx).value().to_string());
+		assert_eq!(name, "my-name", "same view: {}", now == view);
+	}
+
+	#[test]
+	fn push_test_gives_way_to_another_screen_while_it_is_on_its_way() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.open_push();
+		let held = shown.holds_up(crate::jj::Action::New(Target::Current));
+		shown.click("push bookmark", Modifiers::none());
+		shown.click("toolbar Squash", Modifiers::none());
+		shown.cx.run_until_parked();
+		let is_push = shown.push_view().is_some();
+		held.try_send(Ok(())).expect("held");
+		assert!(!is_push, "a click on Squash does nothing and says nothing");
+	}
+
+	#[test]
+	fn push_test_bookmark_that_is_gone_is_not_silently_another_one() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		sandbox.jj(&folder, &["bookmark", "create", "work", "--revision=@-"]);
+		let before = sandbox.on_remote("main");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("a session");
+		let picked = Some(("work".into(), "origin".into()));
+		let wanted = PushWanted { change: Target::Bookmark("work".into()), picked };
+		session.update(shown.cx, |_, cx| cx.emit(ScreenWanted(Topic::Push(Some(wanted)))));
+		let view = shown.looked();
+		assert_eq!(view.read_with(shown.cx, |view, _| view.bookmark.clone()), Some("work".into()));
+		sandbox.jj(&folder, &["bookmark", "rename", "work", "better"]);
+		shown.settle();
+		shown.settle();
+		let (bookmark, can) = view.read_with(shown.cx, |view, cx| (view.bookmark.clone(), view.can_push(cx)));
+		shown.cx.simulate_keystrokes("enter");
+		shown.settle();
+		let now = sandbox.on_remote("main");
+		assert!(now == before, "stands at {bookmark:?} now, can push: {can}, and return pushed main");
 	}
 }
