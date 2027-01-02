@@ -28,9 +28,10 @@ pub enum Naming {
 		name: Named,
 		target: Target,
 	},
-	/// has a bookmark stand at the current change
+	/// has a bookmark stand at another change
 	Move {
 		name: OsString,
+		to: Target,
 		/// whether that is fine where the change isn't on top of where the bookmark is
 		anyway: bool,
 	},
@@ -126,7 +127,13 @@ impl Naming {
 	pub(super) fn described(&self) -> ([&'static str; 3], String) {
 		match self {
 			Self::Create { name, .. } => (["Creating", "Created", "Create failed:"], name.to_string()),
-			Self::Move { name, .. } => (["Moving", "Moved", "Move failed:"], format!("bookmark {}", name.display())),
+			Self::Move { name, to, .. } => {
+				let to = match to {
+					Target::Latest => String::new(),
+					to => format!(" to {}", to.short()),
+				};
+				(["Moving", "Moved", "Move failed:"], format!("bookmark {}{to}", name.display()))
+			}
 			Self::Rename { from, to } => {
 				let what = format!("bookmark {} to {}", from.display(), to.display());
 				(["Renaming", "Renamed", "Rename failed:"], what)
@@ -204,16 +211,18 @@ impl Repository {
 				let create = self.about_names(&name, command).option("--revision", target.revset());
 				self.run_as_a_step(create.operand(Self::new_name(name.name()))?, String::new(), alone).await
 			}
-			Naming::Move { name, anyway } => {
+			Naming::Move { name, to, anyway } => {
+				self.check_that_it_is_one(&to).await?;
+				let to = to.revset();
 				let name = Named::Bookmark(name);
 				if self.is_nowhere(name.here()).await? {
 					return Err(Failure::NameGone);
 				}
 				// jj itself does no more than warn of it once it is done
-				if !anyway && !self.is_nowhere(format!("{} ~ ::{}", name.here(), Self::CURRENT)).await? {
+				if !anyway && !self.is_nowhere(format!("{} ~ ::{to}", name.here())).await? {
 					return Err(Failure::MovedSince);
 				}
-				let moves = self.about_names(&name, "move").option("--to", Self::CURRENT);
+				let moves = self.about_names(&name, "move").option("--to", to);
 				self.run_as_a_step(moves.operand(Self::exactly(name.name()))?, String::new(), alone).await
 			}
 			Naming::Rename { from, to } => {
@@ -403,7 +412,7 @@ mod tests {
 
 	impl Naming {
 		fn moved(name: &str, anyway: bool) -> Self {
-			Self::Move { name: OsString::from(name), anyway }
+			Self::Move { name: OsString::from(name), to: Target::Latest, anyway }
 		}
 
 		fn pushed(name: Named, remote: &str, deletes: bool) -> Self {

@@ -25,6 +25,7 @@ use {
 		commit_menu::{Chosen, CommitMenu},
 		copied::CopiedLine,
 		dragged::{Dragged, DropPlace, Target},
+		dropping::{Carried, Spot},
 		gh_warning::GhWarning,
 		git_notice::GitNotice,
 		history::{History, RevsetWanted},
@@ -198,8 +199,8 @@ struct SidebarRow {
 	arrives: bool,
 	selected: bool,
 	on_click: Option<OnClick>,
-	/// the branch or tag that can be dragged from here
-	drags: Option<BranchRow>,
+	/// the branch, the bookmark or the tag that can be dragged from here
+	drags: Option<Dragged>,
 	/// what becomes of something that is dropped here
 	takes: Option<DropPlace>,
 }
@@ -207,7 +208,7 @@ struct SidebarRow {
 impl RenderOnce for SidebarRow {
 	fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
 		let theme = cx.theme();
-		let is_lit = self.takes.as_ref().is_some_and(|takes| takes.is_lit(cx));
+		let is_lit = self.takes.as_ref().is_some_and(|takes| takes.outline.is_none() && takes.is_lit(cx));
 		let (quiet, around) = match is_lit {
 			true => (white(), Hsla::from(rgb(Gooey::SELECTED))),
 			false => (theme.muted_foreground, theme.sidebar),
@@ -253,8 +254,8 @@ impl RenderOnce for SidebarRow {
 				row.child(div().flex_none().debug_selector(|| name).child(wheel))
 			})
 			.when_some(self.on_click, |row, on_click| row.on_click(on_click))
-			.when_some(self.drags, |row, branch| {
-				row.on_drag(Dragged::Row(branch), |dragged, place, window, cx| cx.new(|cx| dragged.held_at(place, window, cx)))
+			.when_some(self.drags, |row, dragged| {
+				row.on_drag(dragged, |dragged, place, window, cx| cx.new(|cx| dragged.held_at(place, window, cx)))
 			})
 			.map(|row| match self.takes {
 				Some(takes) => takes.on(row, cx),
@@ -389,7 +390,7 @@ impl MainWindow {
 		// each window has an undo of its own, and the menu names the one of the window in front
 		cx.observe_window_activation(window, |this, window, cx| {
 			this.in_menu = None;
-			DropPlace::set_option(window.modifiers().alt, cx);
+			DropPlace::set_keys(window.modifiers(), cx);
 			// the files, the settings and the folders can have changed while another app was in front
 			if window.is_window_active() {
 				this.look_again(cx);
@@ -1783,7 +1784,7 @@ impl MainWindow {
 			"Remotes" => (None, "Add New Remote\u{2026}", Box::new(AddRemote)),
 			_ => return heading.into_any_element(),
 		};
-		// nothing of jj can be dragged yet
+		// what is dragged in jj goes onto a change, a bookmark or a remote
 		let heading = match target.filter(|_| self.tool(cx) == Tool::Git) {
 			Some(target) => Self::drop_place(target, open, cx).on(heading, cx),
 			None => heading,
@@ -1799,7 +1800,9 @@ impl MainWindow {
 
 	/// a place of the sidebar that something can be dropped on
 	fn drop_place(target: Target, open: &Open, cx: &Context<Self>) -> DropPlace {
-		DropPlace { target, rebase_waits: open.session.read(cx).rebase_waits(), session: open.session.downgrade() }
+		let session = open.session.read(cx);
+		let outline = (session.repository.tool() == Tool::Jj).then_some(Outline::Round);
+		DropPlace { target, outline, rebase_waits: session.rebase_waits(), session: open.session.downgrade() }
 	}
 
 	/// one line of the sidebar, as it is drawn
@@ -1900,6 +1903,23 @@ impl MainWindow {
 			BranchKind::Local(name) => session.is_switching_to(name),
 			_ => false,
 		});
+		let spot = branch.as_ref().filter(|_| !is_git);
+		let spot = spot.and_then(|branch| Spot::of_row(branch, session.references.ready()?));
+		let is_remote = branch.as_ref().is_some_and(|branch| matches!(branch.kind, BranchKind::Server(_)));
+		let (drags, takes) = match (is_git, branch.clone(), spot) {
+			(true, Some(branch), _) => {
+				let drags = !matches!(branch.kind, BranchKind::Server(_) | BranchKind::Commit);
+				// by the time of its turn, what is dropped on the checked-out branch would go into another one
+				let takes = !session.moves_head() || !branch.marks.contains(&Mark::Head);
+				(drags.then(|| Dragged::Row(branch.clone())), takes.then_some(Target::Row(branch)))
+			}
+			(false, _, Some(spot)) => {
+				let session = open.session.downgrade();
+				(Some(Dragged::InJj(Carried { spot: spot.clone(), session })), Some(Target::Spot(spot)))
+			}
+			(false, Some(remote), None) if is_remote => (None, Some(Target::Row(remote))),
+			_ => (None, None),
+		};
 		let sidebar_row = SidebarRow {
 			group: title,
 			index,
@@ -1913,14 +1933,8 @@ impl MainWindow {
 			arrives,
 			selected: (branch.as_ref()).is_some_and(|branch| self.is_picked(&branch.reference, open, cx)),
 			on_click,
-			drags: branch
-				.clone()
-				.filter(|branch| is_git && !matches!(branch.kind, BranchKind::Server(_) | BranchKind::Commit)),
-			// by the time of its turn, what is dropped on the checked-out branch would go into another one
-			takes: branch
-				.clone()
-				.filter(|branch| is_git && (!session.moves_head() || !branch.marks.contains(&Mark::Head)))
-				.map(|branch| Self::drop_place(Target::Row(branch), open, cx)),
+			drags,
+			takes: takes.map(|target| Self::drop_place(target, open, cx)),
 		};
 		match branch.clone() {
 			None => sidebar_row.into_any_element(),
@@ -2132,7 +2146,7 @@ impl Render for MainWindow {
 			// the pointer, also while it rests, and the window hears of it only on the way to what has the focus, which
 			// always leads through here but for a dialog, which covers them
 			.on_modifiers_changed(cx.listener(|_, event: &ModifiersChangedEvent, _, cx| {
-				DropPlace::set_option(event.modifiers.alt, cx);
+				DropPlace::set_keys(event.modifiers, cx);
 				cx.notify();
 			}))
 			// the library cuts the spaces at both ends, too, and those of a line of code belong to it

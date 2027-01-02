@@ -3,6 +3,7 @@ mod beginning;
 mod blame;
 mod browsing;
 mod details;
+mod dropping;
 mod evolution;
 mod files;
 mod history;
@@ -34,6 +35,7 @@ use {
 };
 pub use {
 	action::{Action, Moved, Target},
+	dropping::{Dropped, Landing, Place, Way},
 	evolution::Evolved,
 	files::Restored,
 	naming::{Named, Naming, Remoting},

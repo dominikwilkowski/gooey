@@ -178,7 +178,7 @@ impl CommitMenu {
 				let what = format!("\u{201c}{}\u{201d} and everything on top of it", Self::short(commit));
 				Chosen::Ask(Box::new(Question::rebase_jj(jj::Moved::Source(Self::target(commit)), &what)))
 			}
-			Self::Merge => Chosen::Act(jj::Action::Merge(Self::target(commit)).into()),
+			Self::Merge => Chosen::Act(jj::Action::Merge { onto: Target::Latest, other: Self::target(commit) }.into()),
 			Self::Abandon => Chosen::Act(jj::Action::Abandon(Self::target(commit)).into()),
 			Self::Duplicate => {
 				let is_below = commit.revision.as_ref().is_some_and(|revision| revision.is_below);

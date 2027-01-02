@@ -1,19 +1,21 @@
 use {
 	super::{
 		Gooey,
+		dropping::{Carried, Look, Spot},
 		question::{Field, Question},
+		row_menu::Outline,
 		session::Session,
 		sidebar::{BranchKind, BranchRow, Mark},
 		stashes::DraggedStash,
 	},
 	crate::vcs::Commit,
 	gpui::{
-		App, Context, Div, DragMoveEvent, Global, IntoElement, ParentElement, Pixels, Point, Render, SharedString, Styled,
-		WeakEntity, Window, canvas, div, prelude::*, px, rgb, white,
+		App, Bounds, Context, Div, DragMoveEvent, FontWeight, Global, IntoElement, Modifiers, ParentElement, Pixels, Point,
+		Render, SharedString, Styled, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, white,
 	},
-	gpui_component::{ActiveTheme, Icon, Sizable, h_flex},
+	gpui_component::{ActiveTheme, Icon, Sizable, h_flex, v_flex},
 	gpui_kit_assets::IconName,
-	std::rc::Rc,
+	std::{rc::Rc, time::Duration},
 };
 
 /// something that is on its way from one list to another
@@ -22,9 +24,11 @@ pub enum Dragged {
 	/// a branch or a tag
 	Row(BranchRow),
 	Commit(Commit),
+	/// a change or a bookmark of jj
+	InJj(Carried),
 }
 
-/// a place in the sidebar that something can be dropped on
+/// a place in the sidebar that something can be dropped on, or in jj one in the history too
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
 	WorkingCopy,
@@ -32,6 +36,8 @@ pub enum Target {
 	Branches,
 	Tags,
 	Row(BranchRow),
+	/// a change or a bookmark of jj
+	Spot(Spot),
 }
 
 impl Dragged {
@@ -44,7 +50,7 @@ impl Dragged {
 			(Self::Commit(commit), Target::WorkingCopy) => Some(Question::cherry_pick(&commit.hash)),
 			(Self::Commit(commit), Target::Branches) => Some(Question::create_branch(&commit.hash)),
 			(Self::Commit(commit), Target::Tags) => Some(Question::create_tag(&commit.hash)),
-			(Self::Commit(_), Target::Row(_)) => None,
+			(Self::Commit(_), Target::Row(_)) | (Self::InJj(_), _) | (_, Target::Spot(_)) => None,
 			(Self::Row(row), Target::Row(target)) => {
 				let is_head = target.marks.contains(&Mark::Head);
 				match (&row.kind, &target.kind) {
@@ -82,7 +88,10 @@ impl Dragged {
 	/// what is drawn under the pointer, which took hold of its row at this place
 	pub fn held_at(&self, place: Point<Pixels>, window: &Window, cx: &mut App) -> Held {
 		DropPlace::begin(window, cx);
-		Held { dragged: self.clone(), place }
+		if let Self::InJj(carried) = self {
+			cx.default_global::<Drag>().held = Some(carried.spot.clone());
+		}
+		Held { dragged: self.clone(), place, look: None }
 	}
 }
 
@@ -90,6 +99,8 @@ impl Dragged {
 #[derive(PartialEq)]
 pub struct DropPlace {
 	pub target: Target,
+	/// the line around it while it would take what is dragged, and nothing where all of it turns blue
+	pub outline: Option<Outline>,
 	pub rebase_waits: bool,
 	pub session: WeakEntity<Session>,
 }
@@ -102,12 +113,14 @@ struct Drag {
 	over: Option<Rc<DropPlace>>,
 	/// the place that would take it
 	lit: Option<Rc<DropPlace>>,
-	/// whether option is held, by the last word of it
+	/// the keys that are held, by the last word of them
 	/// while the pointer rests, gpui repeats its last move all the time with the keys that were held back then, and
 	/// the keys that the window knows are those of the last event
-	option: bool,
-	/// whether the last move said that option is held
-	moved_with_option: bool,
+	keys: Modifiers,
+	/// the ones that the last move told of
+	moved_with: Modifiers,
+	/// what is held of jj, whose row turns pale
+	held: Option<Spot>,
 }
 
 impl Global for Drag {}
@@ -115,23 +128,34 @@ impl Global for Drag {}
 impl DropPlace {
 	/// something was just taken hold of, and nothing is left of what was dragged before
 	pub fn begin(window: &Window, cx: &mut App) {
-		let option = window.modifiers().alt;
-		cx.set_global(Drag { option, moved_with_option: option, ..Drag::default() });
+		let keys = window.modifiers();
+		cx.set_global(Drag { keys, moved_with: keys, ..Drag::default() });
 	}
 
-	/// the option key went down or up, or can have while another app was in front
-	pub fn set_option(option: bool, cx: &mut App) {
-		cx.default_global::<Drag>().option = option;
+	/// a key went down or up, or can have while another app was in front
+	pub fn set_keys(keys: Modifiers, cx: &mut App) {
+		cx.default_global::<Drag>().keys = keys;
+	}
+
+	/// the keys that are held right now
+	pub fn keys(cx: &App) -> Modifiers {
+		cx.try_global::<Drag>().map(|drag| drag.keys).unwrap_or_default()
+	}
+
+	/// whether this is what is held
+	pub fn holds(spot: &Spot, cx: &App) -> bool {
+		let drag = cx.try_global::<Drag>().filter(|_| cx.has_active_drag());
+		drag.and_then(|drag| drag.held.as_ref()).is_some_and(|held| held.is(spot))
 	}
 
 	/// gpui leaves out a key that changed back while another app was in front, and then only a move tells of it
 	/// a repeated move has the keys of the one before, so it never says anything new
 	pub fn moved(moved: &DragMoveEvent<Dragged>, _: &mut Window, cx: &mut App) {
-		let option = moved.event.modifiers.alt;
+		let keys = moved.event.modifiers;
 		let drag = cx.default_global::<Drag>();
-		if drag.moved_with_option != option {
-			drag.moved_with_option = option;
-			drag.option = option;
+		if drag.moved_with != keys {
+			drag.moved_with = keys;
+			drag.keys = keys;
 		}
 	}
 
@@ -151,17 +175,20 @@ impl DropPlace {
 	}
 
 	pub fn is_lit(&self, cx: &App) -> bool {
-		let drag = cx.try_global::<Drag>().filter(|_| cx.has_active_drag());
-		drag.is_some_and(|drag| drag.lit.as_deref() == Some(self))
+		cx.has_active_drag() && self.was_lit(cx)
+	}
+
+	/// the same while it is dropped, where nothing is dragged anymore
+	pub fn was_lit(&self, cx: &App) -> bool {
+		cx.try_global::<Drag>().is_some_and(|drag| drag.lit.as_deref() == Some(self))
 	}
 
 	/// the dialog that a drop opens here right now
 	fn question(&self, dragged: &Dragged, cx: &App) -> Option<Question> {
-		let option = cx.try_global::<Drag>().is_some_and(|drag| drag.option);
-		dragged.dropped_on(&self.target, option, self.rebase_waits)
+		dragged.dropped_on(&self.target, Self::keys(cx).alt, self.rebase_waits)
 	}
 
-	/// turns blue while it would take what is dragged, and opens the dialog once it is dropped there
+	/// turns blue while it would take what is dragged, and opens the dialog or does it once it is dropped there
 	pub fn on<Place>(self, place: Place, cx: &App) -> Place
 	where
 		Place: FluentBuilder + InteractiveElement + ParentElement + Styled,
@@ -169,6 +196,7 @@ impl DropPlace {
 		let is_lit = self.is_lit(cx);
 		let this = Rc::new(self);
 		let taking = Rc::clone(&this);
+		let outline = this.outline;
 		let applies = (this.target == Target::WorkingCopy).then(|| this.session.clone());
 		let look = canvas(
 			move |bounds, window, cx| {
@@ -184,8 +212,14 @@ impl DropPlace {
 		);
 		place
 			.child(look.absolute().inset_0())
-			.when(is_lit, |place| place.bg(rgb(Gooey::SELECTED)).text_color(white()))
+			.when(is_lit, |place| match outline {
+				Some(outline) => place.child(outline.line()),
+				None => place.bg(rgb(Gooey::SELECTED)).text_color(white()),
+			})
 			.on_drop(move |dragged: &Dragged, window, cx| {
+				if let Dragged::InJj(carried) = dragged {
+					return carried.drop_on(&taking, window, cx);
+				}
 				if let Some(question) = taking.question(dragged, cx) {
 					Session::ask(&taking.session, question, window, cx);
 				}
@@ -196,24 +230,110 @@ impl DropPlace {
 	}
 }
 
+/// how a list scrolls for as long as something is held at one of its edges
+#[derive(Default)]
+pub struct EdgeScroll {
+	/// how far each step of it goes
+	step: Option<Pixels>,
+	goes_on: bool,
+}
+
+impl EdgeScroll {
+	/// how close to an edge the pointer has to hold something for the list to scroll
+	const EDGE: f32 = 28.;
+	const STEP: f32 = 6.;
+	pub const PAUSE: Duration = Duration::from_millis(16);
+
+	/// how far the list scrolls at a time while something is held at this place
+	pub fn step(pointer: Point<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
+		let edge = px(Self::EDGE);
+		let is_beside = pointer.x < list.left() || pointer.x > list.right();
+		if is_beside {
+			None
+		} else if pointer.y < list.top() + edge {
+			Some(px(Self::STEP))
+		} else if pointer.y > list.bottom() - edge {
+			Some(px(-Self::STEP))
+		} else {
+			None
+		}
+	}
+
+	/// where a list is after such a step, which goes as far as the list does
+	pub fn moved(offset: Point<Pixels>, max_offset: Point<Pixels>, step: Pixels) -> Point<Pixels> {
+		point(offset.x, (offset.y + step).clamp(-max_offset.y, px(0.)))
+	}
+
+	/// goes on with the list of a view until what is held is somewhere else or let go
+	pub fn follow<View: 'static>(
+		view: &mut View,
+		moved: &DragMoveEvent<Dragged>,
+		of: fn(&mut View) -> &mut Self,
+		scroll: fn(&View, Pixels),
+		cx: &mut Context<View>,
+	) {
+		let this = of(view);
+		this.step = Self::step(moved.event.position, moved.bounds);
+		if this.step.is_none() || this.goes_on {
+			return;
+		}
+		this.goes_on = true;
+		cx.spawn(async move |view, cx| {
+			loop {
+				let goes_on = view.update(cx, |view, cx| {
+					let this = of(view);
+					let step = this.step.filter(|_| cx.has_active_drag());
+					this.goes_on = step.is_some();
+					if let Some(step) = step {
+						scroll(view, step);
+						cx.notify();
+					}
+					step.is_some()
+				});
+				// the window can be gone too
+				if !matches!(goes_on, Ok(true)) {
+					return;
+				}
+				cx.background_executor().timer(Self::PAUSE).await;
+			}
+		})
+		.detach();
+	}
+}
+
 /// what is dragged, as it follows the pointer
 pub struct Held {
 	dragged: Dragged,
 	place: Point<Pixels>,
+	pub(super) look: Option<Look>,
 }
 
 impl Held {
 	/// the name of what is dragged, just beside the pointer that took hold of its row at this place
 	/// a row can be as wide as the window, so it stays where it is
 	pub fn beside_pointer(icon: IconName, name: SharedString, place: Point<Pixels>, cx: &App) -> Div {
+		Self::with_hint(icon, name, None, place, cx)
+	}
+
+	/// the same with a second line that says more about it
+	pub fn with_hint(
+		icon: IconName,
+		name: SharedString,
+		hint: Option<SharedString>,
+		place: Point<Pixels>,
+		cx: &App,
+	) -> Div {
 		let theme = cx.theme();
+		let words = div().min_w_0().truncate().when(hint.is_some(), |words| words.font_weight(FontWeight::SEMIBOLD));
 		div().pl(place.x + px(12.)).pt(place.y + px(4.)).child(
-			h_flex()
+			v_flex()
 				.debug_selector(|| format!("held {name}"))
-				.max_w(px(260.))
-				.h(px(24.))
+				.justify_center()
 				.px_2()
-				.gap_1p5()
+				.map(|label| match hint {
+					Some(_) => label.max_w(px(460.)).py_1(),
+					None => label.max_w(px(260.)).h(px(24.)),
+				})
 				.rounded_md()
 				.border_1()
 				.border_color(theme.border)
@@ -221,19 +341,24 @@ impl Held {
 				.text_color(theme.foreground)
 				.text_size(theme.font_size)
 				.shadow_md()
-				.child(Icon::new(icon).small().text_color(theme.muted_foreground))
-				.child(div().min_w_0().truncate().child(name)),
+				.child(
+					h_flex().gap_1p5().child(Icon::new(icon).small().text_color(theme.muted_foreground)).child(words.child(name)),
+				)
+				.children(hint.map(|hint| {
+					let line = div().debug_selector(|| format!("hint {hint}")).truncate().text_xs();
+					line.text_color(theme.muted_foreground).child(hint)
+				})),
 		)
 	}
 }
 
 impl Render for Held {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-		let over = DropPlace::take_over(cx);
-		let over = over.and_then(|over| Some((over.question(&self.dragged, cx)?, over)));
-		let (question, lit) = over.unzip();
-		DropPlace::light(lit, window, cx);
 		let (icon, name) = match &self.dragged {
+			Dragged::InJj(carried) => {
+				let (icon, title, hint) = self.words_in_jj(&carried.clone(), window, cx);
+				return Self::with_hint(icon, title, hint, self.place, cx);
+			}
 			Dragged::Row(row) => match row.kind {
 				BranchKind::Tag(_) => (IconName::Tag, row.name.clone()),
 				_ => (IconName::GitBranch, row.name.clone()),
@@ -244,6 +369,10 @@ impl Render for Held {
 				(IconName::GitCommitHorizontal, name)
 			}
 		};
+		let over = DropPlace::take_over(cx);
+		let over = over.and_then(|over| Some((over.question(&self.dragged, cx)?, over)));
+		let (question, lit) = over.unzip();
+		DropPlace::light(lit, window, cx);
 		// what a drop does here, in the word of the dialog that it opens
 		let name = match question {
 			Some(question) => format!("{}: {name}", question.title),

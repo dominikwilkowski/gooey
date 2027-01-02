@@ -155,8 +155,8 @@ impl NameMenu {
 				act(jj::Action::Edit(target()?))
 			}
 			(Self::Move, BranchKind::Local(name)) => match about.mine?.is_below {
-				true => act(jj::Action::Name(Naming::Move { name: name.clone(), anyway: false })),
-				false => ask(Question::move_bookmark(name)),
+				true => act(jj::Action::Name(Naming::Move { name: name.clone(), to: Target::Latest, anyway: false })),
+				false => ask(Question::move_bookmark(name, Target::Latest, "your current change")),
 			},
 			(Self::Push, _) if about.references.remotes.is_empty() => None,
 			(Self::Push, BranchKind::Local(name)) => {
@@ -176,7 +176,7 @@ impl NameMenu {
 				if about.mine.is_some_and(|mine| mine.is_below) {
 					return None;
 				}
-				act(jj::Action::Merge(target()?))
+				act(jj::Action::Merge { onto: Target::Latest, other: target()? })
 			}
 			(Self::RebaseOnto, _) => {
 				let onto = about.references.shown(&about.row.reference)?;
@@ -404,7 +404,7 @@ mod tests {
 		let chosen = |name: &str| NameMenu::Move.of_row(&BranchRow::listed(name, &references), &references);
 		assert!(matches!(chosen("main"), Some(Chosen::Act(_))));
 		let Some(Chosen::Ask(question)) = chosen("aside") else { panic!("a question") };
-		let moves = Naming::Move { name: OsString::from("aside"), anyway: true };
+		let moves = Naming::Move { name: OsString::from("aside"), to: Target::Latest, anyway: true };
 		assert_eq!(question.chosen(&[], &[]), Some(jj::Action::Name(moves).into()));
 		// a push of it shows what the remote gets and loses before anything goes
 		let push = NameMenu::Push.of_row(&BranchRow::listed("aside", &references), &references);

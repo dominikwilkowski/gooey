@@ -154,6 +154,13 @@ impl PushView {
 		view
 	}
 
+	/// the bookmark and the remote that stand in the lists, once they are filled
+	#[cfg(test)]
+	pub fn listed(&self) -> Option<[OsString; 2]> {
+		self.lists.as_ref()?;
+		Some([self.bookmark.clone()?, self.remote.clone()])
+	}
+
 	/// asks jj what there is to push, where that can be something else than before
 	fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);

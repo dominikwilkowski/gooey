@@ -589,6 +589,18 @@ impl Session {
 		self.queue(action.into(), answered, cx)
 	}
 
+	/// asks for a change that waits for an answer before it begins
+	#[cfg(test)]
+	pub fn act_once_told(
+		&mut self,
+		action: impl Into<vcs::Action>,
+		cx: &mut Context<Self>,
+	) -> Sender<Result<(), Failure>> {
+		let (answer, answered) = channel::bounded(1);
+		self.queue(action.into(), answered, cx);
+		answer
+	}
+
 	/// fetches without a word from every remote that needs no click of mine for it, unless the last such fetch
 	/// still goes on, and says whether there was something to fetch from
 	pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) -> bool {

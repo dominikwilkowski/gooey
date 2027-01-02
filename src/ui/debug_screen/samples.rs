@@ -646,8 +646,11 @@ impl Samples {
 			}),
 			jj::Action::Rebase { .. } => [
 				jj::Action::Rebase { moved: jj::Moved::Source(change()), onto: jj::Target::Bookmark("main".into()) },
+				jj::Action::Rebase { moved: jj::Moved::Immutable(change()), onto: jj::Target::Bookmark("main".into()) },
 			],
-			jj::Action::Merge(_) => [jj::Action::Merge(change())],
+			jj::Action::Merge { .. } => [jj::Target::Latest, jj::Target::Bookmark("main".into())].map(|onto| {
+				jj::Action::Merge { onto, other: change() }
+			}),
 			jj::Action::Abandon(_) => [jj::Action::Abandon(change())],
 			jj::Action::Revert(_) => [jj::Action::Revert(change())],
 			jj::Action::Duplicate { .. } => [
@@ -673,7 +676,8 @@ impl Samples {
 			],
 			jj::Action::Name(_) => [
 				Naming::Create { name: topic(), target: change() },
-				Naming::Move { name: "topic".into(), anyway: false },
+				Naming::Move { name: "topic".into(), to: jj::Target::Latest, anyway: false },
+				Naming::Move { name: "topic".into(), to: change(), anyway: true },
 				Naming::Rename { from: "topic".into(), to: "other".into() },
 				Naming::Delete { name: topic(), remotes: Vec::new() },
 				Naming::Push { name: Named::Tag("v1".into()), remote: "origin".into(), deletes: false },

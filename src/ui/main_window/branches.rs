@@ -11,7 +11,7 @@ use {
 			AddRemote, CreateNewTag, DeleteBranches, Merge, OpenInTerminal, PublishTag, QuickMerge, QuickRebase, Rebase,
 			RenameBranch, ShowInFinder,
 			commit_menu::CommitMenu,
-			dragged::Dragged,
+			dragged::{Dragged, EdgeScroll},
 			history::History,
 			name_menu::NameMenu,
 			question::Question,
@@ -22,10 +22,7 @@ use {
 		},
 		vcs::{Head, References, Tool},
 	},
-	gpui::{
-		App, Bounds, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Modifiers, Pixels, Point, ScrollStrategy,
-		Window, point, px,
-	},
+	gpui::{App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Modifiers, Pixels, ScrollStrategy, Window, px},
 	gpui_component::{VirtualListScrollHandle, WindowExt},
 	std::{
 		collections::BTreeSet,
@@ -33,7 +30,6 @@ use {
 		iter,
 		path::Path,
 		rc::Rc,
-		time::Duration,
 	},
 };
 
@@ -74,19 +70,12 @@ pub(super) struct BranchList {
 	pub scroll: VirtualListScrollHandle,
 	/// the row that the last click was on, by the name of a branch in full or the folder of a worktree
 	pub clicked: Option<OsString>,
-	/// how far each step of the scrolling goes while something is held at an edge of the list
-	step: Option<Pixels>,
-	scrolls: bool,
+	edge: EdgeScroll,
 }
 
 impl BranchList {
-	/// how close to an edge the pointer has to hold something for the list to scroll
-	const EDGE: f32 = 28.;
-	const STEP: f32 = 6.;
-	const PAUSE: Duration = Duration::from_millis(16);
-
 	pub fn new(focus: FocusHandle) -> Self {
-		Self { focus, scroll: VirtualListScrollHandle::new(), clicked: None, step: None, scrolls: false }
+		Self { focus, scroll: VirtualListScrollHandle::new(), clicked: None, edge: EdgeScroll::default() }
 	}
 
 	/// notes a click on a row, and says whether it ends a double click that began there
@@ -122,26 +111,9 @@ impl BranchList {
 		}
 	}
 
-	/// how far the list scrolls at a time while something is held at this place
-	fn step(pointer: Point<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
-		let edge = px(Self::EDGE);
-		let is_beside = pointer.x < list.left() || pointer.x > list.right();
-		if is_beside {
-			None
-		} else if pointer.y < list.top() + edge {
-			Some(px(Self::STEP))
-		} else if pointer.y > list.bottom() - edge {
-			Some(px(-Self::STEP))
-		} else {
-			None
-		}
-	}
-
 	/// moves the list as far as it goes
 	fn scroll_by(&self, step: Pixels) {
-		let offset = self.scroll.offset();
-		let lowest = -self.scroll.max_offset().y;
-		self.scroll.set_offset(point(offset.x, (offset.y + step).clamp(lowest, px(0.))));
+		self.scroll.set_offset(EdgeScroll::moved(self.scroll.offset(), self.scroll.max_offset(), step));
 	}
 }
 
@@ -581,30 +553,7 @@ impl MainWindow {
 
 	/// scrolls the sidebar for as long as something is held at one of its edges
 	pub(super) fn scroll_at_edge(&mut self, moved: &DragMoveEvent<Dragged>, _: &mut Window, cx: &mut Context<Self>) {
-		self.sidebar.step = BranchList::step(moved.event.position, moved.bounds);
-		if self.sidebar.step.is_none() || self.sidebar.scrolls {
-			return;
-		}
-		self.sidebar.scrolls = true;
-		cx.spawn(async move |this, cx| {
-			loop {
-				let goes_on = this.update(cx, |this, cx| {
-					let step = this.sidebar.step.filter(|_| cx.has_active_drag());
-					this.sidebar.scrolls = step.is_some();
-					if let Some(step) = step {
-						this.sidebar.scroll_by(step);
-						cx.notify();
-					}
-					step.is_some()
-				});
-				// the window can be gone too
-				if !matches!(goes_on, Ok(true)) {
-					return;
-				}
-				cx.background_executor().timer(BranchList::PAUSE).await;
-			}
-		})
-		.detach();
+		EdgeScroll::follow(self, moved, |this| &mut this.sidebar.edge, |this, step| this.sidebar.scroll_by(step), cx);
 	}
 }
 
@@ -619,8 +568,9 @@ pub(super) mod tests {
 			settings::SettingsFile,
 			ui::{
 				Commit, CreateNewTag, Gooey, Merge, OpenInTerminal, Push, QuickMerge, QuickPush, QuickRebase, Rebase,
-				dragged::Target,
+				dragged::{EdgeScroll, Target},
 				remote_questions::RemoteTask,
+				screen::Screen,
 				session::{Activity, Loaded, Refreshed, Renamed, Session},
 				sidebar::{BranchKind, BranchRow, Mark},
 				stashes::Stashes,
@@ -635,6 +585,7 @@ pub(super) mod tests {
 			MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, WeakEntity, Window, bounds, point, px, size,
 		},
 		gpui_component::{Root, WindowExt},
+		smol::channel::Sender,
 		std::{
 			cell::Cell,
 			ffi::{OsStr, OsString},
@@ -755,7 +706,7 @@ pub(super) mod tests {
 		}
 
 		/// takes hold of a row and carries it to another place
-		fn carry(&mut self, from: &'static str, to: &'static str, modifiers: Modifiers) {
+		pub fn carry(&mut self, from: &'static str, to: &'static str, modifiers: Modifiers) {
 			let (from, to) = (self.place(from), self.place(to));
 			self.cx.simulate_event(MouseDownEvent {
 				position: from,
@@ -770,10 +721,41 @@ pub(super) mod tests {
 			self.cx.run_until_parked();
 		}
 
-		fn drop(&mut self, to: &'static str, modifiers: Modifiers) {
+		pub fn drop(&mut self, to: &'static str, modifiers: Modifiers) {
 			let position = self.place(to);
 			self.cx.simulate_event(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, modifiers });
 			self.cx.run_until_parked();
+		}
+
+		/// the row of a commit in the history, once the list has it
+		pub fn row_of(&mut self, commit: &str) -> &'static str {
+			let row = self.until("a row", |shown| {
+				shown.main.read_with(shown.cx, |main, cx| main.ready()?.history.read(cx).row_of(commit))
+			});
+			format!("commit {row}").leak()
+		}
+
+		pub fn selected_commit(&self) -> Option<String> {
+			let history = |main: &MainWindow, cx: &App| main.ready()?.history.read(cx).selected().map(String::from);
+			self.main.read_with(self.cx, history)
+		}
+
+		/// the bookmark and the remote of the push screen, once it is there
+		pub fn pushes(&mut self) -> [OsString; 2] {
+			self.until("a push", |shown| {
+				shown.main.read_with(shown.cx, |main, cx| match main.screen()? {
+					Screen::Push(view) => view.read(cx).listed(),
+					_ => None,
+				})
+			})
+		}
+
+		/// asks for a change that waits until it is told to go on
+		pub fn holds_up(&mut self, action: impl Into<vcs::Action>) -> Sender<Result<(), Failure>> {
+			self.main.update(self.cx, |main, cx| {
+				let session = main.ready().expect("open").session.clone();
+				session.update(cx, |session, cx| session.act_once_told(action, cx))
+			})
 		}
 
 		/// has a long list show all of its rows
@@ -1175,7 +1157,7 @@ pub(super) mod tests {
 	fn step_test_scrolls_only_near_an_edge_and_not_beside_the_list() {
 		let list = bounds(point(px(10.), px(100.)), size(px(200.), px(300.)));
 		let step = |x: f32, y: f32| {
-			let step = BranchList::step(point(px(x), px(y)), list);
+			let step = EdgeScroll::step(point(px(x), px(y)), list);
 			step.map(|step| step > px(0.))
 		};
 		assert_eq!(step(50., 250.), None);
@@ -1209,13 +1191,13 @@ pub(super) mod tests {
 			..MouseMoveEvent::default()
 		});
 		for _ in 0..10 {
-			shown.cx.executor().advance_clock(BranchList::PAUSE);
+			shown.cx.executor().advance_clock(EdgeScroll::PAUSE);
 			shown.cx.run_until_parked();
 		}
 		let moved = offset(&shown);
 		assert!(moved <= px(-60.), "{moved}");
 		for _ in 0..1000 {
-			shown.cx.executor().advance_clock(BranchList::PAUSE);
+			shown.cx.executor().advance_clock(EdgeScroll::PAUSE);
 			shown.cx.run_until_parked();
 		}
 		// as far as the last row and no further
@@ -1230,7 +1212,7 @@ pub(super) mod tests {
 		shown.main.update(shown.cx, |main, _| {
 			main.sidebar.scroll.set_offset(point(px(0.), px(-100.)));
 		});
-		shown.cx.executor().advance_clock(BranchList::PAUSE * 10);
+		shown.cx.executor().advance_clock(EdgeScroll::PAUSE * 10);
 		shown.cx.run_until_parked();
 		assert_eq!(offset(&shown), px(-100.));
 	}

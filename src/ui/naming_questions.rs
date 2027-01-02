@@ -26,16 +26,16 @@ impl Question {
 		}
 	}
 
-	/// asks before a bookmark goes where its own changes are not
-	pub fn move_bookmark(name: &OsStr) -> Self {
+	/// asks before a bookmark goes where its own changes are not, which `place` names
+	pub fn move_bookmark(name: &OsStr, to: Target, place: &str) -> Self {
 		Self::plain(
 			"Move Bookmark Backwards or Sideways?",
 			format!(
-				"\u{201c}{}\u{201d} isn't below your current change. Once it's moved, it no longer leads to the changes it's at now. Undo takes it back.",
+				"\u{201c}{}\u{201d} isn't below {place}. Once it's moved, it no longer leads to the changes it's at now. Undo takes it back.",
 				name.display()
 			),
 			"Move Bookmark",
-			jj::Action::Name(Naming::Move { name: name.to_owned(), anyway: true }),
+			jj::Action::Name(Naming::Move { name: name.to_owned(), to, anyway: true }),
 		)
 	}
 

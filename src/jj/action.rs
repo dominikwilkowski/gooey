@@ -49,8 +49,11 @@ pub enum Action {
 		moved: Moved,
 		onto: Target,
 	},
-	/// begins a new change on top of the current one and of another one
-	Merge(Target),
+	/// begins a new change on top of two others
+	Merge {
+		onto: Target,
+		other: Target,
+	},
 	Abandon(Target),
 	/// puts a change that does the opposite right below the current one
 	Revert(Target),
@@ -124,6 +127,8 @@ pub enum Moved {
 	Branch(Target),
 	/// this and everything on top of it
 	Source(Target),
+	/// the same, also where jj calls some of it immutable
+	Immutable(Target),
 }
 
 impl Target {
@@ -151,7 +156,7 @@ impl Target {
 	}
 
 	/// the same, where a name in conflict stands for all of its places and one that is gone for none
-	fn every(&self) -> String {
+	pub(super) fn every(&self) -> String {
 		match self {
 			Self::Current => String::from("@"),
 			Self::Latest => String::from(Repository::CURRENT),
@@ -198,10 +203,16 @@ impl Action {
 			Self::Commit { change, .. } => {
 				(["Committing", "Committed", "Commit failed:"], String::from(Commit::short(change)))
 			}
-			Self::Rebase { moved: Moved::Branch(moved) | Moved::Source(moved), onto } => {
+			Self::Rebase { moved: Moved::Branch(moved) | Moved::Source(moved) | Moved::Immutable(moved), onto } => {
 				(["Rebasing", "Rebased", "Rebase failed:"], format!("{} onto {}", named(moved), named(onto)))
 			}
-			Self::Merge(target) => (["Merging", "Merged", "Merge failed:"], named(target)),
+			Self::Merge { onto, other } => {
+				let what = match onto {
+					Target::Latest => named(other),
+					_ => format!("{} and {}", named(other), named(onto)),
+				};
+				(["Merging", "Merged", "Merge failed:"], what)
+			}
 			Self::Abandon(target) => (["Abandoning", "Abandoned", "Abandon failed:"], named(target)),
 			Self::Revert(target) => (["Reverting", "Reverted", "Revert failed:"], named(target)),
 			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
@@ -309,30 +320,33 @@ impl Repository {
 			}
 			Action::Push(push) => self.push(&push, &alone, stopped).await.map(|()| Done::Pushed),
 			Action::Rebase { moved, onto } => {
-				let (what, moved) = match &moved {
-					Moved::Branch(moved) => ("--branch", moved),
-					Moved::Source(moved) => ("--source", moved),
+				let (what, moved, is_forced) = match &moved {
+					Moved::Branch(moved) => ("--branch", moved, false),
+					Moved::Source(moved) => ("--source", moved, false),
+					Moved::Immutable(moved) => ("--source", moved, true),
 				};
 				self.check_that_it_is_one(moved).await?;
 				self.check_that_it_is_one(&onto).await?;
-				let rebase = Invocation::jj(Effect::Writes, self.folder(), &["rebase"]);
+				let rebase: &[_] = if is_forced { &["rebase", "--ignore-immutable"] } else { &["rebase"] };
+				let rebase = Invocation::jj(Effect::Writes, self.folder(), rebase);
 				let rebase = rebase.option(what, moved.revset()).option("--onto", onto.revset());
 				self.run_as_a_step(rebase, String::new(), &alone).await
 			}
-			Action::Merge(target) => {
-				self.check_that_it_is_one(&target).await?;
-				// one that is below the current change already would be its parent twice
-				if !self.is_nowhere(format!("{} & ::{}", target.revset(), Self::CURRENT)).await? {
+			Action::Merge { onto, other } => {
+				self.check_that_it_is_one(&onto).await?;
+				self.check_that_it_is_one(&other).await?;
+				let (onto, other) = (Self::merged(&onto.revset()), Self::merged(&other.revset()));
+				// one that the other one has already would be its parent twice
+				if !self.is_nowhere(format!("{other} & ::{onto}")).await? {
 					return Ok(Done::NothingChanged);
 				}
 				let new = Invocation::jj(Effect::Writes, self.folder(), &["new"]);
-				// one that stands on top has everything of the current change already
-				if !self.is_nowhere(format!("{} & {}::", target.revset(), Self::CURRENT)).await? {
+				// one that stands on top has everything of it already
+				if !self.is_nowhere(format!("{other} & {onto}::")).await? {
 					let note = String::from(", which was on top already");
-					return self.run_as_a_step(new.operand(target.revset())?, note, &alone).await;
+					return self.run_as_a_step(new.operand(other)?, note, &alone).await;
 				}
-				let merge = new.operand(Self::CURRENT)?.operand(target.revset())?;
-				self.run_as_a_step(merge, String::new(), &alone).await
+				self.run_as_a_step(new.operand(onto)?.operand(other)?, String::new(), &alone).await
 			}
 			Action::Abandon(target) => {
 				self.check_that_it_is_one(&target).await?;
@@ -392,6 +406,11 @@ impl Repository {
 			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
 			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
 		}
+	}
+
+	/// one side of a merge, which is never a current change that is only there for the next edit
+	pub(super) fn merged(side: &str) -> String {
+		format!("coalesce({side} ~ @, {})", Self::CURRENT)
 	}
 
 	/// where a copy comes in so that the files have it at once, and what the card says about it
@@ -751,7 +770,7 @@ mod tests {
 
 	impl Done {
 		/// the way back that a card of it has
-		fn back(self) -> Step {
+		pub fn back(self) -> Step {
 			match self {
 				Done::Made { back, .. } => back,
 				other => panic!("{other:?}"),
@@ -761,7 +780,7 @@ mod tests {
 
 	impl Sandbox {
 		/// what stands below a change
-		fn jj_parents(&self, folder: &Path, revset: &str) -> Vec<String> {
+		pub fn jj_parents(&self, folder: &Path, revset: &str) -> Vec<String> {
 			let log = ["log", "--no-graph", "--template", "parents.map(|parent| parent.commit_id()).join(\" \")"];
 			let log = Invocation::jj(Effect::Reads, folder, &log).option("--revisions", revset);
 			let parents = String::from_utf8(self.run(log).output).expect("text");
@@ -769,7 +788,7 @@ mod tests {
 		}
 
 		/// two lines of work that both begin at a base, where i am on top of the first one
-		fn jj_two_lines(&self, name: &str) -> (PathBuf, [Target; 3]) {
+		pub fn jj_two_lines(&self, name: &str) -> (PathBuf, [Target; 3]) {
 			let folder = self.jj_repository(name);
 			for subject in ["base", "one"] {
 				self.jj_commit(&folder, subject);
@@ -812,15 +831,15 @@ mod tests {
 		let (folder, [one, _, three]) = sandbox.jj_two_lines("merged");
 		let id = |revset: &str| sandbox.jj_id(&folder, revset);
 		// what i have already is not merged once more
-		assert_eq!(sandbox.jj_apply(&folder, Action::Merge(one)), Ok(Done::NothingChanged));
+		assert_eq!(sandbox.jj_apply(&folder, Action::Merge { onto: Target::Latest, other: one }), Ok(Done::NothingChanged));
 		let parents = [id("subject(one)"), id("subject(three)")];
-		sandbox.jj_apply(&folder, Action::Merge(three.clone())).expect("merged").back();
+		sandbox.jj_apply(&folder, Action::Merge { onto: Target::Latest, other: three.clone() }).expect("merged").back();
 		assert_eq!(sandbox.jj_parents(&folder, "@"), parents);
 		assert!(folder.join("one.txt").exists() && folder.join("three.txt").exists());
 		sandbox.jj(&folder, &["new", "subject(one)"]);
 		fs::write(folder.join("edit"), "1").expect("a file");
 		let current = sandbox.jj_change(&folder, "@");
-		sandbox.jj_apply(&folder, Action::Merge(three)).expect("merged").back();
+		sandbox.jj_apply(&folder, Action::Merge { onto: Target::Latest, other: three }).expect("merged").back();
 		assert_eq!(sandbox.jj_parents(&folder, "@"), [id(&current), id("subject(three)")]);
 		assert!(folder.join("edit").exists());
 	}
@@ -844,7 +863,11 @@ mod tests {
 		}
 		// the newest copy is on top of everything else
 		let top = Target::Change(sandbox.jj_change(&folder, "latest(heads(all()))"));
-		let Ok(Done::Made { note, .. }) = sandbox.jj_apply(&folder, Action::Merge(top.clone())) else { panic!("no step") };
+		let Ok(Done::Made { note, .. }) =
+			sandbox.jj_apply(&folder, Action::Merge { onto: Target::Latest, other: top.clone() })
+		else {
+			panic!("no step")
+		};
 		assert_eq!(note, ", which was on top already");
 		assert_eq!(parents("@"), 1);
 		let Target::Change(top) = top else { unreachable!() };

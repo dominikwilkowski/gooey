@@ -5,7 +5,8 @@ use {
 		changeset::Changeset,
 		commit_menu::CommitMenu,
 		describe_area::DescribeWanted,
-		dragged::Dragged,
+		dragged::{Dragged, DropPlace, EdgeScroll, Target},
+		dropping::{Carried, Spot},
 		graph_cell::{GraphCell, Node},
 		open_menu::{DropdownMenu, OpenMenu},
 		row_menu::{Outline, RowMenu},
@@ -17,9 +18,10 @@ use {
 		vcs::{Commit, Failure, Head, Immutable, NamedGraph, NamedRow, References, Repository, Search, Tool, Waiting},
 	},
 	gpui::{
-		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, EventEmitter, FocusHandle, FontWeight, HighlightStyle,
-		Hsla, IntoElement, ParentElement, Pixels, Render, Role, ScrollStrategy, SharedString, Styled, StyledText,
-		Subscription, Task, Text, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, uniform_list, white,
+		App, AppContext, ClipboardItem, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter, FocusHandle, FontWeight,
+		HighlightStyle, Hsla, IntoElement, ParentElement, Pixels, Render, Role, ScrollStrategy, SharedString, Styled,
+		StyledText, Subscription, Task, Text, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb,
+		uniform_list, white,
 	},
 	gpui_base::{ScrollBounce, TextSelection},
 	gpui_component::{
@@ -519,6 +521,7 @@ pub struct History {
 	scroll: UniformListScrollHandle,
 	/// the rows that were drawn last
 	in_sight: Range<usize>,
+	edge: EdgeScroll,
 	split: Entity<ResizableState>,
 	/// the arrow keys only walk the list while it has the focus, so that they still move the cursor in the search field
 	focus: FocusHandle,
@@ -568,6 +571,7 @@ impl History {
 			words,
 			scroll: UniformListScrollHandle::new(),
 			in_sight: 0..0,
+			edge: EdgeScroll::default(),
 			split: cx.new(|_| ResizableState::default()),
 			focus,
 			visible: false,
@@ -697,6 +701,11 @@ impl History {
 			// last, because the read above takes from it whether there are arrows to look for
 			self.seen = None;
 		}
+	}
+
+	#[cfg(test)]
+	pub fn row_of(&self, commit: &str) -> Option<usize> {
+		self.commits.iter().position(|listed| listed.commit.hash == commit)
 	}
 
 	#[cfg(test)]
@@ -1022,14 +1031,22 @@ impl History {
 		let node = Node::of(commit, self.seen.as_ref().and_then(Seen::current));
 		let graph = listed.graph.clone().map(|graph| GraphCell::render(graph, node, tool, cx));
 		let (in_menu, session) = (commit.clone(), self.session.clone());
+		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
+		let spot = Spot::of_commit(commit, references);
+		let is_held = spot.as_ref().is_some_and(|spot| DropPlace::holds(spot, cx));
+		let (dragged, takes) = match spot {
+			None => (Dragged::Commit(commit.clone()), None),
+			Some(spot) => {
+				let session = self.session.downgrade();
+				let (target, outline) = (Target::Spot(spot.clone()), Some(Outline::Square));
+				let takes = DropPlace { target, outline, rebase_waits: false, session: session.clone() };
+				(Dragged::InJj(Carried { spot, session }), Some(takes))
+			}
+		};
 		h_flex()
 			.id(index)
-			// everything that takes a commit does something of git with it
-			.when(tool == Tool::Git, |row| {
-				row.on_drag(Dragged::Commit(commit.clone()), |dragged, place, window, cx| {
-					cx.new(|cx| dragged.held_at(place, window, cx))
-				})
-			})
+			.on_drag(dragged, |dragged, place, window, cx| cx.new(|cx| dragged.held_at(place, window, cx)))
+			.when(is_held, |row| row.opacity(0.35))
 			.debug_selector(|| format!("commit {index}"))
 			.role(Role::ListItem)
 			.aria_label(SharedString::from(commit.words()))
@@ -1057,11 +1074,20 @@ impl History {
 			.child(avatar)
 			// what stands above the name comes from below it, so that the second line stays where it is
 			.child(v_flex().flex_1().min_w_0().pl_1().pt(px(5.)).child(names).child(subject))
+			.map(|row| match takes {
+				Some(takes) => takes.on(row, cx),
+				None => row,
+			})
 			.map(|row| {
 				RowMenu::new(row, in_menu.hash.clone(), Outline::Square, move |menu, _, cx| {
 					CommitMenu::filled(menu, &in_menu, &session, cx)
 				})
 			})
+	}
+
+	fn scroll_by(&self, step: Pixels) {
+		let list = self.scroll.0.borrow().base_handle.clone();
+		list.set_offset(EdgeScroll::moved(list.offset(), list.max_offset(), step));
 	}
 
 	/// what jj says of a change beside its words: that it can't be changed, has a conflict or several versions
@@ -1295,6 +1321,13 @@ impl History {
 					_ => cx.propagate(),
 				}
 			}))
+			// only a change of jj can be dropped in the list itself
+			.when(self.tool(cx) == Tool::Jj, |list| {
+				let scrolls = cx.listener(|this, moved: &DragMoveEvent<Dragged>, _, cx| {
+					EdgeScroll::follow(this, moved, |this| &mut this.edge, Self::scroll_by, cx);
+				});
+				list.on_drag_move(scrolls).on_drag_move(DropPlace::moved)
+			})
 			.relative()
 			.flex_1()
 			.min_h_0()

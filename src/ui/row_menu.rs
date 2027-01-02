@@ -8,7 +8,7 @@ use {
 };
 
 /// where the line runs that shows which row a menu belongs to
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Outline {
 	/// along the edge of a row that is as wide as its list
 	Square,
@@ -21,7 +21,7 @@ pub enum Outline {
 }
 
 impl Outline {
-	fn line(self) -> Div {
+	pub fn line(self) -> Div {
 		let line = div()
 			.debug_selector(|| String::from("menu outline"))
 			.absolute()

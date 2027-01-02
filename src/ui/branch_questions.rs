@@ -72,6 +72,18 @@ impl Question {
 		}
 	}
 
+	/// asks before changes move that others may have, where `reason` says why jj wouldn't do it by itself
+	pub fn rebase_immutable(moved: Target, onto: Target, what: &str, place: &str, reason: &str) -> Self {
+		Self::plain(
+			"Rebase Immutable Changes?",
+			format!(
+				"Moves {what} onto {place}. {reason}. Once you push this, everyone who has the old version ends up with both, and has to move their work over to the new one. Tags stay on the old version. Undo takes it back here."
+			),
+			"Rebase Anyway",
+			jj::Action::Rebase { moved: Moved::Immutable(moved), onto },
+		)
+	}
+
 	/// asks where a copy of a change goes, which is empty right below the current one where that has all of it already
 	pub fn duplicate(target: Target, name: &str, is_below: bool) -> Self {
 		Self {

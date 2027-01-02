@@ -1235,7 +1235,7 @@ impl Question {
 				};
 				Some(jj::Action::Fetch(remotes).into())
 			}
-			vcs::Action::Jj(jj::Action::Rebase { moved, .. }) => {
+			vcs::Action::Jj(jj::Action::Rebase { moved, .. }) if self.asks_for(Field::Bookmark) => {
 				Some(jj::Action::Rebase { moved: moved.clone(), onto: self.destination(texts)? }.into())
 			}
 			vcs::Action::Jj(jj::Action::Duplicate { target, .. }) => {
@@ -1431,7 +1431,10 @@ impl Question {
 	pub(super) fn variant(&self) -> ButtonVariant {
 		let action = match self.action.git() {
 			_ if self.is_final => return ButtonVariant::Danger,
-			None => return ButtonVariant::Primary,
+			None => {
+				let forces = matches!(self.action, vcs::Action::Jj(jj::Action::Rebase { moved: jj::Moved::Immutable(_), .. }));
+				return if forces { ButtonVariant::Danger } else { ButtonVariant::Primary };
+			}
 			Some(action) => action,
 		};
 		match action {
