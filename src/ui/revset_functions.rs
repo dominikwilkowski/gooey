@@ -20,7 +20,7 @@ pub enum Category {
 	State,
 	One,
 	/// what a jj has that this app doesn't know yet comes here too
-	More,
+	Misc,
 }
 
 /// one thing that can be written, which a click puts where the cursor is
@@ -44,7 +44,7 @@ impl Category {
 		Self::Content,
 		Self::State,
 		Self::One,
-		Self::More,
+		Self::Misc,
 	];
 	/// what is there before i open or close any of them
 	pub const OPEN: [Self; 2] = [Self::Common, Self::Combine];
@@ -74,14 +74,14 @@ impl Category {
 			Self::Content => "Descriptions and Files",
 			Self::State => "State of a Change",
 			Self::One => "One Change or a Few",
-			Self::More => "More",
+			Self::Misc => "Misc",
 		}
 	}
 
 	/// the functions of jj that belong here, by their names
 	fn functions(self) -> &'static [&'static str] {
 		match self {
-			Self::Common | Self::Combine | Self::More => &[],
+			Self::Common | Self::Combine | Self::Misc => &[],
 			Self::Around => &[
 				"parents",
 				"children",
@@ -149,7 +149,7 @@ impl Category {
 	/// the functions of a jj that belong here, in the order of this list
 	fn of(self, table: &'static Table) -> Vec<&'static Function> {
 		match self {
-			Self::More => {
+			Self::Misc => {
 				let is_known = |name: &str| Self::ALL.into_iter().any(|category| category.functions().contains(&name));
 				table.functions.iter().filter(|function| !is_known(function.name)).collect()
 			}
@@ -345,11 +345,11 @@ mod tests {
 			let all = table.functions.iter().map(|function| function.name).collect::<BTreeSet<_>>();
 			assert_eq!((sorted.len(), sorted.iter().copied().collect::<BTreeSet<_>>()), (table.functions.len(), all));
 		}
-		// a typo would put one of them under more, where nobody looks for it
-		let more = Category::More.of(Table::for_jj("0.48.0").expect("a table").table);
-		let more = more.iter().map(|function| function.name).collect::<Vec<_>>();
+		// a typo would put one of them under misc, where nobody looks for it
+		let misc = Category::Misc.of(Table::for_jj("0.48.0").expect("a table").table);
+		let misc = misc.iter().map(|function| function.name).collect::<Vec<_>>();
 		let expected = ["bisect", "exactly", "present", "coalesce", "builtin_log", "builtin_immutable_heads"];
-		assert_eq!(more, expected);
+		assert_eq!(misc, expected);
 	}
 
 	#[test]
