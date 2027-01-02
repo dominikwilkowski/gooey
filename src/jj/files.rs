@@ -594,4 +594,21 @@ mod tests {
 		// left behind it would come in with the next save, and the button would never get any further
 		assert!(sandbox.jj_step(&folder).title.starts_with("Commit"));
 	}
+
+	#[test]
+	fn restore_test_undo_of_an_ignored_file_that_was_edited_since_is_no_failure_and_has_its_redo() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("edited");
+		let notes = || fs::read_to_string(folder.join("notes")).expect("still there");
+		fs::write(folder.join("notes"), "1").expect("written");
+		let ignore = Action::Ignore(NewPattern::File(PathBuf::from("notes")), PatternFile::Gitignore);
+		let done = sandbox.jj_apply(&folder, ignore).expect("ignored");
+		fs::write(folder.join("notes"), "2").expect("written");
+		let undone = sandbox.jj_apply(&folder, Action::Undo(done.back()));
+		let Ok(Done::SteppedBack(redo)) = undone else { panic!("{undone:?}") };
+		assert_eq!((notes(), sandbox.jj_file(&folder, "@", "notes")), (String::from("2"), Some(b"2".to_vec())));
+		let redone = sandbox.jj_apply(&folder, Action::Redo(redo));
+		assert!(matches!(redone, Ok(Done::SteppedForward(_))), "{redone:?}");
+		assert_eq!((notes(), sandbox.jj_file(&folder, "@", "notes")), (String::from("2"), None));
+	}
 }

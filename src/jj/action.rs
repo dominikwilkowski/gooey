@@ -612,12 +612,16 @@ impl Repository {
 		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(&step.to)?;
 		let done = self.run_on_files(asked, alone).await;
 		self.let_go(held).await?;
+		let mut is_saved = false;
 		match done {
 			// what it passed over can be what was to be there, as for a file that is tracked again, and a save tells
 			Err(Failure::Warned(outcome)) => {
 				let restored = self.latest_operation().await?;
 				self.save_alone(alone).await?;
-				if self.latest_operation().await? != restored {
+				is_saved = self.latest_operation().await? != restored;
+				// one that it tracks again can have been edited meanwhile, and what stands there counts
+				let own = Vec::from_iter(self.tracked_by_name(&step).await?);
+				if is_saved && self.others_changed(&restored, &own).await? {
 					return Err(Failure::Warned(outcome));
 				}
 			}
@@ -625,11 +629,13 @@ impl Repository {
 		}
 		self.fill_workspaces(back, alone).await;
 		// jj saves once more as it begins, and the way back leads to that, or to where i am if nothing changed
-		Ok(match self.operations("@", 1).await?.pop() {
+		let mut newest = self.operations("@", 1 + usize::from(is_saved)).await?;
+		let seen = newest.first().map_or(step.seen.clone(), |newest| newest.id.clone());
+		Ok(match newest.pop() {
 			// what came and went before that is a part of this step
-			Some(newest) if is_moved => Step { to: step.seen, seen: newest.id, ..step },
-			Some(newest) if newest.id != step.seen => {
-				Step { to: newest.parents.into_iter().next().unwrap_or(step.seen), seen: newest.id, ..step }
+			Some(_) if is_moved => Step { to: step.seen, seen, ..step },
+			Some(restored) if restored.id != step.seen => {
+				Step { to: restored.parents.into_iter().next().unwrap_or(step.seen), seen, ..step }
 			}
 			_ => Step { to: step.seen.clone(), ..step },
 		})
