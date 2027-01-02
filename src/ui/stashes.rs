@@ -403,7 +403,7 @@ impl Render for Stashes {
 		h_resizable("stashes")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(320.)).size_range(px(220.)..px(900.)).child(self.list(cx)))
-			.child(resizable_panel().child(self.details(cx)))
+			.child(resizable_panel().size_range(Gooey::DETAILS).child(self.details(cx)))
 	}
 }
 

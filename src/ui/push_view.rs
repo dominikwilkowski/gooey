@@ -737,8 +737,8 @@ impl Render for PushView {
 		let left = left.child(self.form(cx)).child(title).child(self.list(cx));
 		h_resizable("push")
 			.with_state(&self.split)
-			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(self.changeset.clone()))
+			.child(resizable_panel().size(px(460.)).size_range(Gooey::LIST).child(left))
+			.child(resizable_panel().size_range(Gooey::DETAILS).child(self.changeset.clone()))
 	}
 }
 

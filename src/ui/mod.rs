@@ -116,8 +116,8 @@ use {
 	gh_warning::GhWarning,
 	gpui::{
 		Action, AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityId, Global, Hsla, KeyBinding,
-		Menu, MenuItem, Render, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
-		WindowOptions, actions, http_client::Url, point, px, size,
+		Menu, MenuItem, Pixels, Render, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
+		WindowId, WindowOptions, actions, http_client::Url, point, px, size,
 	},
 	gpui_component::{
 		ActiveTheme, Root, Theme, TitleBar, WindowExt,
@@ -134,6 +134,7 @@ use {
 	std::{
 		collections::HashMap,
 		env,
+		ops::Range,
 		panic::Location,
 		path::{Path, PathBuf},
 		rc::Rc,
@@ -242,6 +243,10 @@ impl Gooey {
 	const FONT_SIZE: f32 = 13.;
 	/// the blue of a selected row on a mac, which gpui has no way to ask the system for
 	pub const SELECTED: u32 = 0x0063e1;
+	/// how wide a list may be that has the details of its rows beside it, and those
+	/// both fit into the smallest window, where the longer one of them gives way first
+	pub const LIST: Range<Pixels> = px(280.)..px(900.);
+	pub const DETAILS: Range<Pixels> = px(300.)..Pixels::MAX;
 	/// the gray behind the white words of a pill, dark enough for them and light enough to show on a dark sidebar, with
 	/// a little of the tint that everything has there
 	pub const PILL: u32 = 0x57566e;

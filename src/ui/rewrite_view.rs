@@ -1,6 +1,6 @@
 use {
 	super::{
-		Commit,
+		Commit, Gooey,
 		changeset::Changeset,
 		describe_area::DescribeArea,
 		draft::{Draft, Typing},
@@ -536,8 +536,8 @@ impl Render for RewriteView {
 		let left = left.child(self.form(cx)).child(self.part_list(cx));
 		let halves = h_resizable("rewrite")
 			.with_state(&self.split)
-			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(self.part_lines(cx)));
+			.child(resizable_panel().size(px(460.)).size_range(Gooey::LIST).child(left))
+			.child(resizable_panel().size_range(Gooey::DETAILS).child(self.part_lines(cx)));
 		// also with the keyboard in the list of files
 		div().size_full().on_action(cx.listener(|this, _: &Commit, _, cx| this.go(cx))).child(halves)
 	}

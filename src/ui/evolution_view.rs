@@ -324,8 +324,8 @@ impl Render for EvolutionView {
 		let right = right.child(div().flex_1().min_h_0().child(self.changeset.clone()));
 		h_resizable("evolution")
 			.with_state(&self.split)
-			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(right))
+			.child(resizable_panel().size(px(460.)).size_range(Gooey::LIST).child(left))
+			.child(resizable_panel().size_range(Gooey::DETAILS).child(right))
 	}
 }
 

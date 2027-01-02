@@ -1,5 +1,6 @@
 use {
 	super::{
+		Gooey,
 		changeset::Changeset,
 		history::When,
 		off::Off,
@@ -625,8 +626,8 @@ impl Render for RepairView {
 			.child(div().flex_1().min_h_0().child(v_flex().size_full().overflow_y_scrollbar().child(content)));
 		h_resizable("repair")
 			.with_state(&self.split)
-			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(self.changeset.clone()))
+			.child(resizable_panel().size(px(460.)).size_range(Gooey::LIST).child(left))
+			.child(resizable_panel().size_range(Gooey::DETAILS).child(self.changeset.clone()))
 	}
 }
 
