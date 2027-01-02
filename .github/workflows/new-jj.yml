@@ -9,6 +9,9 @@ name: New version of jj
 #
 # Started by hand it does the same for any version from 0.35 on.
 #
+# It also checks that the Docs links of the revset screen still lead somewhere,
+# for every version with a table. If one doesn't, the run fails and names it.
+#
 # The job that runs jj can't change anything here. It hands the files over as
 # text, and the job that opens the pull request runs none of them.
 #
@@ -40,6 +43,50 @@ env:
   CRATE: crates/jj-revset-table
 
 jobs:
+  docs:
+    name: Check the docs links
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for what the links lead to
+        # The links are made in Category::docs in src/ui/revset_functions.rs. They
+        # need three headings, and the browser goes to a function by its text. A
+        # jj without a table gets the page of the latest one and its headings.
+        run: |
+          broken=0
+          report() {
+            echo "::error::$1"
+            broken=1
+          }
+          for version in $(find "$CRATE/tables" -name '*.tsv' -printf 'v%f\n' | sed 's/\.tsv$//' | sort -V) latest; do
+            page="https://docs.jj-vcs.dev/$version/revsets/"
+            if ! curl --fail --silent --show-error --location --retry 3 --output page.html "$page"; then
+              report "$page doesn't open"
+              continue
+            fi
+            for part in operators functions built-in-aliases; do
+              grep --quiet --fixed-strings "id=\"$part\"" page.html || report "$page has no #$part"
+            done
+            [ "$version" != latest ] || continue
+            tr -s '[:space:]' ' ' < page.html | sed 's/<[^>]*>//g' > page.txt
+            count=0
+            while IFS= read -r function; do
+              count=$((count + 1))
+              # With the space, so that a longer name with the same end doesn't count.
+              grep --quiet --fixed-strings " $function:" page.txt || report "$page has no $function"
+            done < <(awk -F '\t' '$1 == "function" { print $2 }' "$CRATE/tables/${version#v}.tsv")
+            echo "Looked for $count functions on $page"
+            [ "$count" -gt 0 ] || report "The table for $version has no functions"
+          done
+          exit "$broken"
+
   generate:
     name: Make the table
     if: github.ref == 'refs/heads/main'
