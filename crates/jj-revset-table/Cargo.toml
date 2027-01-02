@@ -5,3 +5,9 @@ edition = "2024"
 rust-version = "1.91"
 description = "The revset functions of Jujutsu (jj), the kinds of names their arguments take, and what fits at the cursor"
 publish = false
+
+# writes the table for a version of jj, as .github/workflows/new-jj.yml does once a week
+# its tests are in the example itself, so that nobody who uses the library compiles any of it
+[[example]]
+name = "generate"
+test = true
