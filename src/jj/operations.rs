@@ -114,6 +114,12 @@ impl Operation {
 		let mut count = 1;
 		loop {
 			let oldest = operations.get(count - 1)?;
+			// jj adds a workspace first and then its change, and one without the other is nothing to go back to
+			if oldest.description.starts_with("create initial working-copy commit in workspace ")
+				&& operations.get(count)?.description.starts_with("add workspace ")
+			{
+				return Some(count + 1);
+			}
 			if !oldest.is_save || oldest.parents.iter().all(|parent| Repository::is_root(parent)) {
 				return Some(count);
 			}

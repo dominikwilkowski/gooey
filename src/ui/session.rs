@@ -69,6 +69,29 @@ impl<Value> Loaded<Value> {
 	}
 }
 
+/// the repository of the one tool that a question before a dialog is for
+pub trait Asked: Sized {
+	const TOOL: Tool;
+
+	fn of(repository: &vcs::Repository) -> Option<Self>;
+}
+
+impl Asked for Repository {
+	const TOOL: Tool = Tool::Git;
+
+	fn of(repository: &vcs::Repository) -> Option<Self> {
+		repository.git().cloned()
+	}
+}
+
+impl Asked for jj::Repository {
+	const TOOL: Tool = Tool::Jj;
+
+	fn of(repository: &vcs::Repository) -> Option<Self> {
+		repository.jj().cloned()
+	}
+}
+
 /// a change that i asked for, for the part of the sidebar that says what goes on
 pub struct Activity {
 	/// the number of the change, by which it is stopped or cleared away
@@ -758,15 +781,15 @@ impl Session {
 			.any(|activity| activity.switches_to.as_deref() == Some(branch) && !matches!(activity.result, Some(Err(_))))
 	}
 
-	/// asks git something for a question and goes on with the answer once it is there
+	/// asks the tool something for a question and goes on with the answer once it is there
 	/// what i asked for goes by its name in the app, and where nobody is left to hear the answer, i am told so
 	#[track_caller]
-	pub fn look<Looking, Found: Send + 'static>(
+	pub fn look<Opened: Asked, Looking, Found: Send + 'static>(
 		this: &WeakEntity<Self>,
 		what: &'static str,
 		window: &mut Window,
 		cx: &mut App,
-		look: impl FnOnce(Repository) -> Looking,
+		look: impl FnOnce(Opened) -> Looking,
 		then: impl FnOnce(Found, &mut Window, &mut App) + 'static,
 	) where
 		Looking: Future<Output = Result<Found, Failure>> + Send + 'static,
@@ -786,12 +809,12 @@ impl Session {
 	/// the same for what goes on however often it is asked for
 	/// the window or the session can be gone once git has answered, and what is lost with them is for the caller to
 	/// tell
-	pub fn looking<Looking, Found: Send + 'static>(
+	pub fn looking<Opened: Asked, Looking, Found: Send + 'static>(
 		this: &WeakEntity<Self>,
 		what: &'static str,
 		window: &mut Window,
 		cx: &mut App,
-		look: impl FnOnce(Repository) -> Looking,
+		look: impl FnOnce(Opened) -> Looking,
 		then: impl FnOnce(Found, &mut Window, &mut App) + 'static,
 	) -> Task<Result<(), Failure>>
 	where
@@ -799,11 +822,11 @@ impl Session {
 	{
 		// the repository can have been closed behind a menu or a dialog, and then nothing is left to act on
 		let asked = this.update(cx, |session, cx| {
-			let git = session.repository.git().cloned();
-			if git.is_none() {
-				session.report_failure(Failure::OnlyIn(Tool::Git), cx);
+			let opened = Opened::of(&session.repository);
+			if opened.is_none() {
+				session.report_failure(Failure::OnlyIn(Opened::TOOL), cx);
 			}
-			git
+			opened
 		});
 		let Ok(Some(repository)) = asked else {
 			return Task::ready(Ok(()));

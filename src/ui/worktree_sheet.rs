@@ -8,8 +8,9 @@ use {
 	},
 	crate::{
 		git::{Action, NewWorktree, Repository, TreeBranch, Worktree},
+		jj::{self, NewWorkspace, Target},
 		repository::Folder,
-		vcs::References,
+		vcs::{self, References},
 	},
 	gpui::{
 		App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
@@ -37,6 +38,8 @@ use {
 /// asks which branch a new worktree has checked out, and in which folder it goes
 pub struct WorktreeSheet {
 	references: References,
+	/// what a workspace of jj can stand on, in the order of the list, and nothing for a worktree of git
+	onto: Option<Vec<Target>>,
 	is_new: bool,
 	/// a branch that is there, where one that is checked out in a worktree is left out, because git has each branch
 	/// checked out only once
@@ -70,10 +73,59 @@ impl WorktreeSheet {
 				return;
 			};
 			let sheet = cx.new(|cx| Self::new(&trees, references, &from, window, cx));
-			Self::open(sheet, window, cx, move |new, window, cx| {
-				Session::begin(&begun, Action::CreateWorktree(new), window, cx)
-			});
+			Self::open(sheet, window, cx, move |new, window, cx| Session::begin(&begun, new, window, cx));
 		});
+	}
+
+	/// the same for a workspace of jj, which starts on top of a change or a bookmark, and of the trunk where none is
+	/// named, as in jj itself
+	pub fn ask_jj(session: &WeakEntity<Session>, onto: Option<(Target, String)>, window: &mut Window, cx: &mut App) {
+		let begun = session.clone();
+		if Session::drops_question(&begun, window, cx) {
+			return;
+		}
+		let known = begun.read_with(cx, |session, _| {
+			Some((session.references.ready().cloned()?, session.repository.folder().to_path_buf()))
+		});
+		let Ok(Some((references, open))) = known else {
+			return;
+		};
+		let sheet = cx.new(|cx| Self::new_jj(references, open, onto, window, cx));
+		Self::open(sheet, window, cx, move |new, window, cx| Session::begin(&begun, new, window, cx));
+	}
+
+	fn new_jj(
+		references: References,
+		open: PathBuf,
+		onto: Option<(Target, String)>,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) -> Self {
+		let mut folders = references.workspaces.iter().filter_map(|workspace| workspace.folder.clone());
+		// the others have a file there that leads to the one that holds the repository
+		let main = folders.find(|folder| folder.join(".jj/repo").is_dir()).unwrap_or(open);
+		let choices = references.single_bookmarks().into_iter().filter_map(|full| {
+			let target = Target::named(&full, &references)?;
+			Some((target, references.shown(&full)?))
+		});
+		let choices = choices.chain([(Target::Current, String::from("@"))]).collect::<Vec<_>>();
+		let listed = |name: &str| choices.iter().find(|(_, shown)| shown == name).cloned();
+		let theirs = || listed(&references.defaults.first()?.to_string_lossy());
+		let trunk = || references.trunk().and_then(listed).or_else(theirs);
+		let (chosen, named) = onto.or_else(trunk).unwrap_or((Target::Current, String::from("@")));
+		let is_listed = choices.iter().any(|(target, _)| *target == chosen);
+		let named = (!is_listed).then_some((chosen.clone(), named));
+		let (targets, shown) = named.into_iter().chain(choices).unzip::<_, _, Vec<_>, Vec<_>>();
+		let place = targets.iter().position(|target| *target == chosen).map(IndexPath::new);
+		let trees = [Worktree { path: main, ..Worktree::default() }];
+		let mut sheet = Self::new(&trees, References::default(), OsStr::new(""), window, cx);
+		sheet.branch = cx.new(|cx| {
+			let is_long = shown.len() > Self::SHORT;
+			let shown = shown.into_iter().map(SharedString::from).collect::<Vec<_>>();
+			SelectState::new(SearchableVec::new(shown), place, window, cx).searchable(is_long)
+		});
+		sheet.onto = Some(targets);
+		sheet
 	}
 
 	fn new(
@@ -118,6 +170,7 @@ impl WorktreeSheet {
 				cx.subscribe(&folder, |_, _, _: &InputEvent, cx| cx.notify()),
 			],
 			references,
+			onto: None,
 			is_new: chosen.is_none(),
 			branch,
 			has_branches,
@@ -183,11 +236,16 @@ impl WorktreeSheet {
 	}
 
 	/// what a yes asks for, and nothing while something is missing
-	fn asked(&self, cx: &App) -> Option<NewWorktree> {
+	fn asked(&self, cx: &App) -> Option<vcs::Action> {
 		let written = Self::written(&self.folder, cx)?;
 		let home = env::home_dir().unwrap_or_default();
 		let folder = Folder::written(Path::new(&written), &home)?;
 		let named = self.named(cx)?;
+		if let Some(onto) = &self.onto {
+			let onto = onto.get(self.branch.read(cx).selected_index(cx)?.row)?.clone();
+			let folder = AsRef::<Path>::as_ref(&folder).to_path_buf();
+			return Some(jj::Action::AddWorkspace(NewWorkspace { name: OsString::from(named), folder, onto }).into());
+		}
 		let branch = match self.is_new {
 			true => {
 				let start = Self::written(&self.start, cx)?;
@@ -201,14 +259,14 @@ impl WorktreeSheet {
 			}
 			false => TreeBranch::Existing(self.references.mine(&named)?.to_os_string()),
 		};
-		Some(NewWorktree { folder: AsRef::<Path>::as_ref(&folder).to_path_buf(), branch })
+		Some(Action::CreateWorktree(NewWorktree { folder: AsRef::<Path>::as_ref(&folder).to_path_buf(), branch }).into())
 	}
 
 	fn open(
 		sheet: Entity<Self>,
 		window: &mut Window,
 		cx: &mut App,
-		yes: impl Fn(NewWorktree, &mut Window, &mut App) + 'static,
+		yes: impl Fn(vcs::Action, &mut Window, &mut App) + 'static,
 	) {
 		// the button depends on what the fields hold
 		window.observe(&sheet, cx, |_, window, _| window.refresh()).detach();
@@ -222,10 +280,22 @@ impl WorktreeSheet {
 			}
 		});
 		let shown = sheet.clone();
+		let (title, add, about) = match sheet.read(cx).onto {
+			None => (
+				"Add New Worktree",
+				"Add Worktree",
+				"A worktree is another folder of this repository, with its own branch checked out.",
+			),
+			Some(_) => (
+				"Add New Workspace",
+				"Add Workspace",
+				"A workspace is another folder of this repository, with its own current change.",
+			),
+		};
 		window.open_alert_dialog(cx, move |alert, _, cx| {
 			let (pressed, returned, chosen) = (answer.clone(), answer.clone(), answer.clone());
 			let confirm = Button::new("ok")
-				.label("Add Worktree")
+				.label(add)
 				.primary()
 				.off(shown.read(cx).asked(cx).is_none())
 				.on_click(move |_, window, cx| pressed(window, cx));
@@ -237,8 +307,8 @@ impl WorktreeSheet {
 				.bg(Gooey::sheet(cx))
 				.centered()
 				.width(px(520.))
-				.title("Add New Worktree")
-				.description("A worktree is another folder of this repository, with its own branch checked out.")
+				.title(title)
+				.description(about)
 				.child(fields)
 				.footer(DialogFooter::new().child(Gooey::cancel()).child(confirm))
 				.on_ok(move |_, window, cx| {
@@ -277,7 +347,13 @@ impl Render for WorktreeSheet {
 			});
 		}));
 		let folder = FolderField::row(Input::new(&self.folder).aria_label("Folder:"), choose);
-		let rows = v_flex().mt_3().gap_3().child(Sheet::row("Check Out:", ways));
+		let rows = v_flex().mt_3().gap_3();
+		if self.onto.is_some() {
+			let onto = Select::new(&self.branch).accessibility_label("Starting Point:");
+			let rows = rows.child(Sheet::field_row("Name:", &self.name)).child(Sheet::row("Starting Point:", onto));
+			return rows.child(Sheet::row("Folder:", folder));
+		}
+		let rows = rows.child(Sheet::row("Check Out:", ways));
 		let rows = match self.is_new {
 			true => rows.child(Sheet::field_row("Name:", &self.name)).child(Sheet::field_row("Starting Point:", &self.start)),
 			false => rows.child(Sheet::row("Branch:", Select::new(&self.branch).accessibility_label("Branch:"))),
@@ -292,7 +368,9 @@ mod tests {
 		super::WorktreeSheet,
 		crate::{
 			git::{Action, NewWorktree, TreeBranch},
+			jj::{self, NewWorkspace, Target},
 			sandbox::Sandbox,
+			vcs,
 		},
 		gpui::{AppContext, Entity, TestAppContext, VisualTestContext},
 		gpui_component::{IndexPath, input::InputState},
@@ -313,7 +391,38 @@ mod tests {
 		}
 
 		fn asks_for(this: &Entity<Self>, cx: &VisualTestContext) -> Option<NewWorktree> {
-			this.read_with(cx, |sheet, cx| sheet.asked(cx))
+			match this.read_with(cx, |sheet, cx| sheet.asked(cx))? {
+				vcs::Action::Git(Action::CreateWorktree(new)) => Some(new),
+				other => panic!("{other:?}"),
+			}
+		}
+	}
+
+	#[test]
+	fn new_jj_test_starts_at_the_trunk_or_where_it_was_asked_and_names_the_folder_after_both() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj(&folder, &["bookmark", "create", "mine"]);
+		let references = sandbox.jj_references(&folder);
+		let mut app = TestAppContext::single();
+		let cx = window(&mut app);
+		let bookmark = |name: &str| Target::Bookmark(OsString::from(name));
+		let change = Target::Change("k".repeat(32));
+		for (onto, expected) in [
+			(None, bookmark("main")),
+			(Some((bookmark("mine"), String::from("mine"))), bookmark("mine")),
+			(Some((change.clone(), String::from("kkkkkkkk"))), change),
+		] {
+			let (references, open) = (references.clone(), folder.clone());
+			let sheet = cx.update(|window, cx| cx.new(|cx| WorktreeSheet::new_jj(references, open, onto, window, cx)));
+			let asked = |cx: &mut VisualTestContext| sheet.read_with(cx, |sheet, cx| sheet.asked(cx));
+			assert_eq!(asked(cx), None);
+			let name = sheet.read_with(cx, |sheet, _| sheet.name.clone());
+			write(&name, "a b/\"c\"", cx);
+			let main = folder.file_name().expect("a name").to_string_lossy();
+			let beside = folder.with_file_name(format!("{main}-a b-\"c\""));
+			let new = NewWorkspace { name: OsString::from("a b/\"c\""), folder: beside, onto: expected };
+			assert_eq!(asked(cx), Some(jj::Action::AddWorkspace(new).into()));
 		}
 	}
 

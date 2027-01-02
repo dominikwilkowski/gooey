@@ -1,6 +1,7 @@
 use {
 	super::{
-		Named, Naming, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen, Step, operations::Operation,
+		Leaving, Named, Naming, NewWorkspace, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen, Step,
+		operations::Operation,
 	},
 	crate::{
 		activities::Stops,
@@ -93,6 +94,9 @@ pub enum Action {
 	Ignore(NewPattern, PatternFile),
 	/// takes a file into the current change that jj leaves out because of its size
 	Track(PathBuf),
+	AddWorkspace(NewWorkspace),
+	/// removes a workspace with its folder, where that holds only what i was told of
+	RemoveWorkspace(Box<Leaving>),
 	/// lets go of every operation before this one, which no undo brings back
 	AbandonOlder(String),
 	/// goes back to the state before a step
@@ -243,6 +247,12 @@ impl Action {
 			}
 			Self::Ignore(new, _) => (["Ignoring", "Ignored", "Ignore failed:"], new.to_string()),
 			Self::Track(file) => (["Tracking", "Tracked", "Track failed:"], file.to_string_lossy().into_owned()),
+			Self::AddWorkspace(new) => {
+				(["Adding workspace", "Added workspace", "Add failed:"], new.name.to_string_lossy().into_owned())
+			}
+			Self::RemoveWorkspace(leaving) => {
+				(["Removing workspace", "Removed workspace", "Remove failed:"], leaving.name.to_string_lossy().into_owned())
+			}
 			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], step.title.clone()),
@@ -271,6 +281,7 @@ impl Action {
 			}
 			Self::Name(Naming::Rename { from, to }) => Consequences { renames: Some((from.clone(), to.clone())), ..usual },
 			Self::Name(Naming::Delete { name, .. }) => Consequences { deletes: Some(name.in_full()), ..usual },
+			Self::AddWorkspace(new) => Consequences { makes_tree: Some(new.folder.clone()), ..usual },
 			_ => usual,
 		}
 	}
@@ -398,6 +409,8 @@ impl Repository {
 				self.save_alone(&alone).await?;
 				Ok(Done::Quietly)
 			}
+			Action::AddWorkspace(new) => self.add_workspace(&new, &alone).await,
+			Action::RemoveWorkspace(agreed) => self.remove_workspace(&agreed, &alone).await,
 			Action::AbandonOlder(oldest) => {
 				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["operation", "abandon"]);
 				self.run_quietly(abandon.operand(format!("..{oldest}-"))?, &alone).await
@@ -568,6 +581,7 @@ impl Repository {
 		if self.latest_operation().await? != step.seen {
 			return Err(Failure::NotTheLastAction);
 		}
+		let (is_moved, back) = self.fit_workspaces(&step, alone).await?;
 		let restore: &[_] = match step.keeps_remotes {
 			true => &["operation", "restore", "--what=repo"],
 			false => &["operation", "restore"],
@@ -584,8 +598,11 @@ impl Repository {
 			}
 			done => done?,
 		}
+		self.fill_workspaces(back, alone).await;
 		// jj saves once more as it begins, and the way back leads to that, or to where i am if nothing changed
 		Ok(match self.operations("@", 1).await?.pop() {
+			// what came and went before that is a part of this step
+			Some(newest) if is_moved => Step { to: step.seen, seen: newest.id, ..step },
 			Some(newest) if newest.id != step.seen => {
 				Step { to: newest.parents.into_iter().next().unwrap_or(step.seen), seen: newest.id, ..step }
 			}

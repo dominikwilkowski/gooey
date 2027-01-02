@@ -15,6 +15,7 @@ use {
 	smol::{fs, future},
 	std::{
 		collections::BTreeMap,
+		ffi::OsString,
 		fmt::{self, Display, Formatter},
 		io::ErrorKind,
 		mem,
@@ -36,6 +37,8 @@ pub enum RelatedKind {
 	/// what a worktree is for git, in a repository of jj
 	Workspace {
 		workspace: Workspace,
+		/// whether it is the one that the repository was made with, which holds the repository itself
+		is_main: bool,
 		is_missing: bool,
 	},
 }
@@ -168,13 +171,17 @@ impl RelatedRow {
 					| SubmoduleState::InConflict { is_cloned: false }
 					| SubmoduleState::CanNotBeRead(Failure::WorkingTreeElsewhere)
 			),
-			RelatedKind::Workspace { workspace, is_missing } => !workspace.is_current && !is_missing,
+			RelatedKind::Workspace { workspace, is_missing, .. } => !workspace.is_current && !is_missing,
 		}
 	}
 
-	/// whether git can remove it, which it can't the worktree that holds the repository or the one that is open
+	/// whether it can be removed, which the one that holds the repository can't and the one that is open neither
 	pub fn can_go(&self) -> bool {
-		matches!(self.kind, RelatedKind::Worktree { is_open: false, is_main: false, .. })
+		match &self.kind {
+			RelatedKind::Worktree { is_open, is_main, .. } => !is_open && !is_main,
+			RelatedKind::Workspace { workspace, is_main, .. } => !workspace.is_current && !is_main,
+			RelatedKind::Submodule(_) => false,
+		}
 	}
 }
 
@@ -213,10 +220,9 @@ impl RelatedMenu {
 	fn groups(row: &RelatedRow) -> &'static [&'static [Self]] {
 		let submodule = match &row.kind {
 			RelatedKind::Submodule(submodule) => submodule,
-			RelatedKind::Worktree { .. } => {
+			RelatedKind::Worktree { .. } | RelatedKind::Workspace { .. } => {
 				return &[&[Self::Open], &[Self::ShowInFinder, Self::OpenInTerminal], &[Self::Remove]];
 			}
-			RelatedKind::Workspace { .. } => return &[&[Self::Open], &[Self::ShowInFinder, Self::OpenInTerminal]],
 		};
 		match submodule.state {
 			SubmoduleState::NotInitialized => {
@@ -391,9 +397,14 @@ impl Related {
 				Some(folder) => fs::metadata(folder).await.is_err_and(|error| error.kind() == ErrorKind::NotFound),
 				None => true,
 			};
+			// the others have a file there that leads to it
+			let is_main = match &workspace.folder {
+				Some(folder) => fs::metadata(folder.join(".jj/repo")).await.is_ok_and(|repository| repository.is_dir()),
+				None => false,
+			};
 			// without a folder its name is what tells its row from the others
 			let folder = workspace.folder.clone().unwrap_or_else(|| PathBuf::from(&workspace.name));
-			rows.push(RelatedRow { folder, kind: RelatedKind::Workspace { workspace, is_missing } });
+			rows.push(RelatedRow { folder, kind: RelatedKind::Workspace { workspace, is_main, is_missing } });
 		}
 		(rows, None)
 	}
@@ -417,6 +428,15 @@ impl Related {
 			(title, rows.cloned().collect::<Vec<_>>())
 		});
 		sections.filter(|(_, rows)| !rows.is_empty())
+	}
+
+	/// the name of the workspace whose row goes by this folder
+	pub fn workspace_in(&self, folder: &Path) -> Option<OsString> {
+		let row = self.rows.iter().find(|row| row.folder == folder)?;
+		match &row.kind {
+			RelatedKind::Workspace { workspace, .. } => Some(workspace.name.clone()),
+			_ => None,
+		}
 	}
 
 	pub fn picked_row(&self) -> Option<&RelatedRow> {
@@ -704,15 +724,15 @@ mod tests {
 			}
 		};
 		let menu = |is_open| match is_open {
-			true => String::from("Open | Reveal in Finder, Open in Terminal"),
-			false => String::from("-Open | Reveal in Finder, Open in Terminal"),
+			true => String::from("Open | Reveal in Finder, Open in Terminal | Remove\u{2026}"),
+			false => String::from("-Open | Reveal in Finder, Open in Terminal | -Remove\u{2026}"),
 		};
 		let current = (String::from("shared"), Some(IconName::Check), menu(false));
 		assert_eq!(read(), slice::from_ref(&current));
 		sandbox.jj(&folder, &["workspace", "add", "--name=second", "../beside"]);
 		assert_eq!(read(), [current.clone(), (String::from("beside"), None, menu(true))]);
 		fs::remove_dir_all(sandbox.root().join("beside")).expect("removed");
-		let gone = String::from("-Open | -Reveal in Finder, -Open in Terminal");
+		let gone = String::from("-Open | -Reveal in Finder, -Open in Terminal | Remove\u{2026}");
 		assert_eq!(read(), [current, (String::from("beside (missing)"), Some(IconName::FolderX), gone)]);
 	}
 }

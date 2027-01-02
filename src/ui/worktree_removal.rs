@@ -2,9 +2,13 @@ use {
 	super::{file_row::FileRow, question::Question},
 	crate::{
 		git::{Action, AtStake, Repository, Worktree},
+		jj::{self, Leaving},
 		vcs::{Commit, FileState, FileStatus},
 	},
-	std::{os::unix::ffi::OsStrExt, path::PathBuf},
+	std::{
+		os::unix::ffi::OsStrExt,
+		path::{Path, PathBuf},
+	},
 };
 
 /// a worktree that goes with everything that is only there
@@ -58,6 +62,48 @@ impl Question {
 			items,
 			headings,
 			..Self::plain("Remove Worktree", text, "Remove Worktree", Action::RemoveWorktree(tree.path.clone(), stake))
+		}
+	}
+
+	/// asks before a workspace is removed, where everything but what is listed is in its change by now
+	pub fn remove_workspace(leaving: Leaving) -> Self {
+		let name = FileRow::one_line(&leaving.name.to_string_lossy());
+		let folder = leaving.folder.as_deref().unwrap_or(Path::new("")).to_string_lossy();
+		let folder = FileRow::one_line(&folder);
+		let change = match &leaving.change.revision {
+			// jj lets go of a change that holds nothing
+			Some(revision) if revision.is_empty && leaving.change.subject.is_empty() => {
+				String::from("There are no edits in its change.")
+			}
+			Some(revision) => {
+				let (id, words) = (revision.change.short(), revision.change.described(&leaving.change.subject));
+				format!("Its change {id} \u{201c}{}\u{201d} stays in the history.", FileRow::one_line(&words))
+			}
+			None => String::new(),
+		};
+		let (mut items, mut headings) = (Vec::new(), Vec::new());
+		let text = if leaving.stake.is_missing {
+			format!(
+				"jj can't find the folder of the workspace \u{201c}{name}\u{201d}. It may have been moved, or its disk isn't connected. Remove the workspace anyway? {change} Edits made there since jj last saved aren't in it."
+			)
+		} else {
+			(items, headings) = Self::at_stake(&leaving.stake);
+			let undo = "Undo brings the workspace back in the same folder.";
+			match items.is_empty() {
+				true => format!(
+					"Remove the workspace \u{201c}{name}\u{201d} and its folder \u{201c}{folder}\u{201d}? {change} {undo}"
+				),
+				false => format!(
+					"If you remove the workspace \u{201c}{name}\u{201d} in \u{201c}{folder}\u{201d}, you lose everything listed below.\n\n{change} {undo} Nothing on the list comes back with it."
+				),
+			}
+		};
+		Self {
+			// no undo brings back what is listed
+			is_final: !items.is_empty(),
+			items,
+			headings,
+			..Self::plain("Remove Workspace", text, "Remove Workspace", jj::Action::RemoveWorkspace(Box::new(leaving)))
 		}
 	}
 

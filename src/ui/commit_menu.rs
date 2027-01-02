@@ -53,6 +53,8 @@ pub enum CommitMenu {
 	CreateTag,
 	/// pushes this and what is below it, while the rest waits
 	Push,
+	/// another folder for the repository, which only jj offers for any change
+	AddWorkspace,
 }
 
 /// what an entry of a menu leads to
@@ -72,6 +74,8 @@ pub enum Chosen {
 	Delete(Vec<OsString>),
 	/// asks for a worktree that has to do with a branch
 	Worktree(OsString),
+	/// a new workspace on top of something, with what its dialog calls that
+	Workspace(Target, String),
 	/// asks about the remote or the remote branch of this name, after a look at what goes with it
 	AboutRemote(RemoteTask, OsString),
 	/// the same as the button of the toolbar or the item in the menu bar
@@ -93,6 +97,7 @@ impl Chosen {
 			Self::PushTo(commit) => Session::ask_to_push_to(session, commit, window, cx),
 			Self::Delete(branches) => Session::delete_branches(session, branches, window, cx),
 			Self::Worktree(branch) => WorktreeSheet::ask(session, branch, window, cx),
+			Self::Workspace(onto, shown) => WorktreeSheet::ask_jj(session, Some((onto, shown)), window, cx),
 			Self::AboutRemote(task, name) => Session::ask_about_remote(session, task, name, window, cx),
 			Self::Same(action) => window.dispatch_action(action, cx),
 		}
@@ -114,7 +119,7 @@ impl CommitMenu {
 		&[Self::Resolve, Self::Describe, Self::Split, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
 		&[Self::Evolution],
-		&[Self::CreateBranch, Self::CreateTag],
+		&[Self::CreateBranch, Self::CreateTag, Self::AddWorkspace],
 		&[Self::Push],
 	];
 
@@ -155,6 +160,7 @@ impl CommitMenu {
 				format!("{}\u{2026}", of_change("Create New Bookmark at"))
 			}
 			Self::CreateTag if commit.revision.is_some() => format!("{}\u{2026}", of_change("Create New Tag at")),
+			Self::AddWorkspace => format!("{}\u{2026}", of_change("Add New Workspace at")),
 			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
 			Self::CreateTag => format!("{}\u{2026}", named("Create New Tag from")),
 			Self::Push => String::from("Push to Here\u{2026}"),
@@ -195,6 +201,7 @@ impl CommitMenu {
 				Chosen::Show(Topic::Push(Some(PushWanted { change: Self::target(commit), picked: None })))
 			}
 			Self::Push => Chosen::PushTo(commit.hash.clone()),
+			Self::AddWorkspace => Chosen::Workspace(Self::target(commit), Self::short(commit)),
 		}
 	}
 
@@ -367,6 +374,7 @@ mod tests {
 				"Evolution Log",
 				"Create New Bookmark at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Create New Tag at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Add New Workspace at \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Push to Here\u{2026}",
 			]
 		);

@@ -384,9 +384,9 @@ impl Gooey {
 			MenuItem::separator(),
 			MenuItem::action("Refresh", Refresh),
 		]);
-		let (push, creates) = match tool {
-			Tool::Git => ("Push HEAD…", "Create New Branch…"),
-			Tool::Jj => ("Push Bookmark…", "Create New Bookmark…"),
+		let (push, creates, adds) = match tool {
+			Tool::Git => ("Push HEAD…", "Create New Branch…", "Add New Worktree…"),
+			Tool::Jj => ("Push Bookmark…", "Create New Bookmark…", "Add New Workspace…"),
 		};
 		[
 			Menu::new("Gooey").items([
@@ -427,7 +427,7 @@ impl Gooey {
 				MenuItem::separator(),
 				MenuItem::action(creates, CreateNewBranch),
 				MenuItem::action("Create New Tag…", CreateNewTag),
-				MenuItem::action("Add New Worktree…", CreateNewWorktree),
+				MenuItem::action(adds, CreateNewWorktree),
 			]),
 			Menu::new(Section::WorkingCopy.label(tool)).items([
 				MenuItem::action("Checkout Revision…", CheckOutRevision),

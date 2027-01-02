@@ -10,7 +10,7 @@ use {
 		ffi::OsString,
 		fmt::{self, Display, Formatter},
 		io::{self, ErrorKind},
-		path::PathBuf,
+		path::{Path, PathBuf},
 	},
 };
 
@@ -349,6 +349,8 @@ pub enum Failure {
 	/// a submodule in the working tree holds something, or another repository stands between its tracked files,
 	/// and that would go with it while no list of files names it
 	HoldsSubmodules,
+	/// jj leaves these files of a workspace out, such as large ones, so they would be lost with it
+	LeavesOut(Vec<PathBuf>),
 	/// another working tree of the repository stands inside the folder of this one and would go with it
 	HoldsWorkingTrees,
 	/// what has stood here since before a working tree was removed, such as files that git could not delete, is
@@ -963,9 +965,9 @@ impl Display for Failure {
 				path.display()
 			),
 			Self::NotANewFolder => formatter.write_str(
-				"A worktree needs a folder that doesn't exist yet, inside one that does. Either something is already there, or the parent folder doesn't exist",
+				"This needs a folder that doesn't exist yet, inside one that does. Either something is already there, or the parent folder doesn't exist",
 			),
-			Self::NoSuchWorkingTree => formatter.write_str("The repository has no worktree in this folder"),
+			Self::NoSuchWorkingTree => formatter.write_str("The repository has no worktree or workspace in this folder"),
 			Self::MainWorkingTree => formatter.write_str(
 				"This is the repository's main worktree. The repository itself is in it, so it can't be removed",
 			),
@@ -975,16 +977,28 @@ impl Display for Failure {
 			Self::HoldsSubmodules => formatter.write_str(
 				"A submodule's folder in this worktree isn't empty, or there's another repository among its tracked files. Every commit and file that's only there would be lost with the worktree, so nothing was removed",
 			),
+			Self::LeavesOut(files) => {
+				let (file, more) = (files.first().map_or(Path::new(""), PathBuf::as_path).display(), files.len().saturating_sub(1));
+				let (files, they) = match more {
+					0 => (format!("\u{201c}{file}\u{201d}"), "it"),
+					1 => (format!("\u{201c}{file}\u{201d} and 1 more file"), "them"),
+					_ => (format!("\u{201c}{file}\u{201d} and {more} more files"), "them"),
+				};
+				write!(
+					formatter,
+					"jj doesn't save {files} in this workspace, so nothing was removed. Open the workspace and track, ignore or move {they} first"
+				)
+			}
 			Self::HoldsWorkingTrees => formatter.write_str(
-				"There's another worktree inside this one. Remove or move that one first",
+				"There's another worktree or workspace inside this one. Remove or move that one first",
 			),
 			Self::LeftInTheWay(folder) => write!(
 				formatter,
-				"\u{201c}{}\u{201d} is still there from before the worktree was removed, maybe because Git couldn't delete all of its files. Move it away, then undo again",
+				"\u{201c}{}\u{201d} is still there from before it was removed, maybe because not all of its files could be deleted. Move it away, then undo again",
 				folder.display()
 			),
 			Self::NotAsAgreed => formatter.write_str(
-				"This worktree isn't what you confirmed anymore, so nothing was removed. Its changes, files that aren't in any commit, commits on no branch, lock, own settings or undo history are different, or its folder is gone. Look again at what you'd lose",
+				"What you confirmed isn't true anymore, so nothing was removed. The changes in there, files that aren't in any commit, commits on no branch, lock, own settings or undo history are different, or the folder is gone. Look again at what you'd lose",
 			),
 			Self::NowhereToPush => formatter.write_str(
 				"What's checked out doesn't track a branch with the same name on a remote, so Gooey doesn't know where to push",

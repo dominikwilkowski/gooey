@@ -723,7 +723,9 @@ impl ActivityLog {
 					true => &whole,
 					false => &masked,
 				};
-				if entry.arguments.length != arguments.len() as u64 {
+				// what jj is told names no folder, so the one that it ran in is a part of the proof
+				let is_elsewhere = invocation.program == Program::Jj && entry.folder != invocation.folder.to_string_lossy();
+				if is_elsewhere || entry.arguments.length != arguments.len() as u64 {
 					continue;
 				}
 				match self.bytes(day, entry.arguments) {

@@ -123,6 +123,14 @@ impl References {
 		Some(self.defaults.first()?.to_str()?.split_once('/')?.1)
 	}
 
+	/// the names in full of the bookmarks of jj that stand for one commit, mine first
+	pub fn single_bookmarks(&self) -> Vec<OsString> {
+		// one in conflict stands at two places
+		let mine = self.branches.iter().filter(|bookmark| bookmark.also_at.is_none());
+		let mine = mine.map(|bookmark| Self::full("refs/heads", &bookmark.name));
+		mine.chain(self.remote_branches.iter().map(|theirs| Self::full("refs/remotes", &theirs.name))).collect()
+	}
+
 	/// the remote that goes by a name as the lists show it
 	pub fn remote(&self, shown: &str) -> Option<&OsStr> {
 		let remotes = self.remotes.iter().map(OsString::as_os_str);

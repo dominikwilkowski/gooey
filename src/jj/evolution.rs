@@ -112,11 +112,6 @@ impl Repository {
 		if self.ask_about(target, "commit_id").await? == was.as_bytes() {
 			return Ok(Done::NothingChanged);
 		}
-		// what an editor saved in between would go with a way back to the beginning
-		let since = self.operations("@", Self::LOOKS_BACK).await?;
-		if since.iter().take_while(|operation| operation.id != before).any(|operation| operation.is_save) {
-			return Ok(Done::GitSays(String::from(Self::SAVED_MEANWHILE)));
-		}
 		let title = format!("Restore a version of {}", target.short());
 		self.steps_since(before, None, title, String::new()).await
 	}

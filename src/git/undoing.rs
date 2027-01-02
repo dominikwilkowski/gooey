@@ -2139,7 +2139,7 @@ impl Repository {
 
 	/// the git directory that every working tree of the repository shares, which a working tree that was added
 	/// names in a file of its own git directory
-	pub(super) async fn shared_directory(&self) -> Result<PathBuf, Failure> {
+	pub(crate) async fn shared_directory(&self) -> Result<PathBuf, Failure> {
 		match smol::fs::read(self.git_directory.join("commondir")).await {
 			Ok(shared) => {
 				let shared = OsStr::from_bytes(shared.trim_ascii_end());

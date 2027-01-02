@@ -16,6 +16,7 @@ mod reading;
 mod resolving;
 mod revsets;
 mod rewriting;
+mod workspaces;
 
 use {
 	crate::{
@@ -46,6 +47,7 @@ pub use {
 	resolving::{Above, Choices, Conflicts, InConflict, Label, Opened, Resolution, Solved},
 	revsets::{Revset, Revsets},
 	rewriting::{Rewriting, Seen},
+	workspaces::{Leaving, NewWorkspace},
 };
 
 /// one repository of jj on disk and everything the app asks jj about it

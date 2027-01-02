@@ -1781,6 +1781,7 @@ impl MainWindow {
 			"Bookmarks" => (None, "Create New Bookmark\u{2026}", Box::new(CreateNewBranch)),
 			"Tags" => (Some(Target::Tags), "Create New Tag\u{2026}", Box::new(CreateNewTag)),
 			Related::WORKTREES => (None, "Add New Worktree\u{2026}", Box::new(CreateNewWorktree)),
+			Related::WORKSPACES => (None, "Add New Workspace\u{2026}", Box::new(CreateNewWorktree)),
 			"Remotes" => (None, "Add New Remote\u{2026}", Box::new(AddRemote)),
 			_ => return heading.into_any_element(),
 		};

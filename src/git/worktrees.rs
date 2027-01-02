@@ -601,6 +601,46 @@ impl Repository {
 		Ok((stake, journal))
 	}
 
+	/// what stands in the folder of a workspace of jj that nothing of jj has: the files that git ignores and the
+	/// repositories inside it, and apart from that the files that git doesn't know either and the ones that it lists
+	pub(crate) async fn beside_jj(&self) -> Result<(AtStake, Vec<PathBuf>, Vec<PathBuf>), Failure> {
+		let index = Invocation::git(Effect::Reads, &self.folder, &IndexPath::LIST);
+		let index = Self::read(&self.runner, index, Warnings::SpoilTheAnswer).await?;
+		let index = IndexPath::parse(&index).ok_or(Failure::Unreadable(Unreadable::Index))?;
+		if self.holds_submodules(&index)? {
+			return Err(Failure::HoldsSubmodules);
+		}
+		let mut ignored = self.listed_names(Invocation::git(Effect::Reads, &self.folder, &Worktree::IGNORED)).await?;
+		// the folder that jj keeps its own things in ignores itself
+		ignored.retain(|name| !name.starts_with(".jj"));
+		let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
+		let untracked = self.listed_names(Invocation::git(Effect::Reads, &self.folder, &untracked)).await?;
+		let (top, below) = (self.folder.clone(), ignored.clone());
+		let mut repositories = smol::unblock(move || Self::repositories_in(&top, below)).await?;
+		let mut loose = Vec::new();
+		for file in untracked {
+			// git goes into one of jj without a folder for git, and jj into neither
+			let mut around = file.ancestors().filter(|folder| !folder.as_os_str().is_empty()).collect::<Vec<_>>();
+			around.reverse();
+			match around.into_iter().find(|folder| Self::is_repository(&self.folder.join(folder))) {
+				Some(repository) => repositories.push(repository.join("")),
+				None => loose.push(file),
+			}
+		}
+		repositories.sort();
+		repositories.dedup();
+		let listed = index.iter().map(|path| Self::path(&path.path));
+		let listed = listed.filter(|file| {
+			let on_disk = self.folder.join(file).symlink_metadata();
+			on_disk.is_ok_and(|file| !file.is_dir())
+		});
+		Ok((AtStake { ignored, repositories, ..AtStake::default() }, loose, listed.collect()))
+	}
+
+	fn is_repository(folder: &Path) -> bool {
+		[".git", ".jj"].iter().any(|own| folder.join(own).symlink_metadata().is_ok())
+	}
+
 	/// the folders among some and below them that hold a repository of their own, where one inside another goes with it
 	/// no link is followed, so this ends, and what goes away meanwhile is nothing to lose
 	fn repositories_in(top: &Path, mut unsearched: Vec<PathBuf>) -> Result<Vec<PathBuf>, Failure> {
@@ -611,7 +651,7 @@ impl Repository {
 		});
 		while let Some(folder) = unsearched.pop() {
 			let on_disk = top.join(&folder);
-			if on_disk.join(".git").symlink_metadata().is_ok() {
+			if Self::is_repository(&on_disk) {
 				// with a slash at the end, as git names such a folder
 				repositories.push(folder.join(""));
 				continue;
@@ -729,7 +769,7 @@ impl Repository {
 	/// a working tree of this repository as a repository of its own, for which the programs count as allowed
 	/// that were allowed here, beside those that were allowed for its own folder
 	/// git is run in its folder, so its own settings are asked about first
-	pub(super) async fn linked(&self, folder: &Path) -> Result<Self, Failure> {
+	pub(crate) async fn linked(&self, folder: &Path) -> Result<Self, Failure> {
 		// a folder without this file is no working tree, whatever stands there by now
 		if fs::symlink_metadata(folder.join(".git")).await.is_err() {
 			return Err(Failure::NoSuchWorkingTree);
@@ -742,7 +782,7 @@ impl Repository {
 
 	/// the folder of a new working tree under its real name, which must not be there yet, inside a folder
 	/// that is
-	async fn new_folder(folder: &Path) -> Result<PathBuf, Failure> {
+	pub(crate) async fn new_folder(folder: &Path) -> Result<PathBuf, Failure> {
 		let (true, Some(around), Some(name)) = (folder.is_absolute(), folder.parent(), folder.file_name()) else {
 			return Err(Failure::NotANewFolder);
 		};

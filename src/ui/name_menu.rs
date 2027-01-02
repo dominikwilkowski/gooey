@@ -34,6 +34,7 @@ pub enum NameMenu {
 	Delete,
 	CreateBookmark,
 	CreateTag,
+	AddWorkspace,
 	Fetch,
 	EditUrls,
 }
@@ -99,14 +100,14 @@ impl NameMenu {
 				&[Self::Push, Self::Tracking],
 				&[Self::Merge, Self::RebaseOnto],
 				&[Self::Rename, Self::Delete],
-				&[Self::CreateBookmark, Self::CreateTag],
+				&[Self::CreateBookmark, Self::CreateTag, Self::AddWorkspace],
 			],
 			BranchKind::Remote => &[
 				&[Self::New],
 				&[Self::Track],
 				&[Self::Merge, Self::RebaseOnto],
 				&[Self::Delete],
-				&[Self::CreateBookmark, Self::CreateTag],
+				&[Self::CreateBookmark, Self::CreateTag, Self::AddWorkspace],
 			],
 			BranchKind::Tag(_) => &[&[Self::New], &[Self::Push], &[Self::Delete], &[Self::CreateBookmark]],
 			BranchKind::Server(_) => &[&[Self::Fetch], &[Self::EditUrls], &[Self::Rename, Self::Delete]],
@@ -137,6 +138,7 @@ impl NameMenu {
 			},
 			Self::CreateBookmark => asks("Create New Bookmark at"),
 			Self::CreateTag => asks("Create New Tag at"),
+			Self::AddWorkspace => asks("Add New Workspace at"),
 			Self::Fetch => named("Fetch"),
 			Self::EditUrls => String::from("Edit Remote URLs\u{2026}"),
 		}
@@ -201,6 +203,7 @@ impl NameMenu {
 			(Self::Delete, BranchKind::Server(remote)) => ask(Question::remove_remote_jj(remote)),
 			(Self::CreateBookmark, _) => ask(Question::create_name(Named::Bookmark(OsString::new()), target()?, &place())),
 			(Self::CreateTag, _) => ask(Question::create_name(Named::Tag(OsString::new()), target()?, &place())),
+			(Self::AddWorkspace, _) => Some(Chosen::Workspace(target()?, about.references.shown(&about.row.reference)?)),
 			(Self::Fetch, BranchKind::Server(remote)) => act(jj::Action::Fetch(vec![remote.clone()])),
 			(Self::EditUrls, BranchKind::Server(remote)) => Some(Chosen::AboutRemote(RemoteTask::Edit, remote.clone())),
 			_ => None,
@@ -340,6 +343,7 @@ mod tests {
 				"|",
 				"Create New Bookmark at \u{201c}topic\u{201d}\u{2026}",
 				"Create New Tag at \u{201c}topic\u{201d}\u{2026}",
+				"Add New Workspace at \u{201c}topic\u{201d}\u{2026}",
 			]
 		);
 		assert!(menu("theirs").contains(&String::from("Edit \u{201c}theirs\u{201d}")));
@@ -357,6 +361,7 @@ mod tests {
 				"|",
 				"Create New Bookmark at \u{201c}origin/topic\u{201d}\u{2026}",
 				"Create New Tag at \u{201c}origin/topic\u{201d}\u{2026}",
+				"Add New Workspace at \u{201c}origin/topic\u{201d}\u{2026}",
 			]
 		);
 		// another one of that name is here, which jj would take for the same one

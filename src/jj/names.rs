@@ -210,7 +210,7 @@ impl Repository {
 	}
 
 	/// what a list of jj says in one state of the repository, where a zero byte stands behind every part
-	async fn list(&self, operation: &str, list: &[&'static str], parts: &str) -> Result<Vec<u8>, Failure> {
+	pub(super) async fn list(&self, operation: &str, list: &[&'static str], parts: &str) -> Result<Vec<u8>, Failure> {
 		let template = format!("{parts} ++ \"\\0\"");
 		let list = |folder: &Path| {
 			Invocation::jj(Effect::Reads, folder, list).option("--at-operation", operation).option("--template", template)

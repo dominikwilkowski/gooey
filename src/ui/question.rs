@@ -1024,11 +1024,7 @@ impl Question {
 				mine.chain(theirs.map(SharedString::from)).collect()
 			}
 			Field::Bookmark => {
-				// one in conflict stands at two places
-				let mine = references.branches.iter().filter(|bookmark| bookmark.also_at.is_none());
-				let mine = mine.map(|bookmark| References::full("refs/heads", &bookmark.name));
-				let theirs = references.remote_branches.iter();
-				let every = mine.chain(theirs.map(|theirs| References::full("refs/remotes", &theirs.name)));
+				let every = references.single_bookmarks().into_iter();
 				let every = every.filter_map(|full| references.shown(&full)).map(SharedString::from);
 				let copies = matches!(self.action, vcs::Action::Jj(jj::Action::Duplicate { .. }));
 				copies.then_some(SharedString::from(Self::CURRENT)).into_iter().chain(every).collect()

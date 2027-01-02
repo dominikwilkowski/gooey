@@ -313,6 +313,7 @@ impl Samples {
 			Failure::OpenWorkingTree => [Failure::OpenWorkingTree],
 			Failure::HoldsSubmodules => [Failure::HoldsSubmodules],
 			Failure::HoldsWorkingTrees => [Failure::HoldsWorkingTrees],
+			Failure::LeavesOut(_) => [Failure::LeavesOut(vec!["film.mov".into(), "song.wav".into()])],
 			Failure::LeftInTheWay(_) => [Failure::LeftInTheWay(path())],
 			Failure::NotAsAgreed => [Failure::NotAsAgreed],
 			Failure::NoSuchSubmodule => [Failure::NoSuchSubmodule],
@@ -704,6 +705,21 @@ impl Samples {
 				jj::Action::Ignore(NewPattern::Extension("log".into()), PatternFile::Gitignore),
 			],
 			jj::Action::Track(_) => [jj::Action::Track(Self::path("film.mov"))],
+			jj::Action::AddWorkspace(_) => [
+				jj::Action::AddWorkspace(jj::NewWorkspace {
+					name: "hotfix".into(),
+					folder: Self::path("../example-hotfix"),
+					onto: jj::Target::Bookmark("main".into()),
+				}),
+			],
+			jj::Action::RemoveWorkspace(_) => [
+				jj::Action::RemoveWorkspace(Box::new(jj::Leaving {
+					name: "hotfix".into(),
+					folder: Some(Self::path("../example-hotfix")),
+					change: Commit::default(),
+					stake: AtStake::default(),
+				})),
+			],
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],
 			jj::Action::Redo(_) => [jj::Action::Redo(Self::step("New empty commit", None))],

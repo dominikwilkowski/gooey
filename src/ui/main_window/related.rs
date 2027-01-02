@@ -2,6 +2,7 @@ use {
 	super::{Loaded, MainWindow, Open, SidebarRow},
 	crate::{
 		git::{Action, Allowed, Done, Repository},
+		jj,
 		ui::{
 			CreateNewWorktree,
 			open_menu::OpenMenu,
@@ -11,10 +12,11 @@ use {
 			session::{Finished, Session},
 			worktree_sheet::WorktreeSheet,
 		},
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	gpui::{AnyElement, App, ClickEvent, Context, Entity, ParentElement, SharedString, Window, div, prelude::*},
 	std::{
+		ffi::OsString,
 		iter,
 		path::{Path, PathBuf},
 	},
@@ -158,6 +160,9 @@ impl MainWindow {
 		let Some(open) = self.ready() else {
 			return;
 		};
+		if let Some(name) = open.related.read(cx).workspace_in(&folder) {
+			return self.ask_to_remove_workspace(name, folder, window, cx);
+		}
 		let (main, session) = (cx.weak_entity(), open.session.downgrade());
 		// another repository can be open here by the time that the question is answered
 		let related = open.related.clone();
@@ -195,8 +200,27 @@ impl MainWindow {
 		});
 	}
 
+	/// the same for a workspace of jj, whose files are saved into its change before anything is asked
+	fn ask_to_remove_workspace(&self, name: OsString, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(open) = self.ready() else {
+			return;
+		};
+		let (related, session) = (open.related.clone(), open.session.downgrade());
+		let asked = session.clone();
+		let look = |repository: jj::Repository| async move { repository.leaving(&name).await };
+		Session::look(&asked, "Remove Workspace", window, cx, look, move |leaving, window, cx| {
+			Question::remove_workspace(leaving).ask(&session, window, cx, move |answer, _, cx| {
+				let folder = folder.clone();
+				related.update(cx, |related, cx| related.begin(answer.action, folder, cx));
+			});
+		});
+	}
+
 	pub(super) fn create_worktree(&mut self, _: &CreateNewWorktree, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready() {
+			if self.tool(cx) == Tool::Jj {
+				return WorktreeSheet::ask_jj(&open.session.downgrade(), None, window, cx);
+			}
 			let checked_out = Self::checked_out(open, cx);
 			let references = open.session.read(cx).references.ready();
 			let branch = references.and_then(|references| references.branch(&checked_out));
@@ -562,6 +586,42 @@ mod tests {
 		assert!(tree.join("one").exists() && tree.join("two").exists());
 		shown.click("yes", Modifiers::none());
 		shown.until("gone", |_| (!tree.exists()).then_some(()));
+	}
+
+	#[test]
+	fn ask_to_remove_workspace_test_added_by_name_and_gone_after_i_saw_what_came_since_the_question() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("clone");
+		sandbox.jj_commit(&folder, "base");
+		fs::write(folder.join(".gitignore"), "built\n").expect("written");
+		sandbox.jj_commit(&folder, "rules");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.until("names", |shown| {
+			let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned())?;
+			session.read_with(shown.cx, |session, _| session.references.ready().map(drop))
+		});
+		shown.main.update_in(shown.cx, |main, window, cx| main.create_worktree(&CreateNewWorktree, window, cx));
+		shown.until_asked();
+		shown.cx.simulate_input("hot fix");
+		shown.cx.simulate_keystrokes("enter");
+		let beside = folder.with_file_name("clone-hot fix");
+		shown.until("added", |_| beside.join(".git").exists().then_some(()));
+		fs::write(beside.join("built"), "1\n").expect("written");
+		shown.choose(RelatedMenu::Remove, &beside);
+		shown.until_asked();
+		shown.place("item built");
+		// a red button wants to be pressed itself
+		shown.cx.simulate_keystrokes("enter");
+		shown.settle();
+		assert!(shown.asks() && beside.exists());
+		fs::create_dir(beside.join("inner")).expect("a folder");
+		sandbox.jj(&beside.join("inner"), &["git", "init"]);
+		shown.click("yes", Modifiers::none());
+		shown.place("item inner/");
+		assert!(beside.join("built").exists());
+		shown.click("yes", Modifiers::none());
+		shown.until("gone", |_| (!beside.exists()).then_some(()));
 	}
 
 	#[test]

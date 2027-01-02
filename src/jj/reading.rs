@@ -322,7 +322,7 @@ impl Repository {
 		if let Some(others) = Others::running_jj(self.git.runner(), self.folder()).await? {
 			return Err(HeldBack::OtherJj(others));
 		}
-		let asked = Invocation::jj(Effect::Writes, self.folder(), &["util", "snapshot"]);
+		let asked = Invocation::jj(Effect::Writes, self.folder(), &Self::SAVE);
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {

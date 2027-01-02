@@ -27,7 +27,7 @@ impl Repository {
 	/// how many files one command gets, because a list of arguments has an end
 	const FILES_AT_ONCE: usize = git::Repository::PATHS_AT_ONCE;
 	/// how many operations are looked at to find an edit that was saved since a command was about to run
-	pub(super) const LOOKS_BACK: usize = 50;
+	const LOOKS_BACK: usize = 50;
 
 	pub(super) fn filesets(asked: Invocation, files: &[PathBuf]) -> Result<Invocation, Failure> {
 		Ok(files.iter().try_fold(asked, |asked, file| asked.operand(Self::fileset(file)))?)
@@ -45,9 +45,15 @@ impl Repository {
 		if seen == before {
 			return Ok(Done::NothingChanged);
 		}
-		if let Some(own) = own
-			&& self.others_changed(&before, own).await?
-		{
+		let has_more = match own {
+			Some(own) => self.others_changed(&before, own).await?,
+			// what an editor saved in between would go with a way back to the beginning
+			None => {
+				let since = self.operations("@", Self::LOOKS_BACK).await?;
+				since.iter().take_while(|operation| operation.id != before).any(|operation| operation.is_save)
+			}
+		};
+		if has_more {
 			return Ok(Done::GitSays(String::from(Self::SAVED_MEANWHILE)));
 		}
 		Ok(Done::Made { back: Step { title, leaves: None, seen, to: before, keeps_remotes: false }, note })
@@ -143,7 +149,7 @@ impl Repository {
 		})
 	}
 
-	async fn files_of_the_current(&self) -> Result<Vec<PathBuf>, Failure> {
+	pub(super) async fn files_of_the_current(&self) -> Result<Vec<PathBuf>, Failure> {
 		let list =
 			|folder: &Path| Invocation::jj(Effect::Reads, folder, &["file", "list"]).option("--template", "path ++ \"\\0\"");
 		let listed = self.ask(list).await?;
