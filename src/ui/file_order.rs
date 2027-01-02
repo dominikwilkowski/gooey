@@ -34,17 +34,17 @@ impl FileOrder {
 		}
 	}
 
-	/// what needs me first comes first
-	/// staging says nothing here, so that a file that changed stays where it is when its box is ticked
-	fn rank(file: Option<&FileStatus>) -> u8 {
+	/// what needs me first comes first, then what is staged, what is staged in part and what isn't, and in each of them
+	/// one letter after the other
+	fn rank(file: Option<&FileStatus>) -> (u8, u8) {
 		match file.map(|file| file.state) {
-			Some(FileState::Conflicted(_) | FileState::InChange { is_conflicted: true, .. }) => 0,
-			Some(FileState::Changed { staged: Some(change), .. } | FileState::Changed { unstaged: Some(change), .. }) => {
-				1 + change as u8
-			}
-			Some(FileState::InChange { change: Some(change), .. }) => 1 + change as u8,
-			Some(FileState::Untracked) => u8::MAX - 1,
-			Some(FileState::UNCHANGED | FileState::InChange { change: None, .. }) | None => u8::MAX,
+			Some(FileState::Conflicted(_) | FileState::InChange { is_conflicted: true, .. }) => (0, 0),
+			Some(FileState::Changed { staged: Some(change), unstaged: None }) => (1, change as u8),
+			Some(FileState::Changed { staged: Some(change), unstaged: Some(_) }) => (2, change as u8),
+			Some(FileState::Changed { staged: None, unstaged: Some(change) }) => (3, change as u8),
+			Some(FileState::InChange { change: Some(change), .. }) => (1, change as u8),
+			Some(FileState::Untracked) => (4, 0),
+			Some(FileState::UNCHANGED | FileState::InChange { change: None, .. }) | None => (5, 0),
 		}
 	}
 
@@ -164,7 +164,7 @@ mod tests {
 	}
 
 	#[test]
-	fn in_tree_test_files_of_a_folder_stay_together_and_ticking_a_box_moves_no_changed_file() {
+	fn in_tree_test_files_of_a_folder_stay_together_and_what_is_staged_comes_before_what_is_not() {
 		let file = FileRow::file;
 		let conflict = FileState::Conflicted(Conflict::BothModified);
 		let changed = [
@@ -179,8 +179,8 @@ mod tests {
 			FileOrder::names(Some(FileOrder { column, is_reversed }), view, &changed, &[PathBuf::from("src/kept")])
 		};
 		let (status, name, list) = (Column::Status, Column::Filename, FileView::List);
-		assert_eq!(by(status, false, list), ["src/z.rs", "B.rs", "src/inner/new", "src/b.rs", "a.rs", "x"]);
-		assert_eq!(by(status, true, list), ["x", "a.rs", "src/b.rs", "B.rs", "src/inner/new", "src/z.rs"]);
+		assert_eq!(by(status, false, list), ["src/z.rs", "src/inner/new", "src/b.rs", "B.rs", "a.rs", "x"]);
+		assert_eq!(by(status, true, list), ["x", "a.rs", "B.rs", "src/b.rs", "src/inner/new", "src/z.rs"]);
 		assert_eq!(by(name, false, list), ["a.rs", "B.rs", "src/b.rs", "src/inner/new", "src/z.rs", "x"]);
 		assert_eq!(by(name, true, list), ["x", "src/z.rs", "src/inner/new", "src/b.rs", "B.rs", "a.rs"]);
 		let tree = ["src/", "inner/", "new", "z.rs", "b.rs", "B.rs", "a.rs", "x"];
@@ -190,7 +190,11 @@ mod tests {
 		let tree = ["x", "src/", "z.rs", "inner/", "new", "b.rs", "B.rs", "a.rs"];
 		assert_eq!(by(name, true, FileView::Tree), tree);
 		let rank = |staged, unstaged| FileOrder::rank(Some(&file("a", staged, unstaged)));
-		assert_eq!(rank(Some(Change::Modified), None), rank(None, Some(Change::Modified)));
+		let (modified, deleted) = (Some(Change::Modified), Some(Change::Deleted));
+		// how far it is staged says more than the letter
+		assert!(rank(deleted, None) < rank(modified, modified));
+		assert!(rank(deleted, modified) < rank(None, modified));
+		assert!(rank(None, deleted) < FileOrder::rank(Some(&FileRow::untracked("a"))));
 	}
 
 	#[test]
