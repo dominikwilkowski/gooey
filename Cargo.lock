@@ -1852,6 +1852,7 @@ dependencies = [
  "gpui_platform",
  "icu_normalizer",
  "jiff 1.1.1",
+ "jj-revset-table",
  "nix",
  "notify",
  "raw-window-handle",
@@ -3131,6 +3132,10 @@ checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
  "jiff-tzdb 1.0.0",
 ]
+
+[[package]]
+name = "jj-revset-table"
+version = "0.48.0"
 
 [[package]]
 name = "jni-sys"

@@ -5,7 +5,7 @@ use {
 	},
 	crate::{
 		git::{Action, MergeCommit},
-		jj::{self, Named, Target},
+		jj::{self, Named, Revset, Target},
 		settings::Ticks,
 		ui::{
 			AddRemote, CreateNewTag, DeleteBranches, Merge, OpenInTerminal, PublishTag, QuickMerge, QuickRebase, Rebase,
@@ -41,6 +41,9 @@ use {
 pub(super) enum Line {
 	Heading(&'static str),
 	View(Section),
+	/// one of jj, which shows as a history of its own
+	Revset(Revset),
+	NewRevset,
 	Tree(Rc<TreeLine>),
 	More(More),
 	Related(RelatedRow),
@@ -305,7 +308,15 @@ impl MainWindow {
 			}
 		};
 		let tool = session.repository.tool();
-		add("Workspace", Section::views(tool).iter().copied().map(Line::View).collect());
+		let mut views = Vec::new();
+		for section in Section::views(tool) {
+			views.push(Line::View(*section));
+			if let Some(revsets) = session.revsets.as_ref().filter(|_| *section == Section::History) {
+				views.extend(revsets.all.iter().cloned().map(Line::Revset));
+				views.push(Line::NewRevset);
+			}
+		}
+		add("Workspace", views);
 		if let Some(references) = session.references.ready() {
 			let head = session.status.ready().map(|status| &status.head);
 			for tree in open.trees.get_or_init(|| Tree::all(tool, head, references)) {

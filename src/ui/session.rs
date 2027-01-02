@@ -278,6 +278,10 @@ pub struct Session {
 	pub saved: Option<Result<Saved, HeldBack>>,
 	/// the state that jj was read in, which is another one after everything that changes it
 	pub operation: Option<String>,
+	/// the revsets that jj has names for, and the last ones that were read where its settings can't be
+	pub revsets: Option<jj::Revsets>,
+	/// how often the app has written them, because a refresh that began before that still has the old ones
+	revsets_written: usize,
 	/// the fields for the description of the current change, which hold what was typed for it
 	pub describing: Option<WeakEntity<DescribeArea>>,
 	running: Option<Running>,
@@ -391,6 +395,8 @@ impl Session {
 			prepared: None,
 			saved: None,
 			operation: None,
+			revsets: None,
+			revsets_written: 0,
 			running: None,
 			called_off: BTreeSet::new(),
 			tickets: 0,
@@ -1333,6 +1339,14 @@ impl Session {
 		self.refresh(cx);
 	}
 
+	/// takes over what jj says about its revsets right after the app has written them
+	pub fn take_revsets(&mut self, revsets: jj::Revsets, cx: &mut Context<Self>) {
+		self.revsets = Some(revsets);
+		self.revsets_written += 1;
+		self.refresh(cx);
+		cx.notify();
+	}
+
 	/// a newer refresh replaces a running one, because only the latest answer is worth showing
 	pub fn refresh(&mut self, cx: &mut Context<Self>) {
 		// with jj a refresh also saves, and what came of that is said only once
@@ -1342,6 +1356,7 @@ impl Session {
 		}
 		let repository = self.repository.clone();
 		let is_asked_for = mem::take(&mut self.is_asked_for);
+		let revsets_written = self.revsets_written;
 		let began = Instant::now();
 		self.missed_some = false;
 		self.refreshing = Some(cx.spawn(async move |this, cx| {
@@ -1349,19 +1364,24 @@ impl Session {
 				match repository {
 					vcs::Repository::Git(git) => (git.reading().await, None, None),
 					vcs::Repository::Jj(jj) => {
-						let jj::Reading { status, references, operation, undoable, saved } = jj.reading(is_asked_for).await;
-						(git::Reading::of_another_tool(status, references, undoable), operation.ok(), Some(saved))
+						let jj::Reading { status, references, operation, undoable, revsets, saved } =
+							jj.reading(is_asked_for).await;
+						(git::Reading::of_another_tool(status, references, undoable), operation.ok(), Some((saved, revsets)))
 					}
 				}
 			};
-			let (read, operation, saved) = cx.background_spawn(read).await;
+			let (read, operation, of_jj) = cx.background_spawn(read).await;
 			// the window may have closed while git was running, and then nobody needs the answer
 			this
 				.update(cx, |this, cx| {
 					this.status = read.status.map(Self::sorted_by_name).into();
 					this.references = read.references.into();
 					this.committer = read.committer.into();
+					let (saved, revsets) = of_jj.unzip();
 					(this.operation, this.saved) = (operation, saved);
+					if let Some(revsets) = revsets.flatten().filter(|_| this.revsets_written == revsets_written) {
+						this.revsets = Some(revsets);
+					}
 					this.hear_of_save(cx);
 					this.undoable = read.undoable;
 					this.in_progress = read.in_progress.into();

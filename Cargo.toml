@@ -21,6 +21,8 @@ gpui-component = "=1.1.0"
 gpui-kit-assets = "=1.1.0"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 jiff = "1"
+# what fits into a revset of jj, in here until it is published as a crate of its own
+jj-revset-table = { path = "crates/jj-revset-table" }
 # lets a program that the app starts hear signals again, which the threads of macos keep from it
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 notify = { version = "=9.0.1", default-features = false, features = ["macos_fsevent"] }

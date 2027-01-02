@@ -1,0 +1,140 @@
+# jj 0.48.0, written by examples/generate.rs
+operator	f(x)	Function call.
+operator	x-	Parents of `x`, can be empty.
+operator	x+	Children of `x`, can be empty.
+operator	p:x	String/date pattern or pattern alias named `p`.
+operator	x::	Descendants of `x`, including the commits in `x` itself.
+operator	x..	Revisions that are not ancestors of `x`.
+operator	::x	Ancestors of `x`, including the commits in `x` itself.
+operator	..x	Ancestors of `x`, including the commits in `x` itself, but excluding the root commit.
+operator	x::y	Descendants of `x` that are also ancestors of `y`.
+operator	x..y	Ancestors of `y` that are not also ancestors of `x`.
+operator	::	All visible commits in the repo.
+operator	..	All visible commits in the repo, but excluding the root commit.
+operator	~x	Revisions that are not in `x`.
+operator	x & y	Revisions that are in both `x` and `y`.
+operator	x ~ y	Revisions that are in `x` but not in `y`.
+operator	x | y	Revisions that are in either `x` or `y` (or both).
+function	parents(x, [depth])	`parents(x)` is the same as `x-`.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	children(x, [depth])	`children(x)` is the same as `x+`.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	ancestors(x, [depth])	`ancestors(x)` is the same as `::x`.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	descendants(x, [depth])	`descendants(x)` is the same as `x::`.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	first_parent(x, [depth])	`first_parent(x)` is similar to `parents(x)`, but for merges, it only returns the first parent instead of returning all parents.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	first_ancestors(x, [depth])	Similar to `ancestors(x, [depth])`, but only traverses the first parent of each commit.
+argument	x	required	-	revset
+argument	depth	optional	-	number
+function	reachable(srcs, domain)	All commits reachable from `srcs`, traversing all parent and child edges, such that the entire path is within `domain`.
+argument	srcs	required	-	revset
+argument	domain	required	-	revset
+function	connected(x)	Same as `x::x`.
+argument	x	required	-	revset
+function	all()	All visible commits and ancestors of commits explicitly mentioned.
+function	none()	No commits.
+function	change_id(prefix)	Commits with the given change ID prefix.
+argument	prefix	required	-	change-id
+function	commit_id(prefix)	Commits with the given commit ID prefix.
+argument	prefix	required	-	commit-id
+function	bookmarks([pattern])	All local bookmark targets.
+argument	pattern	optional	-	bookmark
+function	remote_bookmarks([name_pattern], [[remote=]remote_pattern])	All remote bookmarks targets across all remotes.
+argument	name_pattern	optional	-	bookmark
+argument	remote_pattern	optional	remote	remote
+function	tracked_remote_bookmarks([name_pattern], [[remote=]remote_pattern])	All targets of tracked remote bookmarks.
+argument	name_pattern	optional	-	bookmark
+argument	remote_pattern	optional	remote	remote
+function	untracked_remote_bookmarks([name_pattern], [[remote=]remote_pattern])	All targets of untracked remote bookmarks.
+argument	name_pattern	optional	-	bookmark
+argument	remote_pattern	optional	remote	remote
+function	tags([pattern])	All tag targets.
+argument	pattern	optional	-	tag
+function	remote_tags([name_pattern], [[remote=]remote_pattern])	All remote tags targets across all remotes.
+argument	name_pattern	optional	-	tag
+argument	remote_pattern	optional	remote	remote
+function	tracked_remote_tags([name_pattern], [[remote=]remote_pattern])	All targets of tracked remote tags.
+argument	name_pattern	optional	-	tag
+argument	remote_pattern	optional	remote	remote
+function	untracked_remote_tags([name_pattern], [[remote=]remote_pattern])	All targets of untracked remote tags.
+argument	name_pattern	optional	-	tag
+argument	remote_pattern	optional	remote	remote
+function	visible_heads()	All visible heads (same as `heads(all())` if no hidden revisions are mentioned).
+function	root()	The virtual commit that is the oldest ancestor of all other commits.
+function	heads(x)	Commits in `x` that are not ancestors of other commits in `x`.
+argument	x	required	-	revset
+function	roots(x)	Commits in `x` that are not descendants of other commits in `x`.
+argument	x	required	-	revset
+function	latest(x, [count])	Latest `count` commits in `x`, based on committer timestamp.
+argument	x	required	-	revset
+argument	count	optional	-	number
+function	fork_point(x)	The fork point of all commits in `x`.
+argument	x	required	-	revset
+function	merge_point(x)	The merge point of all commits in `x`.
+argument	x	required	-	revset
+function	bisect(x)	Finds commits in the input set for which about half of the input set are descendants.
+argument	x	required	-	revset
+function	exactly(x, count)	Evaluates `x`, and errors if it is not of exactly size `count`.
+argument	x	required	-	revset
+argument	count	required	-	number
+function	merges()	Merge commits.
+function	forks()	Fork commits, i.e. those with more than 1 child.
+function	description(pattern)	Commits that have a description matching the given string pattern.
+argument	pattern	required	-	description
+function	subject(pattern)	Commits that have a subject matching the given string pattern.
+argument	pattern	required	-	description
+function	author(pattern)	Commits with the author's name or email matching the given string pattern.
+argument	pattern	required	-	author-name author-email
+function	author_name(pattern)	Commits with the author's name matching the given string pattern.
+argument	pattern	required	-	author-name
+function	author_email(pattern)	Commits with the author's email matching the given string pattern.
+argument	pattern	required	-	author-email
+function	author_date(pattern)	Commits with author dates matching the specified date pattern.
+argument	pattern	required	-	date
+function	mine()	Commits where the author's email matches the email of the current user.
+function	committer(pattern)	Commits with the committer's name or email matching the given string pattern.
+argument	pattern	required	-	committer-name committer-email
+function	committer_name(pattern)	Commits with the committer's name matching the given string pattern.
+argument	pattern	required	-	committer-name
+function	committer_email(pattern)	Commits with the committer's email matching the given string pattern.
+argument	pattern	required	-	committer-email
+function	committer_date(pattern)	Commits with committer dates matching the specified date pattern.
+argument	pattern	required	-	date
+function	signed()	Commits that are cryptographically signed.
+function	empty()	Commits modifying no files.
+function	files(expression)	Commits modifying paths matching the given fileset expression.
+argument	expression	required	-	file
+function	diff_lines(text, [files])	Commits containing diffs matching the given `text` pattern line by line.
+argument	text	required	-	content
+argument	files	optional	-	file
+function	diff_lines_added(text, [files])	like `diff_lines()` above, but matches only the "added" side of the diff.
+argument	text	required	-	content
+argument	files	optional	-	file
+function	diff_lines_removed(text, [files])	like `diff_lines()` above, but matches only the "removed" side of the diff.
+argument	text	required	-	content
+argument	files	optional	-	file
+function	conflicts()	Commits that have files in a conflicted state.
+function	divergent()	Commits that are divergent.
+function	present(x)	Same as `x`, but evaluated to `none()` if any of the commits in `x` doesn't exist (e.g. is an unknown bookmark name.)
+argument	x	required	-	revset
+function	coalesce(revsets...)	Commits in the first revset in the list of `revsets` which does not evaluate to `none()`.
+argument	revsets	repeated	-	revset
+function	working_copies()	The working copy commits across all the workspaces.
+function	at_operation(op, x)	Evaluates `x` at the specified operation.
+argument	op	required	-	operation
+argument	x	required	-	revset
+alias	trunk()	Resolves to the head commit for the default bookmark of the default remote, or the remote named `upstream` or `origin`.
+alias	builtin_log()	Resolves to `present(@) | ancestors(immutable_heads().., 2) | trunk()`.
+alias	builtin_immutable_heads()	Resolves to `trunk() | tags() | untracked_remote_bookmarks() | untracked_remote_tags()`.
+alias	immutable_heads()	The heads of the set of immutable commits (not "heads that are immutable").
+alias	immutable()	The set of commits that `jj` treats as immutable.
+alias	mutable()	The set of commits that `jj` treats as mutable.
+alias	visible()	The set of visible commits.
+alias	hidden()	The set of hidden commits.

@@ -3,6 +3,7 @@ mod jj_hint;
 #[cfg(feature = "debug-screen")]
 pub mod pretend;
 mod related;
+mod revsets;
 mod trees;
 
 #[cfg(test)]
@@ -25,7 +26,7 @@ use {
 		dragged::{Dragged, DropPlace, Target},
 		gh_warning::GhWarning,
 		git_notice::GitNotice,
-		history::History,
+		history::{History, RevsetWanted},
 		open_menu::OpenMenu,
 		push_view::{Closed, PushView, PushWanted},
 		question::Question,
@@ -35,6 +36,7 @@ use {
 			CloneRepository, CreateRepository, FolderPicker, OpenQuickly, RepositoriesView, ShowRepositories, Wanted,
 		},
 		repository_settings::RepositorySettings,
+		revset_view::RevsetView,
 		row_menu::{Outline, RowMenu},
 		session::{Deleted, Loaded, NowWaits, Refreshed, Refused, Renamed, Session},
 		sidebar::{BranchKind, BranchRow, Mark},
@@ -321,6 +323,10 @@ struct Open {
 	hints_at_jj: bool,
 	/// what is about to be pushed in jj, in place of the view
 	pushing: Option<(Entity<PushView>, Subscription)>,
+	/// a revset of jj that is new or edited, in place of the view
+	revising: Option<(Entity<RevsetView>, Subscription)>,
+	/// the last one that something was typed into, while another view is in sight
+	put_aside: Option<(Entity<RevsetView>, Subscription)>,
 	/// the view that it was left in, where it is put aside
 	section: Section,
 }
@@ -626,6 +632,10 @@ impl MainWindow {
 			cx.subscribe(&working_copy, move |this, _, remember: &Remember, cx| this.remember(&folder, remember, cx))
 				.detach();
 			let history = cx.new(|cx| History::new(session.clone(), window, cx));
+			cx.subscribe_in(&history, window, |this, _, wanted: &RevsetWanted, window, cx| {
+				this.revset_wanted(wanted, window, cx)
+			})
+			.detach();
 			let stashes = cx.new(|cx| Stashes::new(session.clone(), window, cx));
 			let settings = cx.new(|cx| RepositorySettings::new(session.clone(), cx));
 			cx.subscribe_in(&settings, window, |this, _, allowed: &Allowed, window, cx| {
@@ -645,6 +655,8 @@ impl MainWindow {
 				trees: OnceCell::new(),
 				hints_at_jj: false,
 				pushing: None,
+				revising: None,
+				put_aside: None,
 				section,
 			}
 		});
@@ -703,13 +715,13 @@ impl MainWindow {
 	}
 
 	/// brings a view of the repository on screen and gives it the keyboard
-	/// the history is the one of everything again when a branch was picked before
+	/// the history is the one of everything again when a branch or a revset was picked before
 	fn show(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
 		if let Some(open) = self.ready()
 			&& section == Section::History
 		{
 			open.history.update(cx, |history, cx| {
-				if history.branch().is_some() {
+				if history.is_of_one() {
 					history.show_branch(None, window, cx);
 				}
 			});
@@ -729,6 +741,7 @@ impl MainWindow {
 		self.section = section;
 		if let Some(Loaded::Ready(open)) = &mut self.open {
 			open.pushing = None;
+			open.put_revset_aside(cx);
 		}
 		if let Some(open) = self.ready() {
 			open.related.update(cx, |related, _| related.picked = None);
@@ -1129,6 +1142,7 @@ impl MainWindow {
 			}
 		});
 		open.pushing = Some((view, closed));
+		open.put_revset_aside(cx);
 		// a file can have been edited since the last look
 		session.update(cx, Session::refresh);
 		cx.notify();
@@ -1734,6 +1748,8 @@ impl MainWindow {
 		match line {
 			Line::Heading(title) => self.section(index, title, open, cx),
 			Line::View(section) => self.view_row(index, *section, open, cx),
+			Line::Revset(revset) => self.revset_row(index, revset, open, cx),
+			Line::NewRevset => self.new_revset_row(index, open, cx),
 			Line::Tree(line) => self.tree_row(index, line, open, cx),
 			Line::More(more) => Self::more_row(more, open, cx),
 			Line::Related(row) => self.related_row(index, row, open, cx),
@@ -1906,6 +1922,7 @@ impl MainWindow {
 			arrives: false,
 			selected: self.section == section
 				&& open.pushing.is_none()
+				&& !self.is_any_revset_lit(open, cx)
 				&& self.picked(open, cx).is_none()
 				&& open.related.read(cx).picked.is_none(),
 			on_click: Some(Box::new(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))),
@@ -1994,6 +2011,9 @@ impl MainWindow {
 	fn content(&self, open: &Open) -> AnyElement {
 		if let Some((push, _)) = &open.pushing {
 			return push.clone().into_any_element();
+		}
+		if let Some((revset, _)) = &open.revising {
+			return revset.clone().into_any_element();
 		}
 		match self.section {
 			Section::WorkingCopy => open.working_copy.clone().into_any_element(),

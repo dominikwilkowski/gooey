@@ -36,6 +36,7 @@ gpui_kit_assets::icon_assets!(
 		Pencil,
 		ScrollText,
 		Server,
+		SquareFunction,
 		Tag,
 		Users
 	]

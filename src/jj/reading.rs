@@ -1,5 +1,5 @@
 use {
-	super::Repository,
+	super::{Repository, Revsets},
 	crate::{
 		command::{Effect, Invocation, Others, Outcome, RunError, Runner},
 		git,
@@ -32,6 +32,8 @@ pub struct Reading {
 	/// the state that all of it was read in, which is another one after every change, also of a commit without a name
 	pub operation: Result<String, Failure>,
 	pub undoable: Undoable,
+	/// nothing where the settings of jj can't be read, which takes nothing else away
+	pub revsets: Option<Revsets>,
 	pub saved: Result<Saved, HeldBack>,
 }
 
@@ -267,10 +269,11 @@ impl Repository {
 				references: Err(refusal.clone()),
 				operation: Err(refusal.clone()),
 				undoable: Undoable::default(),
+				revsets: None,
 				saved: Err(HeldBack::Failed(refusal)),
 			};
 		}
-		let saved = self.save(is_asked_for).await;
+		let (saved, revsets) = future::zip(self.save(is_asked_for), self.revsets()).await;
 		let operation = self.latest_operation().await;
 		let ((status, references), step) = match &operation {
 			Ok(operation) => {
@@ -282,7 +285,7 @@ impl Repository {
 		// a step that can't be read takes only the button away, and everything is in the operation log still
 		let step = step.ok().flatten();
 		let undoable = Undoable { title: step.as_ref().map(|step| step.title.clone()), step, ..Undoable::default() };
-		Reading { status, references, operation, undoable, saved }
+		Reading { status, references, operation, undoable, revsets: revsets.ok(), saved }
 	}
 
 	/// saves what a refresh finds on the disk, where that is safe and nothing else of the app is at work

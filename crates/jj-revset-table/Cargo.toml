@@ -1,0 +1,7 @@
+[package]
+name = "jj-revset-table"
+version = "0.48.0"
+edition = "2024"
+rust-version = "1.91"
+description = "The revset functions of Jujutsu (jj), the kinds of names their arguments take, and what fits at the cursor"
+publish = false

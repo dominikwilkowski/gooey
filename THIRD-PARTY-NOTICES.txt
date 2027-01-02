@@ -9,6 +9,12 @@ Gooey gets both through the crate gpui-kit-assets and changes none of them.
 GPUI Kit adds a few icons of its own to those of Lucide. The GitHub mark is a
 trademark of GitHub, Inc. and only stands for GitHub and its repositories.
 
+The list of revset functions and what it says about each of them come from the
+documentation of Jujutsu, shortened in places, under the Apache License 2.0
+that is printed in full below:
+
+  Jujutsu 0.48.0      Apache-2.0            https://github.com/jj-vcs/jj
+
 
 ================================================================================
 Lucide

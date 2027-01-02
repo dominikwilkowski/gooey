@@ -10,6 +10,7 @@ mod naming;
 mod operations;
 mod pushing;
 mod reading;
+mod revsets;
 
 use {
 	crate::{
@@ -34,6 +35,7 @@ pub use {
 	operations::{Operation, Step},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
+	revsets::{Revset, Revsets},
 };
 
 /// one repository of jj on disk and everything the app asks jj about it

@@ -176,6 +176,8 @@ impl Samples {
 			Failure::DescribedSince => [Failure::DescribedSince],
 			Failure::NotCurrentAnymore => [Failure::NotCurrentAnymore],
 			Failure::NameGone => [Failure::NameGone],
+			Failure::RevsetChangedSince => [Failure::RevsetChangedSince],
+			Failure::RevsetSetElsewhere => [Failure::RevsetSetElsewhere],
 			Failure::MovedSince => [Failure::MovedSince],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),

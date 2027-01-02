@@ -293,7 +293,7 @@ impl Repository {
 	}
 
 	/// a part of the commits that a revset stands for, with the lines between them
-	async fn graph(&self, revset: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
+	pub async fn graph(&self, revset: &str, skip: usize, count: usize) -> Result<Vec<Commit>, Failure> {
 		let is_listed = Invocation::quoted(revset);
 		let parents = format!(
 			"parents.map(|parent| if(parent.contained_in({is_listed}), \"+\", \"-\") ++ parent.commit_id()).join(\" \")"

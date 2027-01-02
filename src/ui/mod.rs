@@ -66,6 +66,8 @@ mod repositories;
 mod repository_settings;
 mod reset;
 mod resolving;
+mod revset_names;
+mod revset_view;
 mod row_menu;
 mod row_selection;
 mod rubber_band;

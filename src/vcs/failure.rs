@@ -80,6 +80,10 @@ pub enum Failure {
 	NotCurrentAnymore,
 	/// the change of jj that was clicked has another version by now, several of them or none
 	RewrittenSince,
+	/// a revset is not the one that was on screen anymore, or another one has its name by now
+	RevsetChangedSince,
+	/// a revset was saved, but jj goes by what another place in its settings says
+	RevsetSetElsewhere,
 	/// the bookmark or the tag that an action is about is not here anymore, which a push would delete on the remote too
 	NameGone,
 	/// the bookmark that was to be moved up does not stand below the change anymore, so its place would be lost
@@ -603,6 +607,12 @@ impl Display for Failure {
 			Self::Journal(error) => error.fmt(formatter),
 			Self::ChangedSince => formatter.write_str(
 				"A file has changed since Gooey read it, so nothing was done. Try again",
+			),
+			Self::RevsetSetElsewhere => formatter.write_str(
+				"It's saved, but another place in your jj settings has the last word about it, so nothing changed. Run jj config list --include-overridden to see which",
+			),
+			Self::RevsetChangedSince => formatter.write_str(
+				"Something else just changed this revset or took its name, so nothing was saved. Look at it again",
 			),
 			Self::DescribedSince => formatter.write_str(
 				"The description was changed since Gooey read it, so nothing was done. Your text is still here",

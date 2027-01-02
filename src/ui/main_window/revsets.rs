@@ -1,0 +1,570 @@
+use {
+	super::{Loaded, MainWindow, Open, Section, SidebarRow},
+	crate::{
+		jj::{self, Revset, Revsets},
+		ui::{
+			Gooey,
+			history::RevsetWanted,
+			open_menu::OpenMenu,
+			revset_view::{Ended, RevsetView},
+			row_menu::{Outline, RowMenu},
+			session::Session,
+			sidebar::Mark,
+		},
+		vcs::Failure,
+	},
+	gpui::{AnyElement, App, AppContext, Context, Entity, SharedString, WeakEntity, Window, div, prelude::*},
+	gpui_component::menu::{PopupMenu, PopupMenuItem},
+	gpui_kit_assets::IconName,
+};
+
+impl Open {
+	/// a revset that is half written waits for me where i look at something else first
+	pub(super) fn put_revset_aside(&mut self, cx: &App) {
+		if let Some(revising) = self.revising.take().filter(|(view, _)| view.read(cx).is_unsaved(cx)) {
+			self.put_aside = Some(revising);
+		}
+	}
+}
+
+/// what can be done with the revsets below the history in the sidebar
+impl MainWindow {
+	const NEW: &'static str = "New Revset";
+	/// how much of a revset a hint and a question show, because one can be as long as a page
+	const IN_SIGHT: usize = 200;
+
+	/// a revset, where a click shows what it finds
+	pub(super) fn revset_row(&self, index: usize, revset: &Revset, open: &Open, cx: &Context<Self>) -> AnyElement {
+		let session = open.session.read(cx);
+		let revsets = session.revsets.as_ref();
+		let is_default = revsets.is_some_and(|revsets| revsets.is_default(revset));
+		let label = SharedString::from(revset.label().to_owned());
+		let clicked = revset.clone();
+		let drawn = SidebarRow {
+			group: "Revsets",
+			index,
+			depth: Some(0),
+			open: None,
+			label: label.clone(),
+			icon: IconName::List,
+			marks: Vec::from_iter(is_default.then_some(Mark::Default)),
+			sign: None,
+			arrives: false,
+			selected: self.is_revset_lit(revset, open, cx),
+			on_click: Some(Box::new(cx.listener(move |this, _, window, cx| this.show_revset(&clicked, window, cx)))),
+			drags: None,
+			takes: None,
+		};
+		let drawn = div().id(index).tooltip(OpenMenu::hint(Self::in_sight(&revset.text))).child(drawn);
+		let can_be_default = !is_default && revsets.is_some_and(|revsets| revsets.log_is_mine);
+		let (main, revset) = (cx.weak_entity(), revset.clone());
+		RowMenu::new(drawn, format!("Revsets/{label}"), Outline::Sidebar, move |menu, _, _| {
+			Self::revset_menu(menu, &revset, is_default, can_be_default, &main)
+		})
+		.into_any_element()
+	}
+
+	/// what stands in a repository or comes from the system is not the app's to write, so it has no entry for that
+	fn revset_menu(
+		menu: PopupMenu,
+		revset: &Revset,
+		is_default: bool,
+		can_be_default: bool,
+		main: &WeakEntity<Self>,
+	) -> PopupMenu {
+		let entry = |label: &'static str, act: fn(&mut Self, &Revset, &mut Window, &mut Context<Self>)| {
+			let (main, revset) = (main.clone(), revset.clone());
+			PopupMenuItem::new(label).on_click(move |_, window, cx| {
+				// the window may be closed by now
+				main.update(cx, |this, cx| act(this, &revset, window, cx)).ok();
+			})
+		};
+		let can_edit = revset.is_mine || revset.name.is_none();
+		let can_remove = revset.is_mine && revset.name.is_some() && !is_default;
+		menu
+			.when(can_edit, |menu| {
+				menu.item(entry("Edit\u{2026}", |this, revset, window, cx| this.write_revset(Some(revset.clone()), window, cx)))
+			})
+			.when(can_be_default, |menu| menu.item(entry("Make Default", Self::ask_for_default)))
+			.when(can_remove, |menu| {
+				let menu = if can_edit || can_be_default { menu.separator() } else { menu };
+				menu.item(entry("Remove", Self::ask_to_remove_revset))
+			})
+	}
+
+	/// the row below the revsets that leads to a new one
+	pub(super) fn new_revset_row(&self, index: usize, open: &Open, cx: &Context<Self>) -> AnyElement {
+		SidebarRow {
+			group: "Revsets",
+			index,
+			depth: Some(0),
+			open: None,
+			label: Self::NEW.into(),
+			icon: IconName::Plus,
+			marks: Vec::new(),
+			sign: None,
+			arrives: false,
+			selected: open.related.read(cx).picked.is_none()
+				&& open.revising.as_ref().is_some_and(|(view, _)| view.read(cx).before().is_none()),
+			on_click: Some(Box::new(cx.listener(|this, _, window, cx| this.write_revset(None, window, cx)))),
+			drags: None,
+			takes: None,
+		}
+		.into_any_element()
+	}
+
+	/// the row of what is edited or else of what the history shows
+	fn is_revset_lit(&self, revset: &Revset, open: &Open, cx: &App) -> bool {
+		if open.related.read(cx).picked.is_some() {
+			return false;
+		}
+		if let Some((view, _)) = &open.revising {
+			return view.read(cx).before().is_some_and(|before| before.name == revset.name);
+		}
+		let is_in_sight = self.section == Section::History && open.pushing.is_none();
+		is_in_sight && open.history.read(cx).revset(cx) == Some(revset.name.as_deref())
+	}
+
+	/// whether the row of a revset is lit in place of the one of the history
+	pub(super) fn is_any_revset_lit(&self, open: &Open, cx: &App) -> bool {
+		let revsets = open.session.read(cx).revsets.as_ref();
+		open.revising.is_some()
+			|| revsets.is_some_and(|revsets| revsets.all.iter().any(|revset| self.is_revset_lit(revset, open, cx)))
+	}
+
+	fn show_revset(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
+		if let Some(open) = self.ready() {
+			open.history.update(cx, |history, cx| history.show_revset(revset, window, cx));
+			self.bring(Section::History, window, cx);
+		}
+	}
+
+	#[cfg(test)]
+	pub fn revset_view(&self) -> Option<Entity<RevsetView>> {
+		self.ready()?.revising.as_ref().map(|(view, _)| view.clone())
+	}
+
+	/// shows the view for a new revset, or for one that is to be changed, in place of the others until that is over
+	fn write_revset(&mut self, before: Option<Revset>, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(Loaded::Ready(open)) = &mut self.open else {
+			return;
+		};
+		// a second click must not take away what was typed
+		if open.revising.as_ref().is_some_and(|(view, _)| view.read(cx).before() == before.as_ref()) {
+			return;
+		}
+		open.pushing = None;
+		open.related.update(cx, |related, _| related.picked = None);
+		open.history.update(cx, |history, cx| history.set_visible(false, window, cx));
+		open.put_revset_aside(cx);
+		if let Some(waits) = open.put_aside.take_if(|(view, _)| view.read(cx).before() == before.as_ref()) {
+			open.revising = Some(waits);
+			cx.notify();
+			return;
+		}
+		let (session, people) = (open.session.clone(), open.history.read(cx).authors());
+		let view = cx.new(|cx| RevsetView::new(session, before, people, window, cx));
+		let ended = cx.subscribe_in(&view, window, |this, over, Ended(saved): &Ended, window, cx| {
+			// another repository can be in sight by now, with a revset of its own
+			let open = this.ready().filter(|open| open.revising.as_ref().is_some_and(|(view, _)| view == over));
+			let Some(open) = open else {
+				return;
+			};
+			let revsets = open.session.read(cx).revsets.as_ref();
+			let saved = saved.as_ref().and_then(|name| revsets?.find(name.as_deref())).cloned();
+			// it is saved or was called off, so nothing of it waits
+			if let Some(Loaded::Ready(open)) = &mut this.open {
+				open.revising = None;
+			}
+			match saved {
+				Some(saved) => this.show_revset(&saved, window, cx),
+				None => this.bring(this.section, window, cx),
+			}
+		});
+		open.revising = Some((view, ended));
+		cx.notify();
+	}
+
+	/// the history shows an error of a revset, from where i can go and correct it
+	pub(super) fn revset_wanted(
+		&mut self,
+		RevsetWanted(name): &RevsetWanted,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		let revsets = self.ready().and_then(|open| open.session.read(cx).revsets.as_ref());
+		if let Some(revset) = revsets.and_then(|revsets| revsets.find(name.as_deref())).cloned() {
+			self.write_revset(Some(revset), window, cx);
+		}
+	}
+
+	fn in_sight(text: &str) -> SharedString {
+		match text.char_indices().nth(Self::IN_SIGHT) {
+			Some((end, _)) => format!("{}\u{2026}", &text[..end]).into(),
+			None => String::from(text).into(),
+		}
+	}
+
+	/// a log that i wrote into the settings myself has no name and would be lost, so that needs a question
+	fn ask_for_default(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(open) = self.ready() else {
+			return;
+		};
+		let revsets = open.session.read(cx).revsets.as_ref();
+		let replaced = revsets.and_then(Revsets::log_of_its_own).map(Self::in_sight);
+		let (session, name) = (open.session.clone(), revset.name.clone());
+		let make = move |cx: &mut App| {
+			let name = name.clone();
+			Self::write_settings(&session, cx, async move |jj| jj.make_default(name.as_deref()).await);
+		};
+		let Some(replaced) = replaced else {
+			return make(cx);
+		};
+		let words = format!(
+			"Your jj settings have a log of their own, which has no name: {replaced}\n\n{} takes its place, here and in \
+			 Terminal. Gooey can't bring the old one back.",
+			revset.label()
+		);
+		Gooey::ask_for_good("Replace Your Log", "Replace", words, false, window, cx, move |_, cx| make(cx));
+	}
+
+	fn ask_to_remove_revset(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(open) = self.ready() else {
+			return;
+		};
+		let label = revset.label();
+		let users = open.session.read(cx).revsets.as_ref().map(|revsets| revsets.users_of(label)).unwrap_or_default();
+		let broken = RevsetView::broken(label, &users).map(|broken| format!("\n\n{broken}")).unwrap_or_default();
+		let words = format!(
+			"{label} goes from your jj settings, so it's gone in Terminal and in your other repositories too. Your \
+			 changes stay as they are.\n\nIt stands for: {}{broken}",
+			Self::in_sight(&revset.text)
+		);
+		let (session, revset) = (open.session.clone(), revset.clone());
+		Gooey::ask_for_good("Remove Revset", "Remove", words, false, window, cx, move |_, cx| {
+			let revset = revset.clone();
+			Self::write_settings(&session, cx, async move |jj| jj.remove_revset(&revset).await);
+		});
+	}
+
+	/// writes the settings of jj in the background, where it also goes on when the window closes
+	fn write_settings(
+		session: &Entity<Session>,
+		cx: &mut App,
+		write: impl AsyncFnOnce(jj::Repository) -> Result<Revsets, Failure> + 'static,
+	) {
+		let Some(repository) = session.read(cx).repository.jj().cloned() else {
+			return;
+		};
+		let session = session.clone();
+		cx.spawn(async move |cx| {
+			let written = write(repository).await;
+			session.update(cx, |session, cx| match written {
+				Ok(revsets) => session.take_revsets(revsets, cx),
+				Err(failure) => session.report_failure(failure, cx),
+			});
+		})
+		.detach();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use {
+		crate::{
+			sandbox::Sandbox,
+			ui::{main_window::Shown, revset_view::RevsetView},
+		},
+		gpui::{Entity, Modifiers, TestAppContext},
+		std::path::{Path, PathBuf},
+	};
+
+	impl Shown<'_> {
+		fn click_on(&mut self, selector: &'static str) {
+			self.click(selector, Modifiers::none());
+		}
+
+		fn revset_view(&mut self) -> Option<Entity<RevsetView>> {
+			self.main.read_with(self.cx, |main, _| main.revset_view())
+		}
+
+		/// the revsets in the order of the sidebar, with a star in front of the default and a bar around the lit one
+		fn revsets(&mut self) -> Vec<String> {
+			self.cx.run_until_parked();
+			self.main.read_with(self.cx, |main, cx| {
+				let open = main.ready().expect("open");
+				let revsets = open.session.read(cx).revsets.as_ref().expect("revsets");
+				let rows = revsets.all.iter().map(|revset| {
+					let star = if revsets.is_default(revset) { "*" } else { "" };
+					let bar = if main.is_revset_lit(revset, open, cx) { "|" } else { "" };
+					format!("{bar}{star}{}{bar}", revset.label())
+				});
+				rows.collect()
+			})
+		}
+
+		/// the words of the changes in the history, and what it says instead
+		fn history_says(&mut self) -> (Vec<String>, Option<String>) {
+			self.main.read_with(self.cx, |main, cx| main.ready().expect("open").history.read(cx).told())
+		}
+
+		#[track_caller]
+		fn until_history(&mut self, expected: &[&str]) {
+			self.until("the history", |shown| (shown.history_says().0 == expected).then_some(()));
+		}
+
+		/// lets the pause after the last key go by and waits for what jj says
+		fn checked(&mut self) -> Entity<RevsetView> {
+			let view = self.revset_view().expect("the view");
+			self.cx.executor().advance_clock(RevsetView::PAUSE);
+			self.until("looked", |shown| view.read_with(shown.cx, |view, _| (!view.is_looking()).then_some(())));
+			view
+		}
+
+		fn typed(&mut self, view: &Entity<RevsetView>) -> String {
+			view.read_with(self.cx, |view, cx| view.typed(cx))
+		}
+	}
+
+	impl Sandbox {
+		/// a change with a bookmark, one above it, and the empty one that is current
+		fn with_revsets(&self) -> PathBuf {
+			let folder = self.jj_repository("clone");
+			self.jj_commit(&folder, "one");
+			self.jj_commit(&folder, "two");
+			self.jj(&folder, &["bookmark", "create", "topic", "--revision=@--"]);
+			folder
+		}
+
+		fn revset(&self, folder: &Path, name: &str, text: &str) {
+			let repository = self.open_jj(folder);
+			smol::block_on(repository.save_revset(None, Some(name), text)).expect("saved");
+		}
+	}
+
+	#[test]
+	fn write_revset_test_new_one_is_typed_checked_and_shown() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.place("heading New Revset");
+		shown.cx.simulate_input("my own");
+		shown.cx.simulate_keystrokes("tab");
+		shown.cx.simulate_input("topi");
+		// nothing was asked yet, and the first name goes in with a key
+		let view = shown.revset_view().expect("the view");
+		view.read_with(shown.cx, |view, _| assert!(view.is_looking()));
+		shown.place("suggestion topic");
+		shown.cx.simulate_keystrokes("tab");
+		assert_eq!(shown.typed(&view), "topic");
+		shown.checked();
+		assert_eq!(view.read_with(shown.cx, |view, _| view.counted()), "Shows 1 change right now");
+		shown.place("found 0");
+		shown.click_on("save revset");
+		shown.until("closed", |shown| shown.revset_view().is_none().then_some(()));
+		assert_eq!(shown.revsets(), ["*Default Log", "|my-own|"]);
+		shown.until_history(&["one"]);
+		// the history itself leads back to everything
+		shown.click_on("Workspace History");
+		assert_eq!(shown.revsets(), ["|*Default Log|", "my-own"]);
+		shown.until_history(&["(empty) (no description set)", "two", "one", "root()"]);
+	}
+
+	#[test]
+	fn put_revset_aside_test_half_written_one_waits_until_it_is_saved_or_called_off() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.cx.simulate_keystrokes("tab");
+		shown.cx.simulate_input("topic | ");
+		shown.click_on("Workspace History");
+		assert!(shown.revset_view().is_none());
+		shown.click_on("Revsets New Revset");
+		let view = shown.revset_view().expect("the view");
+		assert_eq!(shown.typed(&view), "topic |");
+		shown.click_on("cancel revset");
+		shown.until("closed", |shown| shown.revset_view().is_none().then_some(()));
+		shown.click_on("Revsets New Revset");
+		let view = shown.revset_view().expect("the view");
+		assert_eq!(shown.typed(&view), "");
+	}
+
+	#[test]
+	fn write_revset_test_refused_text_stays_and_cannot_be_saved_over_another_name() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "taken", "@");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.place("heading New Revset");
+		shown.cx.simulate_input("taken");
+		shown.place("wrong name");
+		shown.cx.simulate_input("2");
+		shown.cx.simulate_keystrokes("tab");
+		shown.cx.simulate_input("nosuch | @");
+		let view = shown.checked();
+		shown.place("jj refuses");
+		shown.click_on("save revset");
+		shown.until("refused", |shown| view.read_with(shown.cx, |view, _| (!view.is_saving()).then_some(())));
+		assert_eq!(
+			(shown.typed(&view), shown.revsets()),
+			(String::from("nosuch | @"), vec![String::from("*Default Log"), String::from("taken"),])
+		);
+		// a name that a bookmark has is allowed, with a word about what it does
+		view.update_in(shown.cx, |view, window, cx| view.rename("topic", window, cx));
+		shown.place("name warning");
+		shown.click_on("cancel revset");
+		assert!(shown.revset_view().is_none());
+	}
+
+	#[test]
+	fn write_revset_test_only_the_last_text_counts_and_only_after_a_pause() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.place("heading New Revset");
+		let view = shown.revset_view().expect("the view");
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("nosuch", window, cx));
+		shown.cx.executor().advance_clock(RevsetView::PAUSE / 2);
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("all()", window, cx));
+		shown.cx.executor().advance_clock(RevsetView::PAUSE / 2);
+		shown.cx.run_until_parked();
+		view.read_with(shown.cx, |view, _| assert!(view.is_looking()));
+		shown.checked();
+		assert_eq!(view.read_with(shown.cx, |view, _| view.counted()), "Shows 4 changes right now");
+		// what the repository becomes is counted too
+		sandbox.jj(&folder, &["new"]);
+		shown.settle();
+		shown.checked();
+		assert_eq!(view.read_with(shown.cx, |view, _| view.counted()), "Shows 5 changes right now");
+	}
+
+	#[test]
+	fn revset_menu_test_default_moves_and_a_removed_one_is_asked_about() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "single", "topic");
+		sandbox.revset(&folder, "user", "single | @");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets single");
+		shown.until_history(&["one"]);
+		assert_eq!(shown.revsets(), ["*Default Log", "|single|", "user"]);
+		// edit, make default and remove
+		shown.open_menu("Revsets single");
+		shown.cx.simulate_keystrokes("down down enter");
+		shown.until("the default", |shown| (shown.revsets()[1] == "|*single|").then_some(()));
+		shown.click_on("Workspace History");
+		shown.until_history(&["one"]);
+		assert_eq!(shown.revsets(), ["Default Log", "|*single|", "user"]);
+		// the default one has no entry to remove it, so the last one is the one to edit it
+		shown.open_menu("Revsets single");
+		shown.cx.simulate_keystrokes("up enter");
+		shown.place("heading Edit Revset");
+		shown.click_on("cancel revset");
+		shown.open_menu("Revsets Default Log");
+		shown.cx.simulate_keystrokes("down down enter");
+		shown.until("the default", |shown| (shown.revsets()[0] == "|*Default Log|").then_some(()));
+		shown.open_menu("Revsets single");
+		shown.cx.simulate_keystrokes("up enter");
+		assert!(shown.asks());
+		assert_eq!(shown.revsets().len(), 3);
+		shown.place(
+			"question single goes from your jj settings, so it's gone in Terminal and in your other repositories too. \
+			 Your changes stay as they are.\n\nIt stands for: topic\n\nuser uses single and won't work without it.",
+		);
+		shown.click_on("clear-entries");
+		shown.until("gone", |shown| (shown.revsets() == ["|*Default Log|", "user"]).then_some(()));
+	}
+
+	#[test]
+	fn revset_wanted_test_one_whose_bookmark_is_gone_stays_with_its_error_and_can_be_corrected() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "single", "topic");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets single");
+		shown.until_history(&["one"]);
+		sandbox.jj(&folder, &["bookmark", "delete", "topic"]);
+		shown.settle();
+		shown.place("edit revset");
+		let failure = shown.history_says().1.expect("an error");
+		assert!(failure.contains("`topic` doesn't exist"), "{failure}");
+		assert_eq!(shown.revsets(), ["*Default Log", "|single|"]);
+		shown.click_on("edit revset");
+		shown.place("heading Edit Revset");
+		let view = shown.checked();
+		assert_eq!(shown.typed(&view), "topic");
+		view.update_in(shown.cx, |view, window, cx| view.rewrite("none()", window, cx));
+		shown.checked();
+		shown.click_on("save revset");
+		shown.until("closed", |shown| shown.revset_view().is_none().then_some(()));
+		shown.until("empty", |shown| (shown.history_says() == (Vec::new(), None)).then_some(()));
+	}
+
+	#[test]
+	fn lines_test_what_another_window_or_the_terminal_changes_comes_in_with_a_refresh() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		sandbox.revset(&folder, "single", "topic");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets single");
+		shown.until_history(&["one"]);
+		sandbox.jj(&folder, &["config", "set", "--user", "revset-aliases.single", "topic+"]);
+		sandbox.jj(&folder, &["config", "set", "--user", "revset-aliases.another", "@"]);
+		shown.settle();
+		shown.until_history(&["two"]);
+		assert_eq!(shown.revsets(), ["*Default Log", "another", "|single|"]);
+		sandbox.jj(&folder, &["config", "unset", "--user", "revset-aliases.single"]);
+		shown.settle();
+		assert_eq!(shown.revsets(), ["|*Default Log|", "another"]);
+		// a log that has no name belongs to none of the rows, and another default asks before it replaces that
+		sandbox.jj(&folder, &["config", "set", "--user", "revsets.log", "topic | @"]);
+		shown.settle();
+		shown.until_history(&["(empty) (no description set)", "one"]);
+		assert_eq!(shown.revsets(), ["Default Log", "another"]);
+		shown.open_menu("Revsets Default Log");
+		shown.cx.simulate_keystrokes("down down enter");
+		assert!(shown.asks());
+		shown.click_on("clear-entries");
+		shown.until("the default", |shown| (shown.revsets()[0] == "|*Default Log|").then_some(()));
+	}
+	#[test]
+	fn insert_test_list_and_keys_write_where_the_cursor_is() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_revsets();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		shown.click_on("Revsets New Revset");
+		shown.click_on("write author");
+		let view = shown.revset_view().expect("the view");
+		assert_eq!(shown.typed(&view), "author()");
+		// the cursor is between the parentheses, where the names of the people fit
+		shown.cx.simulate_input("Te");
+		shown.place("suggestion Test Author");
+		shown.cx.simulate_keystrokes("down enter");
+		assert_eq!(shown.typed(&view), "author(\"Test Author\")");
+		// the key took the name and did not save
+		assert!(shown.revset_view().is_some());
+		shown.cx.simulate_keystrokes("end");
+		shown.cx.simulate_input(" & auth");
+		shown.place("suggestion author()");
+		shown.cx.simulate_keystrokes("tab");
+		assert_eq!(shown.typed(&view), "author(\"Test Author\") & author()");
+		// what was offered before the field was left is not put in when i am back
+		shown.cx.simulate_keystrokes("end");
+		shown.cx.simulate_input(" | top");
+		shown.place("suggestion topic");
+		shown.cx.simulate_keystrokes("escape tab shift-tab tab");
+		assert_eq!(shown.typed(&view), "author(\"Test Author\") & author() | top");
+	}
+}

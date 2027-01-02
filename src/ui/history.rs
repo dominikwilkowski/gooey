@@ -12,13 +12,14 @@ use {
 		session::{Refreshed, Session},
 	},
 	crate::{
+		jj::{Revset, Revsets},
 		query::Query,
 		vcs::{Commit, Failure, Head, Immutable, NamedGraph, NamedRow, References, Repository, Search, Tool, Waiting},
 	},
 	gpui::{
-		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
-		IntoElement, ParentElement, Pixels, Render, Role, ScrollStrategy, SharedString, Styled, StyledText, Subscription,
-		Task, Text, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, uniform_list, white,
+		App, AppContext, ClipboardItem, Context, Div, Empty, Entity, EventEmitter, FocusHandle, FontWeight, HighlightStyle,
+		Hsla, IntoElement, ParentElement, Pixels, Render, Role, ScrollStrategy, SharedString, Styled, StyledText,
+		Subscription, Task, Text, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, uniform_list, white,
 	},
 	gpui_base::{ScrollBounce, TextSelection},
 	gpui_component::{
@@ -36,7 +37,7 @@ use {
 	smol::future,
 	std::{
 		cell::Cell,
-		collections::HashMap,
+		collections::{BTreeSet, HashMap},
 		ffi::{OsStr, OsString},
 		ops::Range,
 		os::unix::ffi::OsStrExt,
@@ -112,6 +113,12 @@ enum Scope {
 		name: OsString,
 		follows: Option<OsString>,
 	},
+	/// what one of my revsets finds, or the default log without a name
+	/// the text is what is read, so that what jj says about it is about what i typed
+	Revset {
+		name: Option<String>,
+		text: String,
+	},
 	Found(Search),
 	/// the commits whose hash begins with these digits, or the change id of jj with these letters
 	Commit(String),
@@ -149,6 +156,7 @@ impl Scope {
 				let names = names.map(OsString::as_os_str).collect::<Vec<_>>();
 				repository.history_of(&names, skip, count).await
 			}
+			Self::Revset { text, .. } => repository.jj().ok_or(Failure::OnlyIn(Tool::Jj))?.graph(text, skip, count).await,
 			Self::Found(search) => repository.search(search, skip, count).await,
 			Self::Commit(digits) => repository.beginning_with(digits, skip, count).await,
 		}
@@ -184,13 +192,14 @@ impl Scope {
 		let title = match self {
 			Self::Everything => String::from(match tool {
 				Tool::Git => "All Branches and Tags",
-				Tool::Jj => "Default Log",
+				Tool::Jj => Revset::DEFAULT_LOG,
 			}),
 			Self::Branch { name, follows } => {
 				let name = tool.short_name(name);
 				let follows = follows.as_ref().map(|follows| format!(" \u{203a} {}", tool.short_name(follows)));
 				return (format!("{name}{}", follows.unwrap_or_default()), name.len());
 			}
+			Self::Revset { name, .. } => name.clone().unwrap_or_else(|| String::from(Revset::DEFAULT_LOG)),
 			Self::Found(Search::File(path)) => format!("History of {}", path.display()),
 			Self::Found(Search::Message(words)) => format!("{}: {words}", Kind::Message.label(tool)),
 			Self::Found(Search::Author(words)) => format!("{}: {words}", Kind::Author.label(tool)),
@@ -352,6 +361,7 @@ struct Seen {
 	head: Option<Head>,
 	/// the state of a repository of jj, where a change can be written anew while no name moves
 	operation: Option<String>,
+	revsets: Option<Revsets>,
 }
 
 impl Seen {
@@ -360,6 +370,7 @@ impl Seen {
 			references: session.references.ready().cloned(),
 			head: session.status.ready().map(|status| status.head.clone()),
 			operation: session.operation.clone(),
+			revsets: session.revsets.clone(),
 		}
 	}
 
@@ -478,6 +489,11 @@ struct Part {
 	waiting: Option<HashMap<String, Waiting>>,
 	is_similar: bool,
 }
+
+/// a revset that is to be edited, or the default log without a name
+pub struct RevsetWanted(pub Option<String>);
+
+impl EventEmitter<RevsetWanted> for History {}
 
 /// the list of commits on the left, and the commit that is selected in it on the right
 pub struct History {
@@ -618,6 +634,46 @@ impl History {
 		}
 	}
 
+	/// shows what one of the revsets finds
+	pub fn show_revset(&mut self, revset: &Revset, window: &mut Window, cx: &mut Context<Self>) {
+		let scope = Scope::Revset { name: revset.name.clone(), text: revset.text.clone() };
+		if scope != self.scope {
+			self.selected = None;
+			self.show_unsearched(scope, window, cx);
+		}
+	}
+
+	/// the name of the revset that is shown, where the default log has none, also where it shows as what the log shows
+	/// by itself
+	pub fn revset<'app>(&'app self, cx: &'app App) -> Option<Option<&'app str>> {
+		match &self.scope {
+			Scope::Revset { name, .. } => Some(name.as_deref()),
+			Scope::Everything => {
+				let revset = self.session.read(cx).revsets.as_ref()?.default()?;
+				Some(revset.name.as_deref())
+			}
+			_ => None,
+		}
+	}
+
+	/// whether it is the history of a branch or of a revset, from where the sidebar leads back to the whole one
+	pub fn is_of_one(&self) -> bool {
+		matches!(self.scope, Scope::Branch { .. } | Scope::Revset { .. })
+	}
+
+	/// the words of what is listed, and the error above it
+	#[cfg(test)]
+	pub fn told(&self) -> (Vec<String>, Option<String>) {
+		let words = self.commits.iter().map(|listed| listed.commit.words()).collect();
+		(words, self.failure.as_ref().map(ToString::to_string))
+	}
+
+	/// the names and the addresses of everybody whose commits are in the list, each once
+	pub fn authors(&self) -> BTreeSet<String> {
+		let texts = self.commits.iter().flat_map(|listed| [&listed.commit.author, &listed.commit.email]);
+		texts.map(|text| text.to_string_lossy().into_owned()).filter(|text| !text.is_empty()).collect()
+	}
+
 	/// a branch whose history is shown has another name from here on, both in full
 	pub fn rename(&mut self, from: &OsStr, to: &OsStr) {
 		if let Scope::Branch { name, .. } = &mut self.scope
@@ -681,6 +737,15 @@ impl History {
 				&& now.references.is_some()
 			{
 				self.scope = now.branch(name).unwrap_or(Scope::Everything);
+			}
+			// one that was edited shows what it is now, and so does the log after one that was removed
+			if let Scope::Revset { name, text } = &mut self.scope
+				&& let Some(revsets) = &now.revsets
+			{
+				match revsets.find(name.as_deref()) {
+					Some(revset) => text.clone_from(&revset.text),
+					None => self.scope = Scope::Everything,
+				}
 			}
 			self.badges = Badges::of(&now, self.tool(cx));
 			self.seen = Some(now);
@@ -1037,6 +1102,15 @@ impl History {
 				let length = title.len();
 				(title, length)
 			}
+			// my settings can have a text of their own for the log, which is none of the revsets
+			Scope::Everything if let Some(revsets) = &self.session.read(cx).revsets => {
+				let title = match revsets.default() {
+					Some(revset) => String::from(revset.label()),
+					None => String::from("Log from Your jj Settings"),
+				};
+				let length = title.len();
+				(title, length)
+			}
 			scope => scope.title(self.tool(cx)),
 		}
 	}
@@ -1054,6 +1128,7 @@ impl History {
 			(Scope::Branch { name, .. }, _) if name.as_bytes().starts_with(b"refs/tags/") => IconName::Tag,
 			(Scope::Branch { .. }, Tool::Git) => IconName::GitBranch,
 			(Scope::Branch { .. }, Tool::Jj) => IconName::Bookmark,
+			(Scope::Revset { .. }, _) => IconName::List,
 			_ => IconName::GitCommitHorizontal,
 		};
 		let quiet = HighlightStyle {
@@ -1132,7 +1207,21 @@ impl History {
 			let text = Text::new("message".into(), text.into());
 			div().p_3().text_color(color).child(text)
 		};
-		let failure = self.failure.as_ref().map(|error| message(error.to_string(), theme.danger).flex_none());
+		let failure = self.failure.as_ref().map(|error| {
+			let revset = self.revset(cx).and_then(|name| self.session.read(cx).revsets.as_ref()?.find(name));
+			// what the settings of a repository say is not the app's to write
+			let edit = revset.filter(|revset| revset.is_mine || revset.name.is_none()).map(|revset| {
+				let name = revset.name.clone();
+				let edit = Button::new("edit-revset").debug_selector(|| String::from("edit revset")).label("Edit\u{2026}");
+				let edit = edit.small().on_click(cx.listener(move |_, _, _, cx| cx.emit(RevsetWanted(name.clone()))));
+				h_flex().px_3().pb_3().child(edit)
+			});
+			let failed = message(error.to_string(), theme.danger).when(revset.is_some(), |message| {
+				// jj points at a place in the text by signs that stand below it
+				message.font_family(theme.mono_font_family.clone()).text_sm()
+			});
+			v_flex().flex_none().child(failed).children(edit)
+		});
 		let content = if !self.commits.is_empty() {
 			let rows = cx.processor(|this: &mut Self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>| {
 				this.read_on(range.end, cx);
@@ -1159,7 +1248,7 @@ impl History {
 			div().into_any_element()
 		} else if !self.pages.ended {
 			message(String::from("Loading history\u{2026}"), theme.muted_foreground).into_any_element()
-		} else if self.scope == Scope::Everything {
+		} else if self.scope == Scope::Everything && self.tool(cx) == Tool::Git {
 			message(String::from("No commits yet"), theme.muted_foreground).into_any_element()
 		} else {
 			let nothing = match self.tool(cx) {
@@ -1797,7 +1886,7 @@ mod tests {
 			let repository = sandbox.open(folder);
 			let references = smol::block_on(repository.references()).expect("references");
 			let status = smol::block_on(repository.status()).expect("status");
-			Self::of(&Seen { references: Some(references), head: Some(status.head), operation: None }, Tool::Git)
+			Self::of(&Seen { references: Some(references), head: Some(status.head), ..Seen::default() }, Tool::Git)
 		}
 	}
 
