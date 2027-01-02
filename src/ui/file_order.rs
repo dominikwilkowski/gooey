@@ -70,7 +70,8 @@ impl FileOrder {
 		}
 		let mut names = [one.0, other.0].map(|path| path.components().peekable());
 		let [mine, theirs] = &mut names;
-		while mine.peek().is_some() && mine.peek() == theirs.peek() {
+		// the last part is the file, which can have the name of a folder beside it that took its place
+		while mine.clone().nth(1).is_some() && theirs.clone().nth(1).is_some() && mine.peek() == theirs.peek() {
 			mine.next();
 			theirs.next();
 		}
@@ -218,5 +219,31 @@ mod tests {
 			}
 			shown.click("sort Status", Modifiers::none());
 		}
+	}
+
+	#[test]
+	fn in_tree_test_file_that_became_a_folder_has_one_place_among_all_the_others() {
+		let changed = [
+			FileRow::file("m", None, Some(Change::Deleted)),
+			FileRow::untracked("m/one"),
+			FileRow::modified("b"),
+			FileRow::file("m.rs", Some(Change::Added), None),
+			FileRow::modified("n/x"),
+			FileRow::untracked("z"),
+		];
+		for is_reversed in [false, true] {
+			let order = FileOrder { column: Column::Status, is_reversed };
+			let is_first =
+				|one: &FileStatus, other: &FileStatus| order.in_tree((&one.path, Some(one)), (&other.path, Some(other)));
+			// a sort ends the app where three files go round in a circle, which it only notices in a longer list
+			for (one, other) in changed.iter().flat_map(|one| changed.iter().map(move |other| (one, other))) {
+				for third in changed.iter().filter(|third| is_first(other, third).is_lt()) {
+					assert!(is_first(one, other).is_ge() || is_first(one, third).is_lt(), "{one:?} {other:?} {third:?}");
+				}
+			}
+		}
+		let order = Some(FileOrder { column: Column::Status, is_reversed: false });
+		let names = FileOrder::names(order, FileView::Tree, &changed, &[]);
+		assert_eq!(names, ["m/", "one", "n/", "x", "m.rs", "b", "m", "z"]);
 	}
 }
