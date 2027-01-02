@@ -31,6 +31,7 @@ mod draft;
 mod dragged;
 mod dropping;
 mod evolution_view;
+mod file_order;
 mod file_row;
 mod file_tree;
 mod folder_field;

@@ -12,6 +12,7 @@ use {
 		describe_area::DescribeArea,
 		diff_colors::{ColoredRows, DiffedFile},
 		diff_row::{DiffRow, Place},
+		file_order::FileOrder,
 		file_row::{FileRow, Meant, Shown},
 		off::Off,
 		open_menu::{DropdownMenu, OpenMenu},
@@ -259,6 +260,8 @@ pub struct WorkingCopy {
 	/// what shows of that file while it is in conflict
 	resolving: Entity<Resolving>,
 	view: FileView,
+	/// what the files are sorted by, and by their names without it
+	pub(super) order: Option<FileOrder>,
 	/// the folders of the file tree that are closed, each by its whole name
 	closed: BTreeSet<String>,
 	/// whether the lines of a chunk are thrown away without a question
@@ -341,6 +344,7 @@ impl WorkingCopy {
 			picked: Picked::default(),
 			selection: None,
 			view,
+			order: None,
 			closed,
 			lines_unasked,
 			tracked: Vec::new(),
@@ -400,7 +404,7 @@ impl WorkingCopy {
 	}
 
 	/// makes the lines of the file list anew, and lets go of every file that is not among them anymore
-	fn lay_out(&mut self, cx: &mut Context<Self>) {
+	pub(super) fn lay_out(&mut self, cx: &mut Context<Self>) {
 		let session = self.session.read(cx);
 		let mut files = Cow::from(session.files());
 		let listed = files.iter().map(|file| &file.path).collect::<BTreeSet<_>>();
@@ -414,7 +418,7 @@ impl WorkingCopy {
 		}
 		let closed = &self.closed;
 		let is_open = |folder: &str| !closed.contains(folder);
-		self.rows = FileRow::of(self.view, &files, &self.tracked, is_open);
+		self.rows = FileRow::of(self.view, self.order, &files, &self.tracked, is_open);
 		if let Some(Ok(saved)) = &session.saved {
 			self.rows.extend(saved.left_out.iter().map(|file| FileRow::LeftOut {
 				path: file.path.clone(),
@@ -1319,16 +1323,7 @@ impl WorkingCopy {
 				ScrollBounce::new("bounce", &self.files_scroll, rows).into_any_element()
 			}
 		};
-		let columns = h_flex()
-			.flex_none()
-			.h(px(22.))
-			.px_2()
-			.border_b_1()
-			.border_color(theme.border)
-			.text_xs()
-			.text_color(theme.muted_foreground)
-			.child(div().w(px(if self.current.is_some() { 50. } else { 76. })).pl_2().child("Status"))
-			.child("Filename");
+		let columns = self.columns(if self.current.is_some() { 50. } else { 76. }, cx);
 		let list = div()
 			.id("file-list")
 			.key_context("Files")

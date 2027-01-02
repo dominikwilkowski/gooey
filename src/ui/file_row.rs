@@ -1,5 +1,8 @@
 use {
-	super::tree::{TreeKind, TreeRow},
+	super::{
+		file_order::FileOrder,
+		tree::{TreeKind, TreeRow},
+	},
 	crate::{
 		git::{Action, NewPattern},
 		jj,
@@ -58,9 +61,19 @@ impl FileRow {
 	/// the lines of the list: the changed files by their whole names, or in their folders, where every file that
 	/// git tracks stands beside them when all files are asked for
 	/// the tracked files come in the order of a tree, and only the folders that are open show what is in them
-	pub fn of(view: FileView, changed: &[FileStatus], tracked: &[PathBuf], is_open: impl Fn(&str) -> bool) -> Vec<Self> {
+	pub fn of(
+		view: FileView,
+		order: Option<FileOrder>,
+		changed: &[FileStatus],
+		tracked: &[PathBuf],
+		is_open: impl Fn(&str) -> bool,
+	) -> Vec<Self> {
 		if view == FileView::List {
-			let files = changed.iter().map(|file| Self::File {
+			let mut changed = Vec::from_iter(changed);
+			if let Some(order) = order {
+				changed.sort_by(|one, other| order.in_list((&one.path, Some(one)), (&other.path, Some(other))));
+			}
+			let files = changed.into_iter().map(|file| Self::File {
 				depth: 0,
 				label: file.path.to_string_lossy().into_owned(),
 				change: Some(file.clone()),
@@ -83,6 +96,9 @@ impl FileRow {
 			}
 		}
 		listed.extend(changed.map(|file| (file.path.as_path(), Some(file))));
+		if let Some(order) = order {
+			listed.sort_by(|one, other| order.in_tree(*one, *other));
+		}
 		// a repository of its own that git doesn't track is one line with a slash at its end, and no folder here
 		let names = listed.iter().map(|(path, _)| String::from(path.to_string_lossy().trim_end_matches('/')));
 		let rows = TreeRow::of(&names.collect::<Vec<_>>(), is_open).into_iter();
@@ -304,7 +320,7 @@ mod tests {
 		let mut solved = FileRow::file("solved", None, None);
 		solved.is_gone = true;
 		let changed = [FileRow::modified("changed"), solved.clone()];
-		let rows = FileRow::of(FileView::List, &changed, &[], |_| true);
+		let rows = FileRow::of(FileView::List, None, &changed, &[], |_| true);
 		let picked = changed.iter().map(Shown::of).collect::<BTreeSet<_>>();
 		for on in [None, Some(Shown::of(&changed[0])), Some(Shown::of(&solved))] {
 			assert_eq!(Meant::of(&rows, &picked, on.as_ref()).files, [&changed[0]]);
@@ -352,7 +368,7 @@ mod tests {
 		fn drawn(view: FileView, changed: &[FileStatus], tracked: &[&str], closed: &[&str]) -> Vec<String> {
 			let mut tracked = tracked.iter().map(PathBuf::from).collect::<Vec<_>>();
 			tracked.sort_by(|one, other| Self::in_tree(one, other));
-			let rows = Self::of(view, changed, &tracked, |folder| !closed.contains(&folder));
+			let rows = Self::of(view, None, changed, &tracked, |folder| !closed.contains(&folder));
 			let drawn = rows.iter().map(|row| match row {
 				Self::Folder { depth, label, is_open, .. } => {
 					let sign = if *is_open { "v" } else { ">" };
@@ -510,7 +526,7 @@ mod tests {
 		);
 		// the two lines of the file that is listed twice are its two changes, in the order they came in
 		let tracked = tracked.map(PathBuf::from);
-		let rows = FileRow::of(FileView::AllFiles, &changed, &tracked, |_| true);
+		let rows = FileRow::of(FileView::AllFiles, None, &changed, &tracked, |_| true);
 		let twice = rows.iter().filter_map(FileRow::change);
 		let twice = twice.filter(|file| file.path.ends_with("gone.rs"));
 		assert_eq!(twice.collect::<Vec<_>>(), [&gone, &FileRow::untracked("src/gone.rs")]);
@@ -523,7 +539,7 @@ mod tests {
 	fn of_test_repository_of_its_own_that_git_does_not_track_is_one_line_with_its_name() {
 		let inner = [FileRow::untracked("libs/inner/")];
 		for view in [FileView::Tree, FileView::AllFiles] {
-			let rows = FileRow::of(view, &inner, &[], |_| true);
+			let rows = FileRow::of(view, None, &inner, &[], |_| true);
 			assert_eq!(FileRow::drawn(view, &inner, &[], &[]), ["v libs", "  inner *"]);
 			// what is done with it still goes by the name that git has for it
 			let change = rows.iter().find_map(FileRow::change).expect("a line");
@@ -611,7 +627,7 @@ mod tests {
 			let mut tracked = tracked.to_vec();
 			tracked.sort_by(|one, other| FileRow::in_tree(one, other));
 			for view in [FileView::List, FileView::Tree, FileView::AllFiles] {
-				let rows = FileRow::of(view, &changed, &tracked, |_| true);
+				let rows = FileRow::of(view, None, &changed, &tracked, |_| true);
 				let with_change = rows.iter().filter_map(FileRow::change);
 				let with_change = with_change.map(|file| &file.path).collect::<BTreeSet<_>>();
 				assert_eq!(with_change, changed.iter().map(|file| &file.path).collect(), "{round} {view:?}");
@@ -641,7 +657,7 @@ mod tests {
 		tracked.sort_by(|one, other| FileRow::in_tree(one, other));
 		let changed = (0..2000).map(|number| FileRow::modified(&format!("new {number}/file")));
 		let changed = changed.collect::<Vec<_>>();
-		let rows = FileRow::of(FileView::AllFiles, &changed, &tracked, |_| true);
+		let rows = FileRow::of(FileView::AllFiles, None, &changed, &tracked, |_| true);
 		// the tracked files, their 20 folders with 1000 folders in them, and the changed files with a folder each
 		assert_eq!(rows.len(), 100_000 + 20 + 1000 + 2000 + 2000);
 	}
@@ -650,7 +666,7 @@ mod tests {
 	fn of_test_tick_box_of_a_picked_file_means_every_picked_file_and_any_other_only_its_own() {
 		let changed =
 			[FileRow::modified("a"), FileRow::modified("dir/b"), FileRow::untracked("dir/b"), FileRow::modified("dir/c")];
-		let rows = FileRow::of(FileView::Tree, &changed, &[], |_| true);
+		let rows = FileRow::of(FileView::Tree, None, &changed, &[], |_| true);
 		let shown = |index: usize| Shown::of(&changed[index]);
 		let picked = BTreeSet::from([shown(0), shown(2)]);
 		let paths = |on: Option<usize>, picked: &BTreeSet<Shown>| {
@@ -669,7 +685,7 @@ mod tests {
 		// with nothing picked a key means nothing
 		assert_eq!(paths(None, &BTreeSet::new()), []);
 		// a picked file that is out of sight in a closed folder is never meant
-		let closed = FileRow::of(FileView::Tree, &changed, &[], |_| false);
+		let closed = FileRow::of(FileView::Tree, None, &changed, &[], |_| false);
 		let meant = Meant::of(&closed, &picked, None);
 		assert_eq!(meant.files, [&changed[0]]);
 	}
@@ -679,7 +695,7 @@ mod tests {
 		let changed = [FileRow::modified("dir/b"), FileRow::modified("z"), FileRow::modified("dir/sub/c")];
 		let tracked = [PathBuf::from("a"), PathBuf::from("dir/sub/d")];
 		// a, dir, b, sub, c, d, z
-		let rows = FileRow::of(FileView::AllFiles, &changed, &tracked, |_| true);
+		let rows = FileRow::of(FileView::AllFiles, None, &changed, &tracked, |_| true);
 		let shown = |index: usize| Shown::of(&changed[index]);
 		let neighbor = |from: Option<usize>, forward: bool| {
 			let from = from.map(shown);
