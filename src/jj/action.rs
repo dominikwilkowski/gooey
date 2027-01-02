@@ -1,7 +1,7 @@
 use {
 	super::{
-		Fix, Leaving, Named, Naming, NewWorkspace, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen,
-		Step, Trouble, operations::Operation,
+		Fix, Leaving, LeftOut, Named, Naming, NewWorkspace, Part, Parts, Push, Remoting, Repository, Resolution, Restored,
+		Seen, Step, Trouble, operations::Operation,
 	},
 	crate::{
 		activities::Stops,
@@ -300,15 +300,33 @@ impl Repository {
 		// another window can be at work here for as long as a remote takes
 		let alone = Runner::unless_stopped(self.git.alone(), stopped, false).await;
 		let alone = Arc::new(alone.unwrap_or(Err(Failure::Stopped))?);
-		self.save_alone(&alone).await?;
+		let left_out = self.save_alone(&alone).await?.left_out;
+		let done = self.carry_out(action, &left_out, &alone, stopped).await?;
+		if let Done::Made { back, .. } = &done {
+			self.made().push(back.clone());
+		}
+		Ok(done)
+	}
+
+	async fn carry_out(
+		&self,
+		action: Action,
+		left_out: &[LeftOut],
+		alone: &Arc<File>,
+		stopped: &Receiver<()>,
+	) -> Result<Done, Failure> {
 		match action {
-			Action::New(target) => self.run_on("new", &target, &alone).await,
-			Action::Edit(target) => self.run_on("edit", &target, &alone).await,
+			Action::New(target) => self.run_on("new", &target, alone).await,
+			Action::Edit(target) => {
+				self.check_that_it_is_one(&target).await?;
+				self.check_the_way_to(&target, left_out).await?;
+				self.run_on("edit", &target, alone).await
+			}
 			Action::Describe { target, was, message } => {
 				self.check_that_it_is_one(&target).await?;
 				self.check_description(&target, &was).await?;
 				let describe = Invocation::jj(Effect::Writes, self.folder(), &["describe"]).option("--message", message);
-				self.run_quietly(describe.operand(target.revset())?, &alone).await
+				self.run_quietly(describe.operand(target.revset())?, alone).await
 			}
 			Action::Commit { change, was, message } => {
 				if self.ask_about(&Target::Current, "change_id").await? != change.as_bytes() {
@@ -316,14 +334,14 @@ impl Repository {
 				}
 				self.check_description(&Target::Current, &was).await?;
 				let commit = Invocation::jj(Effect::Writes, self.folder(), &["commit"]).option("--message", message);
-				self.run_quietly(commit, &alone).await
+				self.run_quietly(commit, alone).await
 			}
 			Action::Fetch(remotes) => {
 				let mut failed = None;
 				for remote in remotes {
 					let fetch = Invocation::jj(Effect::Writes, self.folder(), &["git", "fetch"]);
 					let fetch = fetch.option("--remote", Self::exactly(&remote));
-					match self.on_a_remote(fetch, &alone, stopped).await {
+					match self.on_a_remote(fetch, alone, stopped).await {
 						Ok(()) => {}
 						Err(Failure::Stopped) => return Err(Failure::Stopped),
 						// one that can't be reached keeps none of the others from being fetched
@@ -332,7 +350,7 @@ impl Repository {
 				}
 				failed.map_or(Ok(Done::Quietly), Err)
 			}
-			Action::Push(push) => self.push(&push, &alone, stopped).await.map(|()| Done::Pushed),
+			Action::Push(push) => self.push(&push, alone, stopped).await.map(|()| Done::Pushed),
 			Action::Rebase { moved, onto } => {
 				let (what, moved, is_forced) = match &moved {
 					Moved::Branch(moved) => ("--branch", moved, false),
@@ -344,7 +362,7 @@ impl Repository {
 				let rebase: &[_] = if is_forced { &["rebase", "--ignore-immutable"] } else { &["rebase"] };
 				let rebase = Invocation::jj(Effect::Writes, self.folder(), rebase);
 				let rebase = rebase.option(what, moved.revset()).option("--onto", onto.revset());
-				self.run_as_a_step(rebase, String::new(), &alone).await
+				self.run_as_a_step(rebase, String::new(), alone).await
 			}
 			Action::Merge { onto, other } => {
 				self.check_that_it_is_one(&onto).await?;
@@ -358,9 +376,9 @@ impl Repository {
 				// one that stands on top has everything of it already
 				if !self.is_nowhere(format!("{other} & {onto}::")).await? {
 					let note = String::from(", which was on top already");
-					return self.run_as_a_step(new.operand(other)?, note, &alone).await;
+					return self.run_as_a_step(new.operand(other)?, note, alone).await;
 				}
-				self.run_as_a_step(new.operand(onto)?.operand(other)?, String::new(), &alone).await
+				self.run_as_a_step(new.operand(onto)?.operand(other)?, String::new(), alone).await
 			}
 			Action::Abandon(target) => {
 				self.check_that_it_is_one(&target).await?;
@@ -377,13 +395,13 @@ impl Repository {
 					_ => format!(" and its bookmarks {}", bookmarks.replace('\0', ", ")),
 				};
 				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["abandon"]).operand(target.revset())?;
-				self.run_as_a_step(abandon, note, &alone).await
+				self.run_as_a_step(abandon, note, alone).await
 			}
 			Action::Revert(target) => {
 				self.check_that_it_is_one(&target).await?;
 				let (place, note) = self.beside_the_current().await?;
 				let revert = Invocation::jj(Effect::Writes, self.folder(), &["revert"]).option(place, "@");
-				self.run_as_a_step(revert.option("--revisions", target.revset()), note, &alone).await
+				self.run_as_a_step(revert.option("--revisions", target.revset()), note, alone).await
 			}
 			Action::Duplicate { target, onto } => {
 				self.check_that_it_is_one(&target).await?;
@@ -393,35 +411,35 @@ impl Repository {
 					_ => ("--onto", String::new()),
 				};
 				let duplicate = Invocation::jj(Effect::Writes, self.folder(), &["duplicate"]).option(place, onto.revset());
-				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
+				self.run_as_a_step(duplicate.operand(target.revset())?, note, alone).await
 			}
-			Action::Squash { from, into, parts, message } => self.squash(&from, &into, parts.as_ref(), message, &alone).await,
-			Action::RestoreLines(part) => self.restore_lines(&part, &alone).await,
-			Action::Split { change, parts, message } => self.split(&change, &parts, message, &alone).await,
-			Action::RestoreVersion { target, version, .. } => self.restore_version(&target, &version, &alone).await,
-			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
-			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
-			Action::Restore(restored) => self.restore_files(&restored, &alone).await,
-			Action::Resolve(resolution) => self.resolve_file(&resolution, &alone).await,
-			Action::Trash(files) => self.trash_files(&files, &alone).await,
-			Action::Ignore(new, file) => self.ignore_files(&new, file, &alone).await,
+			Action::Squash { from, into, parts, message } => self.squash(&from, &into, parts.as_ref(), message, alone).await,
+			Action::RestoreLines(part) => self.restore_lines(&part, alone).await,
+			Action::Split { change, parts, message } => self.split(&change, &parts, message, alone).await,
+			Action::RestoreVersion { target, version, .. } => self.restore_version(&target, &version, alone).await,
+			Action::Name(naming) => self.apply_to_names(naming, alone, stopped).await,
+			Action::Remote(remoting) => self.apply_to_remotes(remoting, alone).await,
+			Action::Restore(restored) => self.restore_files(&restored, alone).await,
+			Action::Resolve(resolution) => self.resolve_file(&resolution, alone).await,
+			Action::Trash(files) => self.trash_files(&files, alone).await,
+			Action::Ignore(new, file) => self.ignore_files(&new, file, alone).await,
 			Action::Track(file) => {
 				let track = Invocation::jj(Effect::Writes, self.folder(), &["file", "track", "--include-ignored"]);
-				self.run_quietly(track.operand(Self::fileset(&file))?, &alone).await?;
+				self.run_quietly(track.operand(Self::fileset(&file))?, alone).await?;
 				// what is left out is only known from a save
-				self.save_alone(&alone).await?;
+				self.save_alone(alone).await?;
 				Ok(Done::Quietly)
 			}
-			Action::AddWorkspace(new) => self.add_workspace(&new, &alone).await,
-			Action::RemoveWorkspace(agreed) => self.remove_workspace(&agreed, &alone).await,
-			Action::Repair(agreed, fix) => self.repair(&agreed, fix, &alone).await,
+			Action::AddWorkspace(new) => self.add_workspace(&new, alone).await,
+			Action::RemoveWorkspace(agreed) => self.remove_workspace(&agreed, alone).await,
+			Action::Repair(agreed, fix) => self.repair(&agreed, fix, alone).await,
 			Action::AbandonOlder(oldest) => {
 				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["operation", "abandon"]);
-				self.run_quietly(abandon.operand(format!("..{oldest}-"))?, &alone).await
+				self.run_quietly(abandon.operand(format!("..{oldest}-"))?, alone).await
 			}
 			// the edits since then are saved by now, and are what the button names next
-			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
-			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
+			Action::Undo(step) => self.restore(step, alone).await.map(Done::SteppedBack),
+			Action::Redo(step) => self.restore(step, alone).await.map(Done::SteppedForward),
 		}
 	}
 
@@ -448,12 +466,11 @@ impl Repository {
 
 	/// a command that says all that there is to say by what shows afterwards
 	pub(super) async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
-		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
-		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
+		self.run_on_files(asked, alone).await.map(|()| Done::Quietly)
 	}
 
-	/// a command that brings files back, which jj calls done also where it passed over one because something else
-	/// stands in its place
+	/// a command that can write files, which jj calls done also where it passed over one because something else stands
+	/// in its place
 	pub(super) async fn run_on_files(&self, asked: Invocation, alone: &Arc<File>) -> Result<(), Failure> {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if !outcome.succeeded() {
@@ -508,8 +525,9 @@ impl Repository {
 		commits: &[&str],
 		alone: &Arc<File>,
 	) -> Result<(), Failure> {
-		let Err(failure) = self.run_quietly(asked, alone).await else {
-			return Ok(());
+		let failure = match self.run_on_files(asked, alone).await {
+			Err(failure @ Failure::Refused(_)) => failure,
+			done => return done,
 		};
 		for commit in commits {
 			if self.is_nowhere(format!("commit_id({commit}) & ::visible_heads()")).await == Ok(true) {
@@ -590,8 +608,11 @@ impl Repository {
 			true => &["operation", "restore", "--what=repo"],
 			false => &["operation", "restore"],
 		};
+		let held = self.hold(&step.to).await?;
 		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(step.to)?;
-		match self.run_on_files(asked, alone).await {
+		let done = self.run_on_files(asked, alone).await;
+		self.let_go(held).await?;
+		match done {
 			// what it passed over can be what was to be there, as for a file that is tracked again, and a save tells
 			Err(Failure::Warned(outcome)) => {
 				let restored = self.latest_operation().await?;

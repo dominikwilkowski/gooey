@@ -90,9 +90,10 @@ impl Seat {
 		})
 	}
 
-	/// whether it is also one of these, where one with another name was only renamed
-	fn is_among(&self, others: &[Self]) -> bool {
-		others.iter().any(|other| other.name == self.name || other.change == self.change)
+	/// whether it is also one of these, where one with another name was only renamed unless that one is here too
+	fn is_among(&self, others: &[Self], here: &[Self]) -> bool {
+		let is_new = |other: &Self| here.iter().all(|seat| seat.name != other.name);
+		others.iter().any(|other| other.name == self.name || (other.change == self.change && is_new(other)))
 	}
 }
 
@@ -112,7 +113,7 @@ impl Repository {
 			return Err(Failure::NotColocated(folder.to_path_buf()));
 		}
 		let git = self.git.linked(folder).await?;
-		Ok(Self { git, listed: Arc::default(), last_save: Arc::<Mutex<_>>::default() })
+		Ok(Self { git, listed: Arc::default(), last_save: Arc::<Mutex<_>>::default(), made: Arc::default() })
 	}
 
 	/// the file that says where a workspace was that the app removed, by its change, because jj forgets that
@@ -256,8 +257,9 @@ impl Repository {
 	) -> Result<(bool, Vec<(PathBuf, String)>), Failure> {
 		let (now, then) = future::zip(self.seats("@"), self.seats(&step.to)).await;
 		let (now, then) = (now?, then?);
-		let (mut is_moved, mut back) = (false, Vec::new());
-		for seat in now.iter().filter(|seat| !seat.is_current && !seat.is_among(&then)) {
+		// one that can't go or come keeps all of them as they are
+		let (mut going, mut coming) = (Vec::new(), Vec::new());
+		for seat in now.iter().filter(|seat| !seat.is_current && !seat.is_among(&then, &now)) {
 			let leaving = match self.leaving_alone(&seat.name, alone).await {
 				// one that was added in a terminal can be without git, and then only its name goes, as in jj itself
 				Err(Failure::NotColocated(_)) => continue,
@@ -270,13 +272,9 @@ impl Repository {
 			if leaving.stake != AtStake::default() || leaving.change.hash != seat.commit {
 				return Err(Failure::UndoStale(step.title.clone()));
 			}
-			self.run_quietly(self.removal_of(&leaving).await?, alone).await?;
-			if self.has_late_edit(&leaving).await? {
-				return Err(Failure::UndoStale(step.title.clone()));
-			}
-			is_moved = true;
+			going.push(leaving);
 		}
-		for seat in then.iter().filter(|seat| !seat.is_among(&now)) {
+		for seat in then.iter().filter(|seat| !seat.is_among(&now, &then)) {
 			let (name, folder) = self.folder_of(&seat.change).read();
 			if folder.is_empty() || seat.name != name.as_str() {
 				continue;
@@ -289,17 +287,30 @@ impl Repository {
 			}
 			let folder = match git::Repository::new_folder(Path::new(&folder)).await {
 				Ok(folder) => folder,
+				Err(_) if going.iter().any(|leaving| leaving.folder.as_deref() == Some(Path::new(&folder))) => {
+					PathBuf::from(folder)
+				}
 				Err(_) if fs::symlink_metadata(&folder).await.is_ok() => {
 					return Err(Failure::LeftInTheWay(PathBuf::from(folder)));
 				}
 				// the disk or the folder around it is gone, and the name comes back all the same
 				Err(_) => continue,
 			};
+			coming.push((seat, folder));
+		}
+		let is_moved = !going.is_empty() || !coming.is_empty();
+		for leaving in going {
+			self.run_quietly(self.removal_of(&leaving).await?, alone).await?;
+			if self.has_late_edit(&leaving).await? {
+				return Err(Failure::UndoStale(step.title.clone()));
+			}
+		}
+		let mut back = Vec::new();
+		for (seat, folder) in coming {
 			// on top of what its change stands on, because git then knows already where it is
 			let parents = seat.parents.iter().map(|parent| Target::Commit(parent.clone()).revset());
 			self.run_quietly(self.adding(&seat.name, &folder, parents.collect())?, alone).await?;
 			back.push((folder, seat.change.clone()));
-			is_moved = true;
 		}
 		Ok((is_moved, back))
 	}
@@ -335,7 +346,7 @@ mod tests {
 
 	impl Sandbox {
 		/// a repository with one commit, and a workspace on top of it that the app added
-		fn jj_workspace(&self, name: &str) -> (PathBuf, PathBuf) {
+		pub(in crate::jj) fn jj_workspace(&self, name: &str) -> (PathBuf, PathBuf) {
 			let main = self.jj_repository("main");
 			self.jj_commit(&main, "base");
 			fs::write(main.join(".gitignore"), "target/\n").expect("written");
@@ -550,5 +561,35 @@ mod tests {
 		assert_eq!(draft(&main).read(), typed);
 		sandbox.jj_apply(&main, Action::Undo(done.back())).expect("undone");
 		assert_eq!(draft(&side).read(), typed);
+	}
+
+	#[test]
+	fn fit_workspaces_test_one_that_can_not_go_keeps_the_others_too() {
+		let sandbox = Sandbox::new();
+		let (main, _) = sandbox.jj_workspace("aaa");
+		sandbox.jj_add(&main, "bbb").expect("added");
+		let bbb = sandbox.root().join("bbb");
+		fs::create_dir(bbb.join("target")).expect("a folder");
+		fs::write(bbb.join("target/mine"), "1").expect("written");
+		let (past, _) = smol::block_on(sandbox.open_jj(&main).past(200)).expect("a log");
+		let step = past[1].step.clone().expect("a step");
+		let refused = sandbox.jj_apply(&main, Action::Undo(step.clone()));
+		assert_eq!(refused, Err(Failure::UndoStale(step.title)));
+		assert!(["aaa", "bbb"].iter().all(|name| sandbox.root().join(name).join("base.txt").exists()));
+		assert_eq!(sandbox.jj_seats(&main).len(), 3);
+	}
+
+	#[test]
+	fn fit_workspaces_test_one_at_the_same_change_as_another_comes_back_with_its_folder() {
+		let sandbox = Sandbox::new();
+		let (main, side) = sandbox.jj_workspace("side");
+		let same = Target::Change(sandbox.jj_change(&main, "@"));
+		sandbox.jj_apply(&side, Action::Edit(same)).expect("edited");
+		let leaving = sandbox.jj_leaving(&main, "side").expect("a look");
+		let done = sandbox.jj_remove(&main, leaving).expect("removed");
+		assert!(!side.exists());
+		sandbox.jj_apply(&main, Action::Undo(done.back())).expect("undone");
+		assert!(side.join("base.txt").exists());
+		assert_eq!(sandbox.jj_seats(&main).len(), 2);
 	}
 }

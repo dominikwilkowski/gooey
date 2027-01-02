@@ -63,11 +63,16 @@ pub struct Repository {
 	/// read by a copy of its own
 	listed: Arc<Mutex<Option<Listed>>>,
 	last_save: Arc<Mutex<Option<LastSave>>>,
+	/// the ways back of what was done here, because jj knows the commands of an action only one by one
+	made: Arc<Mutex<Vec<Step>>>,
 }
 
 impl Repository {
 	/// the setting for how large a new file may be
 	const NEW_FILES: &'static str = "snapshot.max-new-file-size";
+	/// the setting for which new files get into a change by themselves, and what it says for every one
+	const AUTO_TRACK: &'static str = "snapshot.auto-track";
+	const ALL_FILES: &'static str = "all()";
 
 	/// finds the repository that holds a folder, and refuses one that git can't be asked about too
 	pub async fn open(folder: &Path, runner: Arc<Runner>, allowed: &[Allowed]) -> Result<Self, Failure> {
@@ -88,6 +93,7 @@ impl Repository {
 			git: git::Repository::open(&root, runner, allowed).await?,
 			listed: Arc::default(),
 			last_save: Arc::default(),
+			made: Arc::default(),
 		})
 	}
 
@@ -148,6 +154,12 @@ impl Repository {
 	/// whether this is the first commit of all, which every repository of jj has and which git has never heard of
 	fn is_root(commit: &str) -> bool {
 		commit.bytes().all(|digit| digit == b'0')
+	}
+
+	/// what a setting of jj is in this repository
+	async fn configured(&self, name: &'static str) -> Result<String, Failure> {
+		let asked = |folder: &Path| Invocation::jj(Effect::Reads, folder, &["config", "get", name]);
+		Ok(String::from(String::from_utf8_lossy(&self.ask(asked).await?).trim()))
 	}
 
 	/// how large a new file may be to get into a change by itself, as the config of jj says it

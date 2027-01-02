@@ -533,7 +533,7 @@ mod tests {
 		}
 
 		/// takes one side everywhere, by its lines where the file has some
-		fn jj_take(&self, folder: &Path, revset: &str, name: &str, side: Half) -> Action {
+		pub(in crate::jj) fn jj_take(&self, folder: &Path, revset: &str, name: &str, side: Half) -> Action {
 			let solved = match self.jj_opened(folder, revset, name).expect("in conflict").choices {
 				Choices::Lines(file) => {
 					let picks = vec![side.pick(); file.conflicts.len()];

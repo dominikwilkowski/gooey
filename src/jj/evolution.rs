@@ -109,7 +109,7 @@ impl Repository {
 		let (before, was) = (self.latest_operation().await?, self.ask_about(target, "commit_id").await?);
 		let was = String::from_utf8_lossy(&was).into_owned();
 		self.put_version_back(target, &was, version, alone).await?;
-		if self.ask_about(target, "commit_id").await? == was.as_bytes() {
+		if !self.is_nowhere(format!("commit_id({was}) & ::visible_heads()")).await? {
 			return Ok(Done::NothingChanged);
 		}
 		let title = format!("Restore a version of {}", target.short());
@@ -127,7 +127,8 @@ impl Repository {
 		let jj = |command: &'static str| Invocation::jj(Effect::Writes, self.folder(), &[command]);
 		let onto = format!("parents({})", target.revset());
 		self.run_quietly(jj("duplicate").option("--onto", onto).operand(version)?, alone).await?;
-		let new = self.changes("all() ~ at_operation(@-, all())", 2).await?;
+		// jj also makes a new current change where that one came to be immutable
+		let new = self.changes("all() ~ at_operation(@-, all()) ~ @", 2).await?;
 		let [Commit { hash: copy, .. }] = &new[..] else {
 			return Err(Failure::RewrittenSince);
 		};
@@ -135,7 +136,8 @@ impl Repository {
 		let restore = jj("restore").option("--from", &copy).option("--into", Self::as_seen(was));
 		let restored = self.run_as_seen(restore, &[was], alone).await;
 		// the copy is of no use to anybody, also where nothing was taken from it
-		let abandoned = self.run_quietly(jj("abandon").operand(copy)?, alone).await;
+		let abandon = Invocation::jj(Effect::Writes, self.folder(), &["abandon", "--ignore-immutable"]);
+		let abandoned = self.run_quietly(abandon.operand(copy)?, alone).await;
 		restored.and(abandoned.map(drop))
 	}
 }
@@ -241,5 +243,65 @@ mod tests {
 		let refused = sandbox.jj_apply(&folder, restore);
 		assert!(matches!(refused, Err(Failure::Refused(_))), "{refused:?}");
 		assert_eq!(sandbox.jj_id(&folder, "subject(mine)"), sandbox.jj_id(&folder, "@"));
+	}
+
+	#[test]
+	fn restore_version_test_one_of_two_versions_of_a_change_says_what_it_did() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("torn");
+		for content in ["1", "2"] {
+			fs::write(folder.join("file"), content).expect("written");
+			sandbox.jj(&folder, &["status"]);
+		}
+		sandbox.jj_divergent(&folder);
+		let target = Target::Commit(sandbox.jj_id(&folder, "@"));
+		let versions = smol::block_on(sandbox.open_jj(&folder).evolution(&target)).expect("versions");
+		let has_one = |commit: &str| sandbox.jj_file(&folder, &format!("commit_id({commit})"), "file") == Some(vec![b'1']);
+		let version = versions.iter().find(|version| has_one(&version.commit)).expect("the first").commit.clone();
+		let restore = Action::RestoreVersion { target, version, when: String::from("noon") };
+		let done = sandbox.jj_apply(&folder, restore).expect("restored");
+		assert_eq!(fs::read(folder.join("file")).expect("a file"), b"1");
+		sandbox.jj_apply(&folder, Action::Undo(done.back())).expect("undone");
+		assert_eq!(fs::read(folder.join("file")).expect("a file"), b"2");
+	}
+
+	#[test]
+	fn restore_version_test_refusal_leaves_no_copy_where_everything_is_immutable() {
+		let sandbox = Sandbox::new();
+		let (folder, change) = sandbox.jj_evolved("fixed");
+		let versions = smol::block_on(sandbox.open_jj(&folder).evolution(&change)).expect("versions");
+		sandbox.jj(&folder, &["new", "--message=above"]);
+		sandbox.jj(&folder, &["config", "set", "--repo", "revset-aliases.'immutable_heads()'", "all()"]);
+		let count = || smol::block_on(sandbox.open_jj(&folder).changes("subject(mine)", 9)).expect("changes").len();
+		let before = count();
+		let version = versions[2].commit.clone();
+		let refused = sandbox.jj_apply(&folder, Action::RestoreVersion { target: change, version, when: "noon".into() });
+		assert!(refused.as_ref().is_err_and(|failure| failure.to_string().contains("immutable")), "{refused:?}");
+		assert_eq!((count(), before), (1, 1));
+	}
+
+	#[test]
+	fn step_test_action_of_several_commands_goes_back_as_one_also_after_a_redo() {
+		let sandbox = Sandbox::new();
+		let (folder, change) = sandbox.jj_evolved("steps");
+		let jj = sandbox.open_jj(&folder);
+		let versions = smol::block_on(jj.evolution(&change)).expect("versions");
+		let (_stop, stopped) = smol::channel::bounded(1);
+		let apply = |action| smol::block_on(jj.apply(action, &stopped)).expect("done");
+		let button = || smol::block_on(jj.reading(false)).undoable.step.expect("a step");
+		let held = || (fs::read_to_string(folder.join("mine \"1\"")).expect("a file"), sandbox.jj_id(&folder, "@"));
+		let (before, first) = (held(), button().title);
+		let version = versions[2].commit.clone();
+		let card = apply(Action::RestoreVersion { target: change, version, when: String::from("noon") }).back();
+		let step = button();
+		assert_eq!(step, card);
+		let Done::SteppedBack(redo) = apply(Action::Undo(step)) else { panic!("not undone") };
+		assert_eq!((held(), button().title), (before.clone(), first));
+		apply(Action::Redo(redo));
+		assert_ne!(held(), before);
+		let step = button();
+		assert_eq!(step.title, card.title);
+		apply(Action::Undo(step));
+		assert_eq!(held(), before);
 	}
 }

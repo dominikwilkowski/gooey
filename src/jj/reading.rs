@@ -10,7 +10,7 @@ use {
 		fs, future,
 	},
 	std::{
-		collections::{BTreeMap, BTreeSet},
+		collections::{BTreeMap, BTreeSet, HashSet},
 		ffi::{OsStr, OsString},
 		fmt::{self, Display, Formatter},
 		fs::File,
@@ -47,13 +47,13 @@ pub struct Saved {
 	pub left_out: Vec<LeftOut>,
 }
 
-/// a new file that jj leaves out because it is large
+/// a new file that jj leaves out
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftOut {
 	pub path: PathBuf,
-	pub bytes: u64,
-	/// how large a new file may be at most, as the settings of jj say
-	pub limit: u64,
+	/// how large a new file may be at most where this one is larger, and nothing where the settings of jj leave it to
+	/// me which new files it tracks
+	pub limit: Option<u64>,
 }
 
 /// what the last save found, by which the app knows without another one that nothing was written since
@@ -153,10 +153,13 @@ impl LeftOut {
 
 	/// why the file is no part of the change
 	pub fn reason(&self) -> String {
+		let Some(limit) = self.limit else {
+			return String::from("Left out because of jj's setting snapshot.auto-track");
+		};
 		let mut units = Self::UNITS.iter();
-		let limit = match units.find(|(unit, _)| self.limit >= *unit && self.limit.is_multiple_of(*unit)) {
-			Some((unit, name)) => format!("{} {name}", self.limit / unit),
-			None => format!("{} bytes", self.limit),
+		let limit = match units.find(|(unit, _)| limit >= *unit && limit.is_multiple_of(*unit)) {
+			Some((unit, name)) => format!("{} {name}", limit / unit),
+			None => format!("{limit} bytes"),
 		};
 		format!("Left out because it's larger than {limit}")
 	}
@@ -180,12 +183,13 @@ impl LeftOut {
 
 	/// `  name: 1.9MiB (2000000 bytes); the maximum size allowed is 1.0MiB (1048576 bytes)`
 	fn parse(entry: &str) -> Option<Self> {
-		let bytes = |size: &str| size.strip_suffix(" bytes)")?.parse().ok();
+		let bytes = |size: &str| size.strip_suffix(" bytes)")?.parse::<u64>().ok();
 		let (file, limit) = entry.strip_prefix("  ")?.trim_end_matches('\n').rsplit_once(" (")?;
 		let (file, _) = file.rsplit_once("; the maximum size allowed is ")?;
 		let (file, size) = file.rsplit_once(" (")?;
+		bytes(size)?;
 		let (path, _) = file.rsplit_once(": ")?;
-		Some(Self { path: PathBuf::from(path), bytes: bytes(size)?, limit: bytes(limit)? })
+		Some(Self { path: PathBuf::from(path), limit: Some(bytes(limit)?) })
 	}
 }
 
@@ -309,12 +313,19 @@ impl Repository {
 		self.save_alone(&Arc::new(alone)).await
 	}
 
+	/// what jj says where another workspace changed what this one stands on, and where the operation that wrote its
+	/// files was abandoned since
+	const STALE: [&'static str; 2] =
+		["The working copy is stale", "which seems to be a sibling of the working copy's operation"];
+
 	/// saves the files on the disk for whoever holds the lock that keeps everything else of the app from writing,
 	/// because two that write at once leave a change with two versions
 	pub(super) async fn save_alone(&self, alone: &Arc<File>) -> Result<Saved, HeldBack> {
 		let status = self.git.status().await?;
 		// before the save, so that what is written meanwhile counts as not saved
 		let files = self.on_disk(&status).await;
+		let new = status.files.iter().filter(|file| file.state == FileState::Untracked);
+		let new = new.map(|file| file.path.clone()).collect::<Vec<_>>();
 		if let Some(operation) = self.git_halfway(status).await? {
 			return Err(HeldBack::GitHalfway(operation));
 		}
@@ -326,14 +337,30 @@ impl Repository {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		let said = String::from_utf8_lossy(&outcome.errors);
 		if outcome.succeeded() {
-			let saved = Saved::parse(&said).ok_or(Failure::Unreadable(Unreadable::Status))?;
+			let mut saved = Saved::parse(&said).ok_or(Failure::Unreadable(Unreadable::Status))?;
+			saved.left_out.extend(self.left_to_me(new, &saved.left_out).await?);
 			*self.last_save() = Some(LastSave { files, left_out: saved.left_out.clone() });
 			Ok(saved)
-		} else if said.contains("The working copy is stale") {
+		} else if Self::STALE.iter().any(|words| said.contains(words)) {
 			Err(HeldBack::Stale)
 		} else {
 			Err(HeldBack::Failed(Failure::Refused(outcome)))
 		}
+	}
+
+	/// the files among the new ones that jj doesn't track by itself and says nothing about
+	async fn left_to_me(&self, mut new: Vec<PathBuf>, known: &[LeftOut]) -> Result<Vec<LeftOut>, Failure> {
+		if new.is_empty() {
+			return Ok(Vec::new());
+		}
+		if self.configured(Self::AUTO_TRACK).await? == Self::ALL_FILES {
+			return Ok(Vec::new());
+		}
+		let tracked = self.files_of_the_current().await?;
+		let known = known.iter().map(|file| &file.path).chain(&tracked).collect::<HashSet<_>>();
+		// git names a repository inside this one with a slash, and jj never goes in there
+		new.retain(|file| !known.contains(file) && !file.as_os_str().as_bytes().ends_with(b"/"));
+		Ok(new.into_iter().map(|path| LeftOut { path, limit: None }).collect())
 	}
 
 	/// waits until nothing else of the app is at work here
@@ -398,16 +425,18 @@ impl Repository {
 	/// what jj puts into the index where a conflict has more sides than git knows, so that nobody commits it with git
 	const MORE_SIDES: &'static [u8] = b".jj-do-not-resolve-this-conflict";
 
+	/// the files that are in conflict in the current change or in what it stands on, of which git has the last ones in
+	/// its index, also once they are solved here
+	const CONFLICTS: &'static str = concat!(
+		"--template=conflicted_files.map(|file| file.path() ++ \"\\0\").join(\"\")",
+		" ++ self.diff().files().map(|file| if(file.source().conflict(), file.source().path() ++ \"\\0\")).join(\"\")"
+	);
+
 	/// what git has begun here and not ended
 	async fn git_halfway(&self, mut status: Status) -> Result<Option<git::Operation>, Failure> {
 		// jj tells git of its own conflicts, which are no reason to wait, and git can't say whose they are
 		if status.files.iter().any(|file| matches!(file.state, FileState::Conflicted(_))) {
-			let known = [
-				"log",
-				"--no-graph",
-				"--revisions=@",
-				"--template=conflicted_files.map(|file| file.path() ++ \"\\0\").join(\"\")",
-			];
+			let known = ["log", "--no-graph", "--revisions=@", Self::CONFLICTS];
 			let known = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &known)).await?;
 			let known = known.split(|byte| *byte == 0).chain([Self::MORE_SIDES]).collect::<BTreeSet<_>>();
 			status.files.retain(|file| !known.contains(file.path.as_os_str().as_bytes()));
@@ -451,8 +480,8 @@ mod tests {
 		super::{HeldBack, LeftOut, Reading, Saved},
 		crate::{
 			command::{Effect, Invocation, Others},
-			git::Operation,
-			jj::Repository,
+			git::{Half, Operation},
+			jj::{Action, Repository},
 			sandbox::Sandbox,
 			vcs::{self, Change, Failure, FileState, Head, Status},
 		},
@@ -754,7 +783,7 @@ mod tests {
 			(2_000, "2 KB"),
 			(10, "10 bytes"),
 		] {
-			let file = LeftOut { path: PathBuf::from("a"), bytes: u64::MAX, limit };
+			let file = LeftOut { path: PathBuf::from("a"), limit: Some(limit) };
 			assert_eq!(file.reason(), format!("Left out because it's larger than {words}"));
 		}
 	}
@@ -834,7 +863,7 @@ mod tests {
 			fs::write(folder.join(name), "12345678901").expect("a file");
 		}
 		fs::write(folder.join("small"), "1").expect("a file");
-		let left_out = names.map(|name| LeftOut { path: PathBuf::from(name), bytes: 11, limit: 10 });
+		let left_out = names.map(|name| LeftOut { path: PathBuf::from(name), limit: Some(10) });
 		for took_something in [true, false] {
 			let mut saved = sandbox.jj_reading(&folder, false).saved.expect("saved");
 			saved.left_out.sort_by(|one, other| one.path.cmp(&other.path));
@@ -979,5 +1008,73 @@ mod tests {
 		repository.allow(Vec::new());
 		let reading = smol::block_on(jj.reading(false));
 		assert_eq!((reading.status, reading.references.err()), (Err(refused.clone()), Some(refused)));
+	}
+
+	#[test]
+	fn git_halfway_test_conflict_of_the_parents_that_is_solved_here_holds_nothing_back() {
+		for by_the_app in [false, true] {
+			let sandbox = Sandbox::new();
+			let folder = sandbox.jj_repository("merged");
+			let file = folder.join("file");
+			for (onto, name) in [("root()", "start"), ("subject(start)", "left"), ("subject(start)", "right")] {
+				sandbox.jj(&folder, &["new", onto]);
+				sandbox.jj(&folder, &["describe", "--message", name]);
+				fs::write(&file, name).expect("a file");
+			}
+			sandbox.jj(&folder, &["new", "subject(left)", "subject(right)"]);
+			let is_saved = || {
+				let reading = sandbox.jj_reading(&folder, false);
+				assert!(reading.saved.is_ok(), "{:?}", reading.saved);
+			};
+			is_saved();
+			match by_the_app {
+				true => {
+					let solve = sandbox.jj_take(&folder, "@", "file", Half::Here);
+					sandbox.jj_apply(&folder, solve).expect("solved");
+				}
+				false => fs::write(&file, "both").expect("solved"),
+			}
+			is_saved();
+			fs::write(folder.join("more"), "1").expect("a file");
+			is_saved();
+			let step = sandbox.jj_step(&folder);
+			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+			is_saved();
+		}
+	}
+
+	#[test]
+	fn save_test_new_files_that_the_settings_leave_to_me_are_named_until_they_are_tracked() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("mine");
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["config", "set", "--repo", "snapshot.auto-track", "\"glob:'*.rs' | 'one.txt'\""]);
+		sandbox.jj(&folder, &["config", "set", "--repo", "snapshot.max-new-file-size", "10"]);
+		sandbox.jj(&folder.join(".jj"), &["git", "init", "--colocate", "../inner"]);
+		for (name, content) in [("a.rs", "1"), ("notes", "1"), ("large.rs", "12345678901"), ("one.txt", "edited")] {
+			fs::write(folder.join(name), content).expect("a file");
+		}
+		let left_out = |limits: &[(&str, Option<u64>)]| {
+			let mut found = sandbox.jj_reading(&folder, false).saved.expect("saved").left_out;
+			found.sort_by(|one, other| one.path.cmp(&other.path));
+			let named = limits.iter().map(|(name, limit)| LeftOut { path: PathBuf::from(name), limit: *limit });
+			assert_eq!(found, named.collect::<Vec<_>>());
+			assert!(found.iter().all(|file| file.limit.is_some() || file.reason().ends_with("snapshot.auto-track")));
+		};
+		left_out(&[("large.rs", Some(10)), ("notes", None)]);
+		sandbox.jj_apply(&folder, Action::Track(PathBuf::from("notes"))).expect("tracked");
+		left_out(&[("large.rs", Some(10))]);
+	}
+
+	#[test]
+	fn save_test_operation_that_was_abandoned_leaves_the_other_workspace_stale() {
+		let sandbox = Sandbox::new();
+		let (main, side) = sandbox.jj_workspace("side");
+		sandbox.jj_commit(&main, "more");
+		sandbox.jj(&main, &["operation", "abandon", "..@-"]);
+		fs::write(side.join("edit"), "1").expect("a file");
+		assert_eq!(sandbox.jj_reading(&side, false).saved, Err(HeldBack::Stale));
+		smol::block_on(sandbox.open_jj(&side).update_stale()).expect("updated");
+		assert!(sandbox.jj_reading(&side, false).saved.is_ok());
 	}
 }

@@ -158,6 +158,8 @@ pub enum Failure {
 	NothingToSaveIn,
 	/// a file that git doesn't track stands where a discard would write, and it is in no commit
 	UntrackedInTheWay(PathBuf),
+	/// a file that jj doesn't track stands where the change to edit has one, and the next save would put it in there
+	NotTrackedInTheWay(PathBuf),
 	/// what this path holds can't be saved before it is written: it is a submodule, or git was told not to look
 	/// at the file
 	CanNotBeSaved(PathBuf),
@@ -694,6 +696,11 @@ impl Display for Failure {
 			Self::UntrackedInTheWay(path) => write!(
 				formatter,
 				"“{}” is untracked and in the way of what this would write. It isn't in any commit, so nothing could bring it back. Move it away first",
+				path.display()
+			),
+			Self::NotTrackedInTheWay(path) => write!(
+				formatter,
+				"“{}” isn't tracked, and the change you want to edit has a file there. jj would save yours over it. Move it away first",
 				path.display()
 			),
 			Self::CanNotBeSaved(path) => write!(

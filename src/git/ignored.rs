@@ -48,7 +48,7 @@ impl Repository {
 	}
 
 	/// the files among some that git ignores
-	pub(super) async fn ignored_among(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
+	pub(crate) async fn ignored_among(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
 		// a star in a name would be matched against every file in the index, which is left out of it here
 		self.ignored_by(&["--no-index"], files).await
 	}

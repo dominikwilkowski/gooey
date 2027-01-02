@@ -1,13 +1,16 @@
 use {
-	super::{Repository, Step},
+	super::{LeftOut, Repository, Step, Target},
 	crate::{
-		command::{Effect, Invocation},
+		command::{Effect, Invocation, Passage},
 		git::{self, NewPattern, PatternFile},
 		vcs::{Change, Done, Failure, FileState},
 	},
+	smol::fs,
 	std::{
+		collections::BTreeSet,
 		ffi::OsString,
 		fs::File,
+		io::{self, ErrorKind},
 		os::unix::ffi::{OsStrExt, OsStringExt},
 		path::{Path, PathBuf},
 		sync::Arc,
@@ -21,6 +24,14 @@ pub struct Restored {
 	pub names: Option<Vec<PathBuf>>,
 	/// how a sentence calls them
 	pub what: String,
+}
+
+/// the files that the way to another state takes off the disk, each with a second name that nothing takes away
+pub(super) struct Held {
+	files: Vec<PathBuf>,
+	/// the ones that i had jj track, which it wouldn't by itself
+	tracked: BTreeSet<PathBuf>,
+	passage: Passage,
 }
 
 impl Repository {
@@ -152,9 +163,124 @@ impl Repository {
 	pub(super) async fn files_of_the_current(&self) -> Result<Vec<PathBuf>, Failure> {
 		let list =
 			|folder: &Path| Invocation::jj(Effect::Reads, folder, &["file", "list"]).option("--template", "path ++ \"\\0\"");
-		let listed = self.ask(list).await?;
+		Ok(Self::names(&self.ask(list).await?))
+	}
+
+	fn names(listed: &[u8]) -> Vec<PathBuf> {
 		let names = listed.split(|byte| *byte == 0).filter(|name| !name.is_empty());
-		Ok(names.map(|name| PathBuf::from(OsString::from_vec(name.to_vec()))).collect())
+		names.map(|name| PathBuf::from(OsString::from_vec(name.to_vec()))).collect()
+	}
+
+	/// the names on one side of the files with one of these letters between two changes
+	async fn names_between(&self, [from, to]: [&str; 2], letters: &str, side: &str) -> Result<Vec<PathBuf>, Failure> {
+		let template = format!("if(\"{letters}\".contains(self.status_char()), self.{side}().path() ++ \"\\0\")");
+		let diff = |folder: &Path| {
+			let diff = Invocation::jj(Effect::Reads, folder, &["diff"]).option("--from", from).option("--to", to);
+			diff.option("--template", template)
+		};
+		Ok(Self::names(&self.ask(diff).await?))
+	}
+
+	/// refuses to go to a change with a file where one stands that isn't tracked here, such as an ignored one
+	/// jj passes over that place with a warning, and the next save would write what stands there into the change
+	pub(super) async fn check_the_way_to(&self, target: &Target, left_out: &[LeftOut]) -> Result<(), Failure> {
+		let mut in_the_way = BTreeSet::new();
+		for file in self.names_between(["@", &target.revset()], "ACR", "target").await? {
+			// a file can also stand where a folder would
+			for place in file.ancestors() {
+				if let Ok(found) = fs::symlink_metadata(self.folder().join(place)).await {
+					if place == file || !found.is_dir() {
+						in_the_way.insert(place.to_path_buf());
+					}
+					break;
+				}
+			}
+		}
+		let in_the_way = Vec::from_iter(in_the_way);
+		let ignored = self.git.ignored_among(&in_the_way).await?;
+		let is_untracked = |file: &PathBuf| ignored.contains(file) || left_out.iter().any(|left| left.path == *file);
+		in_the_way.into_iter().find(is_untracked).map_or(Ok(()), |file| Err(Failure::NotTrackedInTheWay(file)))
+	}
+
+	/// holds on to the files that the current change has and doesn't have in the state at an operation
+	/// jj deletes them on the way there, also where that state only stopped tracking them
+	pub(super) async fn hold(&self, to: &str) -> Result<Option<Held>, Failure> {
+		let then = format!("at_operation({to}, @)");
+		let changes = |folder: &Path| Self::log_of(folder, "change_id ++ \"\\0\"", format!("@ | {then}"));
+		let changes = Self::names(&self.ask(changes).await?);
+		// what another change lacks was never in it
+		if changes.iter().any(|change| *change != changes[0]) {
+			return Ok(None);
+		}
+		let files = self.names_between(["@", &then], "DR", "source").await?;
+		if files.is_empty() {
+			return Ok(None);
+		}
+		let tracked = self.tracked_by_hand(&files).await?;
+		let passage = self.git.runner().passage().map_err(Failure::unwritable)?;
+		for (number, file) in files.iter().enumerate() {
+			match Self::same_file(&self.folder().join(file), &passage.folder().join(number.to_string())).await {
+				Err(error) if error.kind() == ErrorKind::NotFound => {}
+				held => held.map_err(Failure::unwritable)?,
+			}
+		}
+		Ok(Some(Held { files, tracked, passage }))
+	}
+
+	/// the files among some of the current change that the settings would have kept out of it, had i not asked for them
+	async fn tracked_by_hand(&self, files: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
+		let limit = self.configured(Self::NEW_FILES).await?;
+		let (number, unit) = limit.split_at(limit.find(|sign: char| !sign.is_ascii_digit()).unwrap_or(limit.len()));
+		let shift = ["K", "M", "G", "T"].iter().position(|own| unit.trim().starts_with(own)).map_or(0, |place| place + 1);
+		// without a limit it says 0
+		let limit =
+			number.parse::<u64>().ok().filter(|limit| *limit > 0).map(|limit| limit.saturating_mul(1 << (10 * shift)));
+		let pattern = self.configured(Self::AUTO_TRACK).await?;
+		let list = ["file", "list", "--template", "path ++ \"\\0\""];
+		let by_itself = match &pattern[..] {
+			Self::ALL_FILES => None,
+			_ => {
+				let list = Invocation::jj(Effect::Reads, self.folder(), &list).operand(&pattern)?;
+				Some(Self::names(&self.ask(|_| list.clone()).await?))
+			}
+		};
+		let mut tracked = BTreeSet::new();
+		for file in files {
+			let bytes = fs::symlink_metadata(self.folder().join(file)).await.map_or(0, |about| about.len());
+			if limit.is_some_and(|limit| bytes > limit) || by_itself.as_ref().is_some_and(|own| !own.contains(file)) {
+				tracked.insert(file.clone());
+			}
+		}
+		Ok(tracked)
+	}
+
+	/// gives the files back that were held and that jj doesn't track by itself, and lets go of the others
+	pub(super) async fn let_go(&self, held: Option<Held>) -> Result<(), Failure> {
+		let Some(Held { files, tracked, passage }) = held else {
+			return Ok(());
+		};
+		// by the patterns as they are now
+		let ignored = self.git.ignored_among(&files).await?;
+		for (number, file) in files.iter().enumerate() {
+			let (from, to) = (passage.folder().join(number.to_string()), self.folder().join(file));
+			let stays = ignored.contains(file) || tracked.contains(file);
+			if !stays || fs::symlink_metadata(&from).await.is_err() || fs::symlink_metadata(&to).await.is_ok() {
+				continue;
+			}
+			if let Some(around) = to.parent() {
+				fs::create_dir_all(around).await.map_err(Failure::unwritable)?;
+			}
+			Self::same_file(&from, &to).await.map_err(Failure::unwritable)?;
+		}
+		Ok(())
+	}
+
+	/// the same file under a second name, or a copy of it on another disk
+	async fn same_file(from: &Path, to: &Path) -> io::Result<()> {
+		match fs::hard_link(from, to).await {
+			Err(error) if error.kind() == ErrorKind::CrossesDevices => fs::copy(from, to).await.map(drop),
+			linked => linked,
+		}
 	}
 }
 
@@ -354,5 +480,69 @@ mod tests {
 		assert!(!folder.join("added").exists() && !folder.join("edited").exists());
 		sandbox.jj_apply(&folder, Action::Undo(back)).expect("undone");
 		assert_eq!(sandbox.jj_changed(&folder), CHANGED);
+	}
+
+	#[test]
+	fn check_the_way_to_test_file_that_is_not_tracked_never_gets_into_the_older_change() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("way");
+		sandbox.jj(&folder, &["config", "set", "--repo", "snapshot.max-new-file-size", "30"]);
+		fs::create_dir(folder.join("build")).expect("a folder");
+		for name in ["settings", "large", "build/out", "free"] {
+			fs::write(folder.join(name), "shared").expect("written");
+		}
+		sandbox.jj(&folder, &["commit", "--message=one"]);
+		for name in ["settings", "large", "build/out", "free"] {
+			fs::remove_file(folder.join(name)).expect("removed");
+		}
+		fs::remove_dir(folder.join("build")).expect("removed");
+		fs::write(folder.join(".gitignore"), "settings\nbuild\n").expect("written");
+		sandbox.jj(&folder, &["commit", "--message=two"]);
+		let edit = || sandbox.jj_apply(&folder, Action::Edit(Target::Change(sandbox.jj_change(&folder, "subject(one)"))));
+		let two = sandbox.jj_id(&folder, "@");
+		// the last one stands where a folder would
+		for (name, content) in [("settings", "my secret"), ("large", &*"x".repeat(31)), ("build", "mine")] {
+			fs::write(folder.join(name), content).expect("written");
+			assert_eq!(edit(), Err(Failure::NotTrackedInTheWay(PathBuf::from(name))));
+			assert_eq!(sandbox.jj_id(&folder, "@"), two);
+			assert_eq!(fs::read_to_string(folder.join(name)).expect("still there"), content);
+			fs::remove_file(folder.join(name)).expect("removed");
+		}
+		assert_eq!(edit(), Ok(Done::Quietly));
+		smol::block_on(sandbox.open_jj(&folder).reading(false)).saved.expect("saved");
+		assert_eq!(sandbox.jj_file(&folder, "subject(one)", "settings").as_deref(), Some(&b"shared"[..]));
+	}
+
+	#[test]
+	fn hold_test_file_that_is_only_not_tracked_anymore_stays_on_the_disk() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("kept");
+		let is_there = |name: &str| folder.join(name).exists();
+		fs::create_dir(folder.join("sub")).expect("a folder");
+		fs::write(folder.join("sub/.env"), "secret").expect("written");
+		let ignore = Action::Ignore(NewPattern::File(PathBuf::from("sub/.env")), PatternFile::Gitignore);
+		let done = sandbox.jj_apply(&folder, ignore).expect("ignored");
+		let Ok(Done::SteppedBack(redo)) = sandbox.jj_apply(&folder, Action::Undo(done.back())) else {
+			panic!("not undone")
+		};
+		assert!(is_there("sub/.env") && !is_there(".gitignore"));
+		let Ok(Done::SteppedForward(undo)) = sandbox.jj_apply(&folder, Action::Redo(redo)) else { panic!("not redone") };
+		assert_eq!(fs::read_to_string(folder.join("sub/.env")).expect("still there"), "secret");
+		assert!(is_there(".gitignore"));
+		sandbox.jj_apply(&folder, Action::Undo(undo)).expect("undone again");
+		assert!(is_there("sub/.env"));
+		// a file that came by itself goes with the edit that made it, and the large one that i had it track stays
+		fs::write(folder.join("large"), vec![b'x'; 2_000_000]).expect("written");
+		sandbox.jj_apply(&folder, Action::Track(PathBuf::from("large"))).expect("tracked");
+		fs::write(folder.join("later"), "1").expect("written");
+		let edited = sandbox.jj_step(&folder);
+		sandbox.jj_apply(&folder, Action::Undo(edited)).expect("undone");
+		assert_eq!((is_there("large"), is_there("later")), (true, false));
+		let step = sandbox.jj_step(&folder);
+		assert_eq!(step.title, "Track paths");
+		sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+		assert_eq!(fs::metadata(folder.join("large")).expect("still there").len(), 2_000_000);
+		assert_eq!(sandbox.jj_file(&folder, "@", "large"), None);
+		assert!(fs::read_dir(sandbox.root().join("downloads")).is_ok_and(|mut left| left.next().is_none()));
 	}
 }

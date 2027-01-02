@@ -228,6 +228,7 @@ impl Samples {
 			Failure::NoSuchCommit => [Failure::NoSuchCommit],
 			Failure::NothingToSaveIn => [Failure::NothingToSaveIn],
 			Failure::UntrackedInTheWay(_) => [Failure::UntrackedInTheWay(path())],
+			Failure::NotTrackedInTheWay(_) => [Failure::NotTrackedInTheWay(path())],
 			Failure::CanNotBeSaved(_) => [Failure::CanNotBeSaved(path())],
 			Failure::FileUnwritable(_) => [Failure::FileUnwritable(ErrorKind::ReadOnlyFilesystem)],
 			Failure::NotATagName => [Failure::NotATagName],

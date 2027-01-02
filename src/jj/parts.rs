@@ -46,10 +46,12 @@ impl Parts {
 	}
 
 	/// the lines of a file that can go one by one, and none for anything that has to stay in one piece, such as a link
+	/// or a file in conflict, whose markers would become a part of its text
 	pub fn hunks(file: &FileDiff) -> &[Hunk] {
 		let is_plain = |mode: &[u8]| mode.starts_with(b"100");
 		match &file.body {
-			Body::Text(hunks) if Self::modes(file).all(is_plain) => hunks,
+			// only a file in conflict has lines and names no blobs
+			Body::Text(hunks) if file.blobs.is_some() && Self::modes(file).all(is_plain) => hunks,
 			_ => Default::default(),
 		}
 	}
@@ -550,5 +552,29 @@ mod tests {
 		sandbox.jj_apply(&folder, Action::RestoreLines(Part { file, lines: all })).expect("restored");
 		assert_eq!(fs::read_to_string(folder.join("new")).expect("there"), lines("1"));
 		assert!(!folder.join("old").exists());
+	}
+
+	#[test]
+	fn hunks_test_file_in_conflict_on_either_side_only_goes_as_a_whole() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("sides");
+		for (onto, name) in [("root()", "start"), ("subject(start)", "left"), ("subject(start)", "right")] {
+			sandbox.jj(&folder, &["new", onto]);
+			sandbox.jj(&folder, &["describe", "--message", name]);
+			fs::write(folder.join("file"), format!("{name}\n2\n3\n")).expect("written");
+		}
+		sandbox.jj(&folder, &["new", "subject(left)", "subject(right)", "--message=merge"]);
+		sandbox.jj(&folder, &["new", "--message=top"]);
+		fs::write(folder.join("file"), "both\n2\n3\nlast\n").expect("solved");
+		sandbox.jj(&folder, &["status"]);
+		let has_lines = |revset| !Parts::hunks(&sandbox.jj_changes_of(&folder, revset)[0]).is_empty();
+		assert!(has_lines("subject(right)") && !has_lines("subject(top)"));
+		let top = sandbox.jj_changes_of(&folder, "subject(top)").remove(0);
+		let parts = Parts { whole: Parts::names(&top), some: Vec::new() };
+		let split = Action::Split { change: sandbox.jj_seen(&folder, "subject(top)"), parts, message: "part".into() };
+		sandbox.jj_apply(&folder, split).expect("split");
+		assert_eq!(sandbox.jj_file(&folder, "subject(part)", "file").as_deref(), Some(&b"both\n2\n3\nlast\n"[..]));
+		sandbox.jj(&folder, &["rebase", "--revisions=subject(right)", "--onto=subject(left)"]);
+		assert!(has_lines("subject(left)") && !has_lines("subject(right)"));
 	}
 }

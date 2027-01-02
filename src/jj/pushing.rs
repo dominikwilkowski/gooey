@@ -197,7 +197,7 @@ mod tests {
 	use {
 		super::{How, Offer, Outgoing, Push},
 		crate::{
-			jj::{Action, Target},
+			jj::{Action, Named, Naming, Target},
 			sandbox::Sandbox,
 			vcs::{Commit, Done, Failure},
 		},
@@ -461,5 +461,49 @@ mod tests {
 		let next = smol::block_on(repository.history(2, 1)).expect("a history");
 		let subjects = |commits: &[Commit]| commits.iter().map(|commit| commit.subject.clone()).collect::<Vec<_>>();
 		assert_eq!((subjects(&first), subjects(&next)), (vec!["".into(), "three".into()], vec!["two".into()]));
+	}
+
+	#[test]
+	fn step_test_undo_gets_past_the_first_push_of_a_bookmark() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "mine");
+		let create = Naming::Create { name: Named::Bookmark(OsString::from("new")), target: Target::Latest };
+		sandbox.jj_apply(&folder, Action::Name(create)).expect("created");
+		sandbox.jj_push(&folder, Push::of("new", How::AsItIs)).expect("pushed");
+		let (past, _) = smol::block_on(sandbox.open_jj(&folder).past(200)).expect("a log");
+		assert_eq!(past[..3].iter().map(|past| past.step.is_some()).collect::<Vec<_>>(), [false, false, true]);
+		for starts_with in ["Create bookmark new", "Commit"] {
+			let step = sandbox.jj_step(&folder);
+			assert!(step.title.starts_with(starts_with) && step.keeps_remotes, "{step:?}");
+			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+		}
+		assert!(!sandbox.on_remote("new").is_empty());
+	}
+
+	#[test]
+	fn step_test_no_undo_of_a_fetch_past_a_push_leaves_a_bookmark_behind_its_remote() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		sandbox.jj_apply(&folder, Action::Fetch(vec![OsString::from("origin")])).expect("fetched");
+		// with nothing pushed since it goes back whole
+		assert!(sandbox.jj_step(&folder).title.starts_with("Fetch"));
+		let fetched = sandbox.jj_id(&folder, "main");
+		sandbox.jj_commit(&folder, "mine");
+		sandbox.jj(&folder, &["bookmark", "create", "new", "--revision=@-"]);
+		sandbox.jj_push(&folder, Push::of("new", How::AsItIs)).expect("pushed");
+		let button = || smol::block_on(sandbox.open_jj(&folder).reading(false)).undoable.step;
+		let mut titles = Vec::new();
+		while let Some(step) = button() {
+			titles.push(step.title.clone());
+			assert!(titles.len() < 9, "{titles:?}");
+			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+		}
+		assert!(!titles.is_empty() && titles.iter().all(|title| !title.starts_with("Fetch")), "{titles:?}");
+		assert_eq!(sandbox.jj_id(&folder, "main"), fetched);
+		let (past, _) = smol::block_on(sandbox.open_jj(&folder).past(200)).expect("a log");
+		let fetch = past.iter().position(|past| past.title.starts_with("Fetch")).expect("the fetch");
+		assert!(past[fetch..].iter().all(|past| past.step.is_none()));
 	}
 }

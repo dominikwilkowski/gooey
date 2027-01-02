@@ -11,6 +11,7 @@ use {
 		ffi::OsStr,
 		os::unix::ffi::OsStrExt,
 		path::{Path, PathBuf},
+		sync::{MutexGuard, PoisonError},
 		time::{Duration, UNIX_EPOCH},
 	},
 };
@@ -157,6 +158,20 @@ impl Operation {
 		self.description.strip_prefix("push ")?.rsplit_once(" to git remote ").map(|(_, remote)| remote)
 	}
 
+	/// whether it only had jj track a bookmark for this push, which can't go back where the push stays
+	fn made_way_for(&self, push: &Self) -> bool {
+		let pushed =
+			push.description.strip_prefix("push bookmark ").and_then(|pushed| pushed.rsplit_once(" to git remote "));
+		let tracked = pushed.map(|(bookmark, remote)| format!("track remote bookmark {bookmark}@{remote}"));
+		tracked.is_some_and(|tracked| tracked == self.description)
+	}
+
+	/// whether it brought what is new on a remote
+	/// without that a bookmark here would be behind what the remote is known to have, as if its changes were dropped
+	fn fetched(&self) -> bool {
+		self.description.starts_with("fetch from git remote")
+	}
+
 	/// whether nothing here changed but what jj knows of a remote, so that there is nothing to take back
 	/// a push can also make the bookmark that it pushes
 	fn only_pushed(&self) -> bool {
@@ -182,7 +197,8 @@ impl Operation {
 impl Step {
 	/// what an undo takes back, by the operations so far with the newest first
 	/// nothing where that lies further back than these go, and no step where there is none to take back
-	fn of(operations: &[Operation], workspace: &str) -> Option<Option<Self>> {
+	/// an action of several commands that was made here goes back as one
+	fn of(operations: &[Operation], workspace: &str, made: &[Self]) -> Option<Option<Self>> {
 		let seen = operations.first()?.id.clone();
 		// what an undo left behind is the state of an older operation, and the next undo goes on from there
 		let mut step = 0;
@@ -191,19 +207,26 @@ impl Step {
 			step += match newest.brought_back() {
 				Some(earlier) => 1 + operations[step + 1..].iter().position(|operation| operation.id == earlier)?,
 				None if newest.only_pushed() || Self::came_back(&operations[step..]) => 1,
+				None if operations[..step].iter().any(|push| newest.made_way_for(push)) => 1,
 				None => break,
 			};
 		}
 		let newest = &operations[step];
+		let is_there = |id: &str| operations.iter().any(|operation| operation.id == id);
+		if let Some(made) = made.iter().find(|made| made.seen == newest.id && is_there(&made.to)) {
+			let keeps_remotes = made.keeps_remotes || operations[..step].iter().any(Operation::only_pushed);
+			return Some(Some(Self { seen, keeps_remotes, ..made.clone() }));
+		}
 		let count = Operation::together(&operations[step..])?;
 		let oldest = &operations[step + count - 1];
-		let to = oldest.before().filter(|_| oldest.is_of(workspace));
+		let keeps_remotes = operations[..step + count].iter().any(Operation::only_pushed);
+		let to = oldest.before().filter(|_| oldest.is_of(workspace) && !(keeps_remotes && newest.fetched()));
 		Some(to.map(|to| Self {
 			title: newest.title(),
 			leaves: newest.leaves(),
 			seen,
 			to: String::from(to),
-			keeps_remotes: operations[..step + count].iter().any(Operation::only_pushed),
+			keeps_remotes,
 		}))
 	}
 
@@ -226,7 +249,7 @@ impl Past {
 		let (mut rest, mut leaves) = (operations, None);
 		// going back to before two that were done at the same time would mean to choose one of them
 		let mut is_one_line = true;
-		let (mut only_pushed, mut keeps_remotes) = (true, false);
+		let (mut only_pushed, mut keeps_remotes, mut has_fetched) = (true, false, false);
 		// the root is nothing that was done
 		while let Some(newest) = rest.first().filter(|newest| !newest.parents.is_empty()) {
 			// a part of the saves would be another action once the rest of them is read
@@ -235,22 +258,25 @@ impl Past {
 			};
 			let (action, older) = rest.split_at(count);
 			let oldest = &action[count - 1];
+			let newer = &operations[..operations.len() - rest.len()];
 			rest = older;
 			leaves = leaves.or(newest.leaves());
-			only_pushed &= newest.only_pushed();
+			only_pushed &= newest.only_pushed() || newer.iter().any(|push| newest.made_way_for(push));
 			keeps_remotes |= newest.only_pushed();
+			has_fetched |= newest.fetched();
 			is_one_line &= oldest.before().is_some() && oldest.is_of(workspace);
 			let title = newest.title();
-			let step = oldest.before().filter(|_| is_one_line && !only_pushed).map(|to| Step {
-				title: match past.len() {
-					0 => title.clone(),
-					newer => format!("{} actions, down to {title}", newer + 1),
-				},
-				leaves,
-				seen: operations[0].id.clone(),
-				to: String::from(to),
-				keeps_remotes,
-			});
+			let step =
+				oldest.before().filter(|_| is_one_line && !only_pushed && !(keeps_remotes && has_fetched)).map(|to| Step {
+					title: match past.len() {
+						0 => title.clone(),
+						newer => format!("{} actions, down to {title}", newer + 1),
+					},
+					leaves,
+					seen: operations[0].id.clone(),
+					to: String::from(to),
+					keeps_remotes,
+				});
 			// a save has the command that it came before, which has a row of its own
 			let command = newest.command.strip_prefix("args: ").filter(|_| !newest.is_save);
 			let command = command.map(|command| Entry::shown(command).to_string());
@@ -344,13 +370,17 @@ impl Repository {
 		Ok(found.flatten().collect())
 	}
 
+	pub(super) fn made(&self) -> MutexGuard<'_, Vec<Step>> {
+		self.made.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	/// what an undo takes back in one state of the repository
 	pub(super) async fn step(&self, at: &str) -> Result<Option<Step>, Failure> {
 		let mut count = Self::OPERATIONS;
 		let (workspace, operations) = future::zip(self.workspace(at), self.operations(at, count)).await;
 		let (workspace, mut operations) = (workspace?, operations?);
 		loop {
-			match Step::of(&operations, &workspace) {
+			match Step::of(&operations, &workspace, &self.made()) {
 				Some(step) => return Ok(step),
 				None if operations.len() < count => return Ok(None),
 				None => count *= 10,
@@ -423,7 +453,7 @@ mod tests {
 	impl Step {
 		/// what an undo takes back and the number of the operation it goes back to
 		fn named(operations: &[Operation]) -> Option<(String, usize)> {
-			let step = Self::of(operations, "default@").expect("it goes back far enough")?;
+			let step = Self::of(operations, "default@", &[]).expect("it goes back far enough")?;
 			assert_eq!(step.seen, operations[0].id);
 			Some((step.title, usize::from_str_radix(&step.to, 16).expect("a number")))
 		}
@@ -495,10 +525,10 @@ mod tests {
 	#[test]
 	fn of_test_undo_that_names_an_abandoned_operation_has_no_step() {
 		let operations = Operation::all(&["one", "two", &Operation::back_to(99)]);
-		assert_eq!(Step::of(&operations, "default@"), None);
+		assert_eq!(Step::of(&operations, "default@", &[]), None);
 		// nor does one look further than what was read
 		let saves = Operation::all(&[Operation::SAVE; 5]);
-		assert_eq!(Step::of(&saves[..3], "default@"), None);
+		assert_eq!(Step::of(&saves[..3], "default@", &[]), None);
 	}
 
 	#[test]
@@ -625,7 +655,7 @@ mod tests {
 		// there is nothing to go back to where it is the newest one
 		let past = Past::of_operations(&operations[1..], "default@", false);
 		assert_eq!(past.iter().map(|past| past.step.is_some()).collect::<Vec<_>>(), [false, true, false]);
-		let titles = |operations: &[Operation]| Step::of(operations, "default@").flatten().map(|step| step.title);
+		let titles = |operations: &[Operation]| Step::of(operations, "default@", &[]).flatten().map(|step| step.title);
 		assert_eq!(titles(&operations[1..]), Some(String::from("One")));
 	}
 
