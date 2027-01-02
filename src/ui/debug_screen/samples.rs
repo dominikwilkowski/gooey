@@ -584,7 +584,8 @@ impl Samples {
 
 	/// a step back to an operation that no repository has
 	fn step(title: &str, leaves: Option<&'static str>) -> Step {
-		Step { title: String::from(title), leaves, seen: String::from(Self::HASH), to: String::from(Self::OTHER) }
+		let [seen, to] = [Self::HASH, Self::OTHER].map(String::from);
+		Step { title: String::from(title), leaves, seen, to, keeps_remotes: true }
 	}
 
 	/// one of each that only jj can make

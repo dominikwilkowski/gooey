@@ -42,6 +42,10 @@ pub struct Step {
 	pub seen: String,
 	/// the operation whose state comes back
 	pub to: String,
+	/// whether what jj knows of the remotes stays as it is, because something was pushed since
+	/// the remote has it by now, and a state from before that would have the next fetch delete a bookmark here that the
+	/// push deleted there
+	pub keeps_remotes: bool,
 }
 
 impl Operation {
@@ -74,8 +78,8 @@ impl Operation {
 
 	/// the operation whose state this one brought back whole, for an undo, a redo and a restore
 	fn brought_back(&self) -> Option<&str> {
-		// the description is the same where only a part came back
-		if self.command.contains("--what") {
+		// the description is the same where only a part came back, and all but the remotes is as much as an undo does
+		if self.command.contains("--what") && !self.command.contains("--what=repo") {
 			return None;
 		}
 		let did = ["undo: ", "redo: "].iter().find_map(|did| self.description.strip_prefix(did));
@@ -135,12 +139,23 @@ impl Operation {
 	/// the step that takes back what was done just now, on top of everything else
 	pub(super) fn taken_back(self) -> Option<Step> {
 		let to = self.before().map(String::from)?;
-		Some(Step { title: self.title(), leaves: self.leaves(), to, seen: self.id })
+		Some(Step { title: self.title(), leaves: self.leaves(), to, keeps_remotes: self.only_pushed(), seen: self.id })
 	}
 
 	/// the remote that it pushed to
 	fn pushed_to(&self) -> Option<&str> {
 		self.description.strip_prefix("push ")?.rsplit_once(" to git remote ").map(|(_, remote)| remote)
+	}
+
+	/// whether nothing here changed but what jj knows of a remote, so that there is nothing to take back
+	/// a push can also make the bookmark that it pushes
+	fn only_pushed(&self) -> bool {
+		// jj puts quotes around a word with a sign in it
+		let makes = |word: &str| {
+			let option = word.trim_start_matches(['\'', '"']).split('=').next();
+			option.is_some_and(|option| ["--named", "--change"].contains(&option) || option.starts_with("-c"))
+		};
+		self.pushed_to().is_some() && !self.command.split_whitespace().any(makes)
 	}
 
 	/// what is as it was once this is taken back, because jj never changes it back
@@ -162,16 +177,24 @@ impl Step {
 		// what an undo left behind is the state of an older operation, and the next undo goes on from there
 		let mut step = 0;
 		loop {
-			step += match operations[step].brought_back() {
+			let newest = operations.get(step)?;
+			step += match newest.brought_back() {
 				Some(earlier) => 1 + operations[step + 1..].iter().position(|operation| operation.id == earlier)?,
-				None if Self::came_back(&operations[step..]) => 1,
+				None if newest.only_pushed() || Self::came_back(&operations[step..]) => 1,
 				None => break,
 			};
 		}
 		let newest = &operations[step];
-		let oldest = &operations[step + Operation::together(&operations[step..])? - 1];
+		let count = Operation::together(&operations[step..])?;
+		let oldest = &operations[step + count - 1];
 		let to = oldest.before().filter(|_| oldest.is_of(workspace));
-		Some(to.map(|to| Self { title: newest.title(), leaves: newest.leaves(), seen, to: String::from(to) }))
+		Some(to.map(|to| Self {
+			title: newest.title(),
+			leaves: newest.leaves(),
+			seen,
+			to: String::from(to),
+			keeps_remotes: operations[..step + count].iter().any(Operation::only_pushed),
+		}))
 	}
 
 	/// whether the newest operation only took from git again what an undo had taken out of jj before, such as a remote
@@ -193,6 +216,7 @@ impl Past {
 		let (mut rest, mut leaves) = (operations, None);
 		// going back to before two that were done at the same time would mean to choose one of them
 		let mut is_one_line = true;
+		let (mut only_pushed, mut keeps_remotes) = (true, false);
 		// the root is nothing that was done
 		while let Some(newest) = rest.first().filter(|newest| !newest.parents.is_empty()) {
 			// a part of the saves would be another action once the rest of them is read
@@ -203,9 +227,11 @@ impl Past {
 			let oldest = &action[count - 1];
 			rest = older;
 			leaves = leaves.or(newest.leaves());
+			only_pushed &= newest.only_pushed();
+			keeps_remotes |= newest.only_pushed();
 			is_one_line &= oldest.before().is_some() && oldest.is_of(workspace);
 			let title = newest.title();
-			let step = oldest.before().filter(|_| is_one_line).map(|to| Step {
+			let step = oldest.before().filter(|_| is_one_line && !only_pushed).map(|to| Step {
 				title: match past.len() {
 					0 => title.clone(),
 					newer => format!("{} actions, down to {title}", newer + 1),
@@ -213,6 +239,7 @@ impl Past {
 				leaves,
 				seen: operations[0].id.clone(),
 				to: String::from(to),
+				keeps_remotes,
 			});
 			// a save has the command that it came before, which has a row of its own
 			let command = newest.command.strip_prefix("args: ").filter(|_| !newest.is_save);
@@ -585,6 +612,11 @@ mod tests {
 		// also where the push goes along with something newer or older
 		let leaves = past.iter().map(|past| past.step.as_ref().and_then(|step| step.leaves).is_some());
 		assert_eq!(leaves.collect::<Vec<_>>(), [false, true, true, false]);
+		// there is nothing to go back to where it is the newest one
+		let past = Past::of_operations(&operations[1..], "default@", false);
+		assert_eq!(past.iter().map(|past| past.step.is_some()).collect::<Vec<_>>(), [false, true, false]);
+		let titles = |operations: &[Operation]| Step::of(operations, "default@").flatten().map(|step| step.title);
+		assert_eq!(titles(&operations[1..]), Some(String::from("One")));
 	}
 
 	#[test]

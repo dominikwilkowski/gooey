@@ -381,7 +381,11 @@ impl Repository {
 		if self.latest_operation().await? != step.seen {
 			return Err(Failure::NotTheLastAction);
 		}
-		let asked = Invocation::jj(Effect::Writes, self.folder(), &["operation", "restore"]).operand(step.to)?;
+		let restore: &[_] = match step.keeps_remotes {
+			true => &["operation", "restore", "--what=repo"],
+			false => &["operation", "restore"],
+		};
+		let asked = Invocation::jj(Effect::Writes, self.folder(), restore).operand(step.to)?;
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if !outcome.succeeded() {
 			return Err(Failure::Refused(outcome));
@@ -1020,19 +1024,92 @@ mod tests {
 	}
 
 	#[test]
-	fn apply_test_undo_of_a_push_says_that_the_remote_keeps_it() {
+	fn apply_test_undo_goes_past_a_push_and_leaves_what_is_known_of_the_remote() {
 		let sandbox = Sandbox::new();
 		let (folder, _) = sandbox.jj_clone();
-		fs::write(folder.join("edit"), "1").expect("a file");
-		sandbox.jj(&folder, &["commit", "--message=pushed"]);
+		let main = sandbox.jj_id(&folder, "main");
+		sandbox.jj_commit(&folder, "pushed");
 		sandbox.jj(&folder, &["bookmark", "set", "main", "--revision=@-"]);
 		sandbox.jj(&folder, &["git", "push", "--bookmark=main"]);
 		let pushed = sandbox.jj_id(&folder, "main@origin");
+		// the remote has it, so what goes back is the bookmark here
 		let done = sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
-		assert_eq!(done.to_string(), "Undone in jj: Push bookmark main to git remote origin. The remote still has it");
-		assert_ne!(sandbox.jj_id(&folder, "main@origin"), pushed);
-		// the bookmark was moved before that, which is a step of its own
-		assert_eq!(sandbox.jj_id(&folder, "main"), pushed);
+		assert!(done.to_string().starts_with("Undone: Point bookmark main to commit "), "{done}");
+		assert_eq!((sandbox.jj_id(&folder, "main"), sandbox.jj_id(&folder, "main@origin")), (main, pushed.clone()));
+		let Done::SteppedBack(back) = done else { panic!("{done:?}") };
+		sandbox.jj_apply(&folder, Action::Redo(back)).expect("done again");
+		assert_eq!((sandbox.jj_id(&folder, "main"), sandbox.jj_id(&folder, "main@origin")), (pushed.clone(), pushed));
+	}
+
+	#[test]
+	fn apply_test_bookmark_whose_deletion_was_pushed_is_still_there_after_an_undo_and_a_fetch() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "work");
+		sandbox.jj(&folder, &["bookmark", "create", "work", "--revision=@-"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=work"]);
+		let work = sandbox.jj_id(&folder, "work");
+		sandbox.jj(&folder, &["new", "main"]);
+		sandbox.jj(&folder, &["bookmark", "delete", "work"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=work"]);
+		let done = sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
+		assert_eq!(done.to_string(), "Undone: Delete bookmark work");
+		// jj would take the bookmark for one that somebody deleted on the remote, and its commits with it
+		sandbox.jj(&folder, &["git", "fetch"]);
+		assert_eq!(sandbox.jj_id(&folder, "work"), work);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=work"]);
+		assert_eq!(sandbox.on_remote("work"), work);
+	}
+
+	#[test]
+	fn apply_test_no_undo_on_the_far_side_of_a_pushed_deletion_has_a_fetch_take_the_commits() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "work");
+		// jj's own words for its deletion say "remote" as well
+		sandbox.jj(&folder, &["bookmark", "create", "remote-work", "--revision=@-"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=remote-work"]);
+		let work = sandbox.jj_id(&folder, "remote-work");
+		sandbox.jj(&folder, &["new", "main"]);
+		sandbox.jj(&folder, &["bookmark", "untrack", "main", "--remote=origin"]);
+		sandbox.jj(&folder, &["bookmark", "delete", "remote-work"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark=remote-work"]);
+		for title in ["Delete bookmark remote-work", "Untrack remote bookmark main@origin"] {
+			let step = sandbox.jj_step(&folder);
+			assert!(step.title == title && step.keeps_remotes, "{step:?}");
+			sandbox.jj_apply(&folder, Action::Undo(step)).expect("undone");
+		}
+		sandbox.jj(&folder, &["git", "fetch"]);
+		assert_eq!(sandbox.jj_id(&folder, "remote-work"), work);
+	}
+
+	#[test]
+	fn apply_test_undo_of_a_forgotten_bookmark_has_it_tracked_again() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let before = sandbox.jj_references(&folder);
+		sandbox.jj(&folder, &["bookmark", "forget", "main"]);
+		sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
+		let after = sandbox.jj_references(&folder);
+		assert_eq!((after.branches, after.remote_branches), (before.branches, before.remote_branches));
+	}
+
+	#[test]
+	fn apply_test_undo_of_a_push_that_made_its_bookmark_takes_that_back_and_says_what_stays() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "pushed");
+		// one that jj names itself goes the same way, whatever way it was typed
+		sandbox.jj(&folder, &["git", "push", "-c@-"]);
+		assert!(sandbox.jj_step(&folder).title.starts_with("Push bookmark push-"));
+		sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
+		sandbox.jj(&folder, &["git", "push", "--named=fresh=@-"]);
+		let done = sandbox.jj_apply(&folder, Action::Undo(sandbox.jj_step(&folder))).expect("undone");
+		assert_eq!(done.to_string(), "Undone in jj: Push bookmark fresh to git remote origin. The remote still has it");
+		let references = sandbox.jj_references(&folder);
+		assert!(!references.branches.iter().any(|bookmark| bookmark.name == "fresh"));
+		assert!(!references.remote_branches.iter().any(|bookmark| bookmark.name == "origin/fresh"));
+		assert!(!sandbox.on_remote("fresh").is_empty());
 	}
 
 	impl Sandbox {
