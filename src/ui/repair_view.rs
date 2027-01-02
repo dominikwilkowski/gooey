@@ -8,7 +8,7 @@ use {
 		session::{Finished, Refreshed, Session},
 	},
 	crate::{
-		jj::{self, About, Fix, Trouble, Version},
+		jj::{self, About, Cause, Fix, Stranded, Trouble, Version},
 		vcs::{Commit, Failure},
 	},
 	gpui::{
@@ -33,7 +33,8 @@ impl EventEmitter<Closed> for RepairView {}
 /// one change with what it is in the matter, and what can be done with it
 #[derive(Debug, PartialEq, Eq)]
 struct Card {
-	title: String,
+	/// what it is in the matter, and nothing in a list of changes that are all the same in it
+	title: Option<String>,
 	commit: Commit,
 	/// whether the version is told by its commit, because all of them have the same change id
 	by_commit: bool,
@@ -55,8 +56,10 @@ struct Offer {
 /// everything that the screen says, which is the same few parts for anything that waits for a decision
 #[derive(Debug, PartialEq, Eq)]
 struct Page {
-	title: &'static str,
+	title: String,
 	text: String,
+	/// what the changes are, where the cards don't say it
+	heading: Option<String>,
 	cards: Vec<Card>,
 	notes: Vec<String>,
 	offers: Vec<Offer>,
@@ -67,6 +70,137 @@ impl Page {
 		match &trouble.about {
 			About::Divergent(_) => Self::divergent(trouble, zone),
 			About::Bookmark(name) => Self::bookmark(trouble, &name.to_string_lossy(), zone),
+			About::Stranded(stranded) => Self::stranded(trouble, stranded),
+			About::Twice { .. } => Self::twice(trouble, zone),
+		}
+	}
+
+	/// my changes that were left on something old, which one click puts where they belong
+	fn stranded(trouble: &Trouble, stranded: &Stranded) -> Self {
+		let (name, count) = (stranded.name.to_string_lossy(), trouble.versions.len());
+		let changes = if count == 1 { String::from("change") } else { format!("{count} changes") };
+		let (them, they, sit) = if count == 1 { ("it", "it", "sits") } else { ("them", "they", "sit") };
+		let has_old = !trouble.leftovers.is_empty();
+		let conflict = "If something doesn't fit, you get a conflict to solve, and Undo takes all of it back.";
+		let mut notes = Vec::new();
+		let (are_not, it_stays) = match &trouble.only_there[..] {
+			[] => (String::new(), ""),
+			[old] => (format!("\u{201c}{}\u{201d} isn't", old.words()), "It stays"),
+			all => (format!("{} of the old changes aren't", all.len()), "They stay"),
+		};
+		if !are_not.is_empty() {
+			notes.push(format!(
+				"{are_not} in the new version. {it_stays} in the history, but your {changes} won't have those edits anymore."
+			));
+		}
+		let (title, text, heading, offer, does, label) = match stranded.cause {
+			Cause::Rewritten => {
+				let remote = stranded.remote.as_deref().unwrap_or_default().to_string_lossy();
+				let names = trouble.versions.iter().flat_map(|version| version.bookmarks.iter().cloned().map(OsString::from));
+				let names = names.collect::<Vec<_>>();
+				if has_old && !names.is_empty() {
+					notes.push(format!(
+						"If you push {} before that, the old versions end up on {remote} again.",
+						Self::joined(&names)
+					));
+				}
+				let old = if has_old { " The old copies then leave the history." } else { "" };
+				let are = if count == 1 { "is" } else { "are" };
+				(
+					format!("{name} was rewritten on {remote}"),
+					format!(
+						"Someone changed commits you had built on and pushed them again. Your {changes} {are} safe, but {they} \
+						 {sit} beside the new version, not on it."
+					),
+					format!("Your {changes}"),
+					format!("Move {them} onto the new version"),
+					format!("Rebases only your {changes}.{old} {conflict}"),
+					format!("Rebase {}", Changeset::counted(count, "Change", "Changes")),
+				)
+			}
+			Cause::Merged => {
+				let trunk = trouble.onto.as_ref().map_or("trunk()", |onto| &onto.name);
+				let old = match (trouble.leftovers.len(), &stranded.remote) {
+					(0, _) => String::new(),
+					(count, None) => format!(", and abandons the {count} merged ones together with their bookmark"),
+					(count, Some(_)) => format!(", and abandons the {count} merged ones"),
+				};
+				(
+					format!("{name} was merged"),
+					format!(
+						"Its edits are in {trunk} now, in other commits than the ones you built on. Your {changes} on top \
+						 {sit} beside {trunk}, not on it."
+					),
+					format!("Your {changes} on top"),
+					format!("Go on from {trunk}"),
+					format!("Rebases your {changes} onto {trunk}{old}. {conflict}"),
+					format!("Rebase Onto {trunk}"),
+				)
+			}
+			Cause::LeftBehind => {
+				let old = if has_old { " What was below before then leaves the history." } else { "" };
+				(
+					format!("{name} was moved with Git"),
+					format!(
+						"Git only moves the branch itself. Your {changes} on top stayed behind, so {they} {} on {name} anymore.",
+						if count == 1 { "isn't" } else { "aren't" }
+					),
+					format!("Your {changes} that stayed behind"),
+					format!("Bring {them} along"),
+					format!("Rebases your {changes} onto {name}, where it is now.{old} {conflict}"),
+					format!("Rebase Onto {name}"),
+				)
+			}
+		};
+		let cards = trouble.versions.iter().map(|version| Card {
+			title: None,
+			commit: version.commit.clone(),
+			by_commit: false,
+			details: Vec::new(),
+			fixes: Vec::new(),
+		});
+		let offer = Offer { title: offer, text: does, fix: Fix::Rebase, label, is_usual: true };
+		Self { title, text, heading: Some(heading), cards: cards.collect(), notes, offers: vec![offer] }
+	}
+
+	fn twice(trouble: &Trouble, zone: &TimeZone) -> Self {
+		let titles = ["Your change from before", "The commit from Git"];
+		let cards = trouble.versions.iter().zip(titles).map(|(version, title)| {
+			let changed = Some(When::said(version.changed, zone)).filter(|changed| !changed.is_empty());
+			Card {
+				title: Some(String::from(title)),
+				commit: version.commit.clone(),
+				by_commit: false,
+				details: changed.into_iter().collect(),
+				fixes: Vec::new(),
+			}
+		});
+		let change = trouble.versions.first().and_then(|mine| mine.commit.revision.as_ref());
+		let change = change.map(|revision| revision.change.short().to_string()).unwrap_or_default();
+		let words = match &trouble.versions[..] {
+			[mine, git] if !mine.commit.subject.is_empty() && mine.commit.subject != git.commit.subject => {
+				" Its description goes with it."
+			}
+			_ => "",
+		};
+		Self {
+			title: String::from("These edits are in your history twice"),
+			text: String::from(
+				"You committed with Git while the same edits were already in your current change. Jujutsu kept both.",
+			),
+			heading: None,
+			cards: cards.collect(),
+			notes: Vec::new(),
+			offers: vec![Offer {
+				title: String::from("Keep the one from Git"),
+				text: format!(
+					"Abandons {change}, your change from before. No edits get lost, because the commit from Git has all of \
+					 them.{words} Undo brings it back."
+				),
+				fix: Fix::Keep(1),
+				label: format!("Abandon {change}"),
+				is_usual: true,
+			}],
 		}
 	}
 
@@ -103,7 +237,7 @@ impl Page {
 			});
 			let fixes = [(Fix::Keep(place), String::from("Keep This"))].into_iter().chain(squashes);
 			Card {
-				title: called(version),
+				title: Some(called(version)),
 				commit: version.commit.clone(),
 				by_commit: true,
 				details: changed.into_iter().chain(bookmarks).chain(on_top).chain(locked).collect(),
@@ -150,7 +284,8 @@ impl Page {
 			Offer { title: title.into(), text, fix: Fix::Separate, label: label.into(), is_usual: false }
 		});
 		Self {
-			title: "This change is divergent",
+			title: String::from("This change is divergent"),
+			heading: None,
 			text: format!(
 				"It exists in {count} versions, because it was changed in {places} places, for example on two computers. \
 				 Nothing is lost, and you can solve it whenever you like."
@@ -180,10 +315,10 @@ impl Page {
 			let when = When::said(version.commit.authored, zone);
 			let said = [author.as_ref(), &when].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
 			Card {
-				title: match version.remotes.is_empty() {
+				title: Some(match version.remotes.is_empty() {
 					true => String::from("On this Mac"),
 					false => format!("On {}", Self::joined(&version.remotes)),
-				},
+				}),
 				commit: version.commit.clone(),
 				by_commit: false,
 				details: vec![said.join(", ")],
@@ -228,7 +363,8 @@ impl Page {
 			});
 		}
 		Self {
-			title: "This bookmark has a conflict",
+			title: String::from("This bookmark has a conflict"),
+			heading: None,
 			text: format!("{moved} Nothing is blocked. Only pushing {name} has to wait until this is solved."),
 			cards: cards.collect(),
 			notes,
@@ -368,6 +504,13 @@ impl RepairView {
 		}
 	}
 
+	/// leaves it as it is, for good where nothing but the app says that there is something
+	fn leave(&mut self, cx: &mut Context<Self>) {
+		let about = self.about.clone();
+		self.session.update(cx, |session, cx| session.let_be(&about, cx));
+		self.close(cx);
+	}
+
 	fn solves(&self, fix: Fix, cx: &Context<Self>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
 		cx.listener(move |this, _, _, cx| {
 			// the card below the button would take the click as well
@@ -403,7 +546,10 @@ impl RepairView {
 			.id(("card", place))
 			.debug_selector(|| format!("card {place}"))
 			.role(Role::ListItem)
-			.aria_label(SharedString::from(format!("{}, {}", card.title, card.commit.words())))
+			.aria_label(SharedString::from(match &card.title {
+				Some(title) => format!("{title}, {}", card.commit.words()),
+				None => card.commit.words(),
+			}))
 			.p_3()
 			.gap_1()
 			.rounded_md()
@@ -411,7 +557,7 @@ impl RepairView {
 			.border_color(if is_picked { color } else { theme.border })
 			.bg(color.opacity(0.1))
 			.on_click(cx.listener(move |this, _, _, cx| this.pick(&hash, cx)))
-			.child(div().font_weight(FontWeight::MEDIUM).text_color(color).child(card.title))
+			.children(card.title.map(|title| div().font_weight(FontWeight::MEDIUM).text_color(color).child(title)))
 			.child(h_flex().gap_2().child(id).child(words))
 			.children(details)
 			.when(!buttons.is_empty(), |card| card.child(h_flex().pt_1().gap_2().flex_wrap().children(buttons)))
@@ -434,12 +580,13 @@ impl RepairView {
 
 	fn page(&self, page: Page, cx: &Context<Self>) -> Div {
 		let theme = cx.theme();
-		let colors = [theme.blue, theme.warning];
+		let colors = if page.heading.is_some() { [theme.blue; 2] } else { [theme.blue, theme.warning] };
+		let heading = page.heading.map(|heading| div().text_sm().font_weight(FontWeight::MEDIUM).child(heading));
 		let cards = page.cards.into_iter().enumerate();
 		let cards = cards.map(|(place, card)| self.card(place, card, colors[place % colors.len()], cx));
 		let notes = page.notes.into_iter().map(|note| div().text_sm().text_color(theme.muted_foreground).child(note));
 		let offers = page.offers.into_iter().enumerate().map(|(place, offer)| self.offer(place, offer, cx));
-		v_flex().gap_3().child(page.text).children(cards).children(notes).children(offers)
+		v_flex().gap_3().child(page.text).children(heading).children(cards).children(notes).children(offers)
 	}
 }
 
@@ -448,7 +595,7 @@ impl Render for RepairView {
 		let theme = cx.theme();
 		let page = self.trouble.as_ref().map(|trouble| Page::of(trouble, &TimeZone::system()));
 		let title = page.as_ref().map(|page| {
-			let title = SharedString::from(page.title);
+			let title = SharedString::from(page.title.clone());
 			let words = div().debug_selector(|| title.to_string()).min_w_0().font_weight(FontWeight::MEDIUM).child(title);
 			h_flex().min_w_0().gap_2().child(Icon::new(IconName::TriangleAlert).text_color(theme.warning)).child(words)
 		});
@@ -457,7 +604,7 @@ impl Render for RepairView {
 			div().text_color(theme.danger).child(Text::new("failure".into(), SharedString::from(failure.to_string())))
 		});
 		let leave = Button::new("leave").debug_selector(|| String::from("leave it")).label("Leave It");
-		let leave = leave.off(self.is_solving()).on_click(cx.listener(|this, _, _, cx| this.close(cx)));
+		let leave = leave.off(self.is_solving()).on_click(cx.listener(|this, _, _, cx| this.leave(cx)));
 		// the card about the last thing that i did floats over the bottom, and everything can scroll out from under it
 		let content = v_flex().p_3().pb_16().gap_3().children(page).children(failure);
 		let left = Preferences::form(Self::press, Self::close, cx)
@@ -488,14 +635,14 @@ mod tests {
 	use {
 		super::{Page, RepairView},
 		crate::{
-			jj::{About, Fix, Trouble, Version},
+			jj::{About, Cause, Fix, Onto, Stranded, Trouble, Version},
 			sandbox::Sandbox,
 			ui::{main_window::Shown, screen::Screen},
 			vcs::{ChangeId, Commit, Failure, Immutable, Revision},
 		},
 		gpui::{Entity, Modifiers, TestAppContext},
 		jiff::tz::TimeZone,
-		std::{ffi::OsString, fs},
+		std::{collections::BTreeSet, ffi::OsString, fs},
 	};
 
 	impl Shown<'_> {
@@ -537,7 +684,7 @@ mod tests {
 					remotes: Vec::new(),
 				}
 			});
-			Self { about, versions: versions.collect(), is_deleted: false, theirs: Vec::new(), base: None }
+			Self::new(about, versions.collect())
 		}
 	}
 
@@ -587,8 +734,8 @@ mod tests {
 		trouble.theirs = vec![trouble.versions[1].commit.clone()];
 		let page = Page::of(&trouble, &TimeZone::UTC);
 		assert_eq!(page.buttons(), ["Use This", "Use This", "Rebase Onto origin"]);
-		let titles = page.cards.iter().map(|card| &card.title[..]).collect::<Vec<_>>();
-		assert_eq!(titles, ["On this Mac", "On origin"]);
+		let titles = page.cards.iter().map(|card| card.title.as_deref()).collect::<Vec<_>>();
+		assert_eq!(titles, [Some("On this Mac"), Some("On origin")]);
 		assert_eq!(
 			page.notes,
 			[
@@ -652,5 +799,83 @@ mod tests {
 		shown.click("Keep This 0", Modifiers::none());
 		shown.until("solved", |shown| shown.repair_view().is_none().then_some(()));
 		assert_eq!(sandbox.jj_trouble(&folder, &about), None);
+	}
+
+	#[test]
+	fn stranded_test_counts_and_names_only_what_the_button_does() {
+		let about = |cause, remote: Option<&str>| {
+			About::Stranded(Box::new(Stranded {
+				cause,
+				name: OsString::from("topic"),
+				remote: remote.map(OsString::from),
+				was: String::from("0"),
+				changes: Vec::new(),
+				stands_on: BTreeSet::new(),
+			}))
+		};
+		let page = |cause, remote, count: usize, old: usize| {
+			let versions = (0..count).map(|number| (number, false)).collect::<Vec<_>>();
+			let mut trouble = Trouble::among(about(cause, remote), &versions);
+			trouble.versions[0].bookmarks = vec![String::from("mine")];
+			trouble.leftovers = vec![Commit::default(); old];
+			trouble.onto = Some(Onto { hash: String::from("1"), name: String::from("main") });
+			let page = Page::of(&trouble, &TimeZone::UTC);
+			(page.title.clone(), page.buttons().concat(), page.offers[0].text.clone(), page.notes.len())
+		};
+		let conflict = "If something doesn't fit, you get a conflict to solve, and Undo takes all of it back.";
+		let (title, button, text, notes) = page(Cause::Rewritten, Some("origin"), 2, 1);
+		assert_eq!((&title[..], &button[..], notes), ("topic was rewritten on origin", "Rebase 2 Changes", 1));
+		assert_eq!(text, format!("Rebases only your 2 changes. The old copies then leave the history. {conflict}"));
+		let (_, button, text, notes) = page(Cause::Rewritten, Some("origin"), 1, 0);
+		assert_eq!((&button[..], notes), ("Rebase 1 Change", 0));
+		assert_eq!(text, format!("Rebases only your change. {conflict}"));
+		let (title, button, text, _) = page(Cause::Merged, None, 1, 2);
+		assert_eq!((&title[..], &button[..]), ("topic was merged", "Rebase Onto main"));
+		let expected = "Rebases your change onto main, and abandons the 2 merged ones together with their bookmark.";
+		assert_eq!(text, format!("{expected} {conflict}"));
+		let (title, button, text, _) = page(Cause::LeftBehind, None, 1, 0);
+		assert_eq!((&title[..], &button[..]), ("topic was moved with Git", "Rebase Onto topic"));
+		assert_eq!(text, format!("Rebases your change onto topic, where it is now. {conflict}"));
+		let about = About::Twice { change: String::from("k"), commit: String::from("1") };
+		let page = Page::of(&Trouble::among(about, &[(0, false), (0, false)]), &TimeZone::UTC);
+		let titles = page.cards.iter().filter_map(|card| card.title.as_deref()).collect::<Vec<_>>();
+		assert_eq!(titles, ["Your change from before", "The commit from Git"]);
+		assert!(page.offers.iter().map(|offer| offer.fix).eq([Fix::Keep(1)]));
+	}
+
+	#[test]
+	fn look_back_test_heading_leads_to_what_a_fetch_did_and_leave_it_stays_so_in_the_next_window() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_rewritten(true);
+		{
+			let mut app = TestAppContext::single();
+			let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+			shown.click("feature was rewritten", Modifiers::none());
+			shown.place("card 1");
+			shown.cx.simulate_keystrokes("escape");
+			shown.until("closed", |shown| shown.repair_view().is_none().then_some(()));
+			shown.click("feature was rewritten", Modifiers::none());
+			shown.cx.run_until_parked();
+			shown.place("Rebase 2 Changes");
+			shown.cx.simulate_keystrokes("enter");
+			shown.until("solved", |shown| shown.repair_view().is_none().then_some(()));
+			shown.until("gone", |shown| shown.cx.debug_bounds("feature was rewritten").is_none().then_some(()));
+			// an undo brings the question back with the changes
+			sandbox.jj(&folder, &["undo"]);
+			sandbox.jj(&folder, &["undo"]);
+			shown.main.update_in(shown.cx, |main, _, cx| {
+				main.session().expect("open").update(cx, |session, cx| session.refresh(cx));
+			});
+			shown.click("feature was rewritten", Modifiers::none());
+			shown.place("card 1");
+			shown.click("leave it", Modifiers::none());
+			shown.until("left alone", |shown| shown.repair_view().is_none().then_some(()));
+			shown.until("left", |shown| shown.cx.debug_bounds("feature was rewritten").is_none().then_some(()));
+		}
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		shown.place("Workspaces clone");
+		shown.until("looked", |shown| shown.session(|session| session.has_looked_back()).then_some(()));
+		assert_eq!(shown.session(|session| session.left_behind().to_vec()), []);
 	}
 }

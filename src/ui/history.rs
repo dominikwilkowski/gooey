@@ -1246,7 +1246,26 @@ impl History {
 			};
 			(words, jj::About::Bookmark(first.name.clone()))
 		});
-		let waiting = changes.into_iter().chain(bookmarks).enumerate();
+		let mut left_behind = self.session.read(cx).left_behind().iter().filter_map(|about| {
+			let words = match about {
+				jj::About::Stranded(stranded) => {
+					let name = stranded.name.to_string_lossy();
+					match stranded.cause {
+						jj::Cause::Rewritten => format!("{name} was rewritten"),
+						jj::Cause::Merged => format!("{name} was merged"),
+						jj::Cause::LeftBehind => match stranded.changes.len() {
+							1 => String::from("1 change stayed behind"),
+							count => format!("{count} changes stayed behind"),
+						},
+					}
+				}
+				jj::About::Twice { .. } => String::from("The same edits twice"),
+				jj::About::Divergent(_) | jj::About::Bookmark(_) => return None,
+			};
+			Some((words, about.clone()))
+		});
+		// the newest one, which is enough for a narrow heading, and the next one comes once that is decided
+		let waiting = changes.into_iter().chain(bookmarks).chain(left_behind.next_back()).enumerate();
 		let buttons = waiting.map(|(place, (words, about))| {
 			Button::new(("waiting", place))
 				.debug_selector(|| words.clone())

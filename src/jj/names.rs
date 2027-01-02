@@ -97,7 +97,7 @@ impl References {
 	/// the remote that a push goes to where nothing else is said
 	const ORIGIN: &'static str = "origin";
 	/// the names that the trunk of jj goes by where no setting says which one it is, and the order it takes them in
-	const TRUNKS: [&'static str; 3] = ["main", "master", "trunk"];
+	pub(super) const TRUNKS: [&'static str; 3] = ["main", "master", "trunk"];
 
 	/// puts the bookmarks in, of which jj lists each one here and on every remote
 	fn add_bookmarks(&mut self, listed: &[Listed]) {

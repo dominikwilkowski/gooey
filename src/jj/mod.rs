@@ -17,6 +17,7 @@ mod repairing;
 mod resolving;
 mod revsets;
 mod rewriting;
+mod stranded;
 mod workspaces;
 
 use {
@@ -45,10 +46,11 @@ pub use {
 	parts::{Part, Parts},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
-	repairing::{About, Fix, Trouble, Version},
+	repairing::{About, Fix, Onto, Trouble, Version},
 	resolving::{Above, Choices, Conflicts, InConflict, Label, Opened, Resolution, Solved},
 	revsets::{Revset, Revsets},
 	rewriting::{Rewriting, Seen},
+	stranded::{Cause, Found, Stranded},
 	workspaces::{Leaving, NewWorkspace},
 };
 

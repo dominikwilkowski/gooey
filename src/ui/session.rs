@@ -1,3 +1,4 @@
+mod left_behind;
 #[cfg(feature = "debug-screen")]
 mod pretend;
 
@@ -337,6 +338,9 @@ pub struct Session {
 	looked_for: Option<&'static str>,
 	/// what git refused to say for a question while the repository was out of sight
 	refused: Vec<Failure>,
+	/// what a fetch or git did to changes of mine, as far as it was looked for
+	left_behind: jj::Found,
+	looking_back: Option<Task<()>>,
 }
 
 /// how one change went, for the view that asked for it and has something to do once it is over
@@ -437,6 +441,8 @@ impl Session {
 			is_out_of_sight: false,
 			looked_for: None,
 			refused: Vec::new(),
+			left_behind: jj::Found::default(),
+			looking_back: None,
 		};
 		// they say who commits here, unless the repository does
 		cx.observe_global::<OwnSettingsChanged>(Self::refresh).detach();
@@ -1418,6 +1424,7 @@ impl Session {
 						this.revsets = Some(revsets);
 					}
 					this.hear_of_save(cx);
+					this.look_back(cx);
 					this.undoable = read.undoable;
 					this.in_progress = read.in_progress.into();
 					this.solved = read.solved;

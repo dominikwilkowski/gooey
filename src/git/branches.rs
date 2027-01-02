@@ -444,7 +444,7 @@ impl Repository {
 	/// it would get there without a conflict
 	/// git also names a tree when the merge would stop in a conflict, and says so with exit code 1, and where it
 	/// can't say there is none, which is a refusal in git's own words
-	pub(super) async fn trial_merge(&self, merge: Invocation) -> Result<(String, bool), Failure> {
+	pub(crate) async fn trial_merge(&self, merge: Invocation) -> Result<(String, bool), Failure> {
 		let merged = self.runner.run(merge).await.map_err(Failure::Run)?;
 		let tree = merged.output.split(|byte| *byte == b'\n').next().and_then(Field::hash);
 		match (tree, merged.exit) {

@@ -1,5 +1,5 @@
 use {
-	super::{Repository, Target},
+	super::{Repository, Stranded, Target},
 	crate::{
 		command::{Effect, Invocation},
 		vcs::{Commit, Done, Failure, Field, References, Unreadable},
@@ -21,6 +21,10 @@ pub enum About {
 	Divergent(String),
 	/// a bookmark that was moved in two places
 	Bookmark(OsString),
+	/// changes of mine on top of something that was replaced
+	Stranded(Box<Stranded>),
+	/// the same edits in a change of mine, by all of its letters, and in a commit that git made
+	Twice { change: String, commit: String },
 }
 
 /// one version of a change, or one place of a bookmark
@@ -39,11 +43,20 @@ pub struct Version {
 	pub remotes: Vec<OsString>,
 }
 
+/// where changes that were left behind belong
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Onto {
+	pub hash: String,
+	/// what it is called
+	pub name: String,
+}
+
 /// everything that a decision goes by, which has to be just as true when it is carried out
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trouble {
 	pub about: About,
-	/// the versions of a change in the order of their numbers, or the places of a bookmark with mine in front
+	/// the versions of a change in the order of their numbers, the places of a bookmark with mine in front, my changes
+	/// that were left behind with the lowest in front, or the two with the same edits, again with mine in front
 	pub versions: Vec<Version>,
 	/// whether a bookmark was deleted in one of the two places
 	pub is_deleted: bool,
@@ -51,6 +64,12 @@ pub struct Trouble {
 	pub theirs: Vec<Commit>,
 	/// where that bookmark was before both of them moved it
 	pub base: Option<String>,
+	/// where changes that were left behind belong
+	pub onto: Option<Onto>,
+	/// the old commits below them that nothing else needs, which leave the history with the rebase
+	pub leftovers: Vec<Commit>,
+	/// the old commits whose edits the new place doesn't have, which keeps all of the old ones in the history
+	pub only_there: Vec<Commit>,
 }
 
 /// one way out of it, where the numbers are places in the list of versions
@@ -123,6 +142,19 @@ impl Version {
 }
 
 impl Trouble {
+	pub fn new(about: About, versions: Vec<Version>) -> Self {
+		Self {
+			about,
+			versions,
+			is_deleted: false,
+			theirs: Vec::new(),
+			base: None,
+			onto: None,
+			leftovers: Vec::new(),
+			only_there: Vec::new(),
+		}
+	}
+
 	fn is_as_agreed(&self, agreed: &Self) -> bool {
 		let hashes = |commits: &[Commit]| commits.iter().map(|commit| commit.hash.clone()).collect::<Vec<_>>();
 		self.about == agreed.about
@@ -130,6 +162,9 @@ impl Trouble {
 			&& self.versions.iter().map(Version::facts).eq(agreed.versions.iter().map(Version::facts))
 			&& hashes(&self.theirs) == hashes(&agreed.theirs)
 			&& self.base == agreed.base
+			&& hashes(&self.leftovers) == hashes(&agreed.leftovers)
+			&& hashes(&self.only_there) == hashes(&agreed.only_there)
+			&& self.onto == agreed.onto
 	}
 
 	/// the place of a bookmark here and the one on a remote, where it has one of each and no more
@@ -155,6 +190,7 @@ impl Trouble {
 			}
 			(About::Divergent(_), Fix::Separate) => self.versions.iter().filter(|version| version.is_immutable()).count() < 2,
 			(About::Bookmark(_), Fix::Keep(kept)) => kept < self.versions.len(),
+			(About::Stranded(_), Fix::Rebase) | (About::Twice { .. }, Fix::Keep(1)) => true,
 			(About::Bookmark(_), Fix::Delete) => self.is_deleted,
 			(About::Bookmark(_), Fix::Rebase) => self.here_and_there().is_some_and(|(here, _)| !here.is_immutable()),
 			_ => false,
@@ -176,9 +212,15 @@ impl Trouble {
 		let what = match &self.about {
 			About::Divergent(letters) => Self::short(letters).into(),
 			About::Bookmark(name) => name.to_string_lossy(),
+			About::Stranded(_) => match self.versions.len() {
+				1 => "1 change".into(),
+				count => format!("{count} changes").into(),
+			},
+			About::Twice { change, .. } => Self::short(change).into(),
 		};
 		match (&self.about, fix) {
 			(About::Divergent(_), Fix::Keep(_)) => format!("Keep one version of {what}"),
+			(About::Twice { .. }, _) => format!("Abandon {what}"),
 			(_, Fix::Keep(_)) => format!("Set bookmark {what}"),
 			(_, Fix::Squash { .. }) => format!("Squash both versions of {what}"),
 			(_, Fix::Separate) => format!("Keep the versions of {what} separately"),
@@ -218,6 +260,23 @@ impl Trouble {
 				let abandon = every_but(kept).try_fold(jj(&["abandon"]), |abandon, other| abandon.operand(other.as_seen()))?;
 				moves(kept)?.into_iter().chain([abandon]).collect()
 			}
+			(About::Twice { .. }, Fix::Keep(kept)) => {
+				let change = every_but(kept).map(|version| version.as_seen()).collect::<String>();
+				// what stands on top needs the edits, which the other one has as well
+				let rebase = jj(&["rebase"]).option("--source", format!("{change}+")).option("--onto", at(kept));
+				let abandon = jj(&["abandon"]).operand(change)?;
+				moves(kept)?.into_iter().chain([rebase, abandon]).collect()
+			}
+			(About::Stranded(_), Fix::Rebase) => {
+				let onto = self.onto.as_ref().ok_or(Failure::SolvedSince)?;
+				let mine = self.versions.iter().map(Version::as_seen).collect::<Vec<_>>().join(" | ");
+				let rebase = jj(&["rebase"]).option("--source", format!("roots({mine})"));
+				let rebase = rebase.option("--onto", Repository::as_seen(&onto.hash));
+				let old = self.leftovers.iter().map(|old| Repository::as_seen(&old.hash));
+				// jj keeps every commit that i can change until i say so
+				let abandon = old.clone().try_fold(jj(&["abandon"]), Invocation::operand)?;
+				[rebase].into_iter().chain(old.len().gt(&0).then_some(abandon)).collect()
+			}
 			(_, Fix::Squash { from, into }) => {
 				let squash = jj(&["squash", "--use-destination-message"]).option("--from", at(from));
 				moves(into)?.into_iter().chain([squash.option("--into", at(into))]).collect()
@@ -238,7 +297,7 @@ impl Trouble {
 				let mine = format!("roots({base}..{})", here.as_seen());
 				vec![jj(&["rebase"]).option("--source", mine).option("--onto", there.as_seen())]
 			}
-			(About::Divergent(_), Fix::Delete) => return Err(Failure::RewrittenSince),
+			(_, Fix::Keep(_) | Fix::Delete) => return Err(Failure::SolvedSince),
 		})
 	}
 }
@@ -263,8 +322,12 @@ impl Repository {
 						places.for_each(|version| version.bookmarks.push(name.clone()));
 					}
 				}
-				let trouble = Trouble { about: about.clone(), versions, is_deleted: false, theirs: Vec::new(), base: None };
-				Ok(Some(trouble).filter(|trouble| trouble.versions.len() > 1))
+				Ok((versions.len() > 1).then(|| Trouble::new(about.clone(), versions)))
+			}
+			About::Stranded(stranded) => self.stranded_trouble(&operation, stranded).await,
+			About::Twice { change, commit } => {
+				let versions = self.both(&operation, change, commit).await?;
+				Ok((!versions.is_empty()).then(|| Trouble::new(about.clone(), versions)))
 			}
 			About::Bookmark(name) => {
 				let references = self.references(&operation).await?;
@@ -294,8 +357,8 @@ impl Repository {
 			version.remotes = there.map(|place| place.remote).collect();
 		}
 		versions.sort_by_key(|version| !version.remotes.is_empty());
-		let about = About::Bookmark(name.to_owned());
-		let mut trouble = Trouble { about, versions, is_deleted: others.is_empty(), theirs: Vec::new(), base: None };
+		let mut trouble = Trouble::new(About::Bookmark(name.to_owned()), versions);
+		trouble.is_deleted = others.is_empty();
 		if let Some((here, there)) = trouble.here_and_there() {
 			let theirs = format!("{}..{}", here.revset(), there.revset());
 			trouble.theirs = self.changes_at(operation, &theirs).await?;
@@ -311,12 +374,12 @@ impl Repository {
 		Ok(Some(trouble))
 	}
 
-	async fn changes_at(&self, operation: &str, revset: &str) -> Result<Vec<Commit>, Failure> {
+	pub(super) async fn changes_at(&self, operation: &str, revset: &str) -> Result<Vec<Commit>, Failure> {
 		self.rows_at(String::from(operation), revset, &Commit::template("\"\""), 0, Self::LISTED, false).await
 	}
 
 	/// some commits with what a decision about them goes by, all from one state of the repository
-	async fn versions(&self, operation: &str, revset: &str) -> Result<Vec<Version>, Failure> {
+	pub(super) async fn versions(&self, operation: &str, revset: &str) -> Result<Vec<Version>, Failure> {
 		let more = |folder: &Path| {
 			Invocation::jj(Effect::Reads, folder, &["log", "--no-graph"])
 				.option("--at-operation", operation)

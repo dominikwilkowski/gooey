@@ -723,8 +723,7 @@ impl Samples {
 			],
 			jj::Action::Repair(..) => [jj::Fix::Keep(0), jj::Fix::Separate].map(|fix| {
 				let about = jj::About::Divergent(String::from("kxqzmpvr"));
-				let trouble = jj::Trouble { about, versions: Vec::new(), is_deleted: false, theirs: Vec::new(), base: None };
-				jj::Action::Repair(Box::new(trouble), fix)
+				jj::Action::Repair(Box::new(jj::Trouble::new(about, Vec::new())), fix)
 			}),
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],
