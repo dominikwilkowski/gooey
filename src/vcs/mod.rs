@@ -16,6 +16,7 @@ mod repository;
 mod revision;
 mod signature;
 mod status;
+mod switching;
 mod tool;
 
 pub(crate) use field::Field;
@@ -37,5 +38,6 @@ pub use {
 	revision::{ChangeId, Immutable, Revision},
 	signature::{Signature, SignedBy},
 	status::{Change, Conflict, FileState, FileStatus, Head, Status, Upstream},
+	switching::{Meaning, NoSwitch, Switch},
 	tool::Tool,
 };

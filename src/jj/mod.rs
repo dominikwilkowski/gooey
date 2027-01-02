@@ -1,4 +1,5 @@
 mod action;
+mod beginning;
 mod blame;
 mod browsing;
 mod details;

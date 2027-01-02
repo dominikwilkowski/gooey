@@ -845,7 +845,7 @@ impl Move {
 		if route.real_to.starts_with(&route.real_from) {
 			return Err(MoveError::IntoItself);
 		}
-		if Tool::of(from).await == Some(Tool::Jj) {
+		if Tool::has_jj(&route.real_from).await || Tool::of(from).await == Some(Tool::Jj) {
 			return Err(MoveError::UsesJj);
 		}
 		let opened = Repository::open(from, Arc::clone(runner), &allowed).await;
@@ -4285,6 +4285,12 @@ mod tests {
 		for disk in Sandbox::BOTH_WAYS {
 			assert_eq!(sandbox.moved(disk, &from, &to, &mut settings), Err(MoveError::UsesJj), "{disk:?}");
 			assert!(from.join(".jj").exists() && !to.exists());
+		}
+		// it is no different where i chose git for it
+		fs::create_dir_all(from.join(".git/gooey")).expect("a folder");
+		fs::write(from.join(".git/gooey/uses-git"), "").expect("written");
+		for disk in Sandbox::BOTH_WAYS {
+			assert_eq!(sandbox.moved(disk, &from, &to, &mut settings), Err(MoveError::UsesJj), "{disk:?}");
 		}
 	}
 }

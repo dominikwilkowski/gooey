@@ -10,17 +10,27 @@ use {
 pub struct Bar {
 	words: SharedString,
 	buttons: Vec<Button>,
+	is_question: bool,
 }
 
 impl Bar {
 	pub fn new(words: impl Into<SharedString>, buttons: impl IntoIterator<Item = Button>) -> Self {
-		Self { words: words.into(), buttons: buttons.into_iter().collect() }
+		Self { words: words.into(), buttons: buttons.into_iter().collect(), is_question: false }
+	}
+
+	/// the same for something that is fine as it is
+	pub fn question(words: impl Into<SharedString>, buttons: impl IntoIterator<Item = Button>) -> Self {
+		Self { is_question: true, ..Self::new(words, buttons) }
 	}
 }
 
 impl RenderOnce for Bar {
 	fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
 		let theme = cx.theme();
+		let (sign, color) = match self.is_question {
+			true => (IconName::Info, theme.info),
+			false => (IconName::TriangleAlert, theme.warning),
+		};
 		h_flex()
 			.debug_selector(|| String::from("bar"))
 			.flex_none()
@@ -31,8 +41,8 @@ impl RenderOnce for Bar {
 			.gap_2()
 			.border_b_1()
 			.border_color(theme.border)
-			.bg(theme.warning.opacity(0.2))
-			.child(Icon::new(IconName::TriangleAlert).small().flex_none().text_color(theme.warning))
+			.bg(color.opacity(0.2))
+			.child(Icon::new(sign).small().flex_none().text_color(color))
 			.child(div().flex_1().min_w_0().child(Text::new("bar".into(), self.words)))
 			.children(self.buttons.into_iter().map(|button| button.small().flex_none()))
 	}

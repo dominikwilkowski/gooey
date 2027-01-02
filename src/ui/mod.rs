@@ -78,6 +78,7 @@ mod signing_keys;
 mod signing_preferences;
 mod stashes;
 mod sticky;
+mod switching;
 mod syntax;
 mod tall_list;
 mod text_pane;
@@ -220,6 +221,12 @@ impl Global for Asking {}
 struct Colored(Tool);
 
 impl Global for Colored {}
+
+/// the tool that was picked in an open sheet, whose color counts until the sheet is gone
+#[derive(Default)]
+struct PickedTool(Option<Tool>);
+
+impl Global for PickedTool {}
 
 impl Gooey {
 	const FONT_SIZE: f32 = 13.;
@@ -388,7 +395,7 @@ impl Gooey {
 				MenuItem::action("Open Quickly…", OpenQuickly),
 				MenuItem::separator(),
 				MenuItem::action("Create New Repository…", CreateRepository),
-				MenuItem::action("Clone Git Repository…", CloneRepository),
+				MenuItem::action("Clone Repository…", CloneRepository),
 				MenuItem::separator(),
 				MenuItem::action("Reveal in Finder", ShowInFinder),
 				MenuItem::action("Open in Terminal", OpenInTerminal),
@@ -625,7 +632,8 @@ impl Gooey {
 				if window.is_window_active()
 					&& let Some(shown) = shown.upgrade()
 				{
-					Self::color_for(tool(shown.read(cx), cx), cx);
+					let picked = cx.default_global::<PickedTool>().0;
+					Self::color_for(picked.unwrap_or_else(|| tool(shown.read(cx), cx)), cx);
 				}
 			};
 			cx.new(|cx| {
@@ -732,9 +740,20 @@ impl Gooey {
 		Theme::sync_system_appearance(None, cx);
 	}
 
+	/// the tool whose color shows now
+	fn colored(cx: &App) -> Tool {
+		cx.try_global::<Colored>().map_or_else(Tool::default, |colored| colored.0)
+	}
+
+	/// has the color follow what is picked in a sheet, and gives it back to the window after that
+	fn color_sheet(picked: Option<Tool>, otherwise: Tool, cx: &mut App) {
+		cx.set_global(PickedTool(picked));
+		Self::color_for(picked.unwrap_or(otherwise), cx);
+	}
+
 	/// gives main buttons, tick boxes and radios the color of a tool, unless they have it already
 	fn color_for(tool: Tool, cx: &mut App) {
-		if cx.try_global::<Colored>().map_or_else(Tool::default, |colored| colored.0) != tool {
+		if Self::colored(cx) != tool {
 			cx.set_global(Colored(tool));
 			Theme::update(cx, |theme| Palette::apply(theme, tool));
 			// the look that shows reads its colors anew, and stays the one it is

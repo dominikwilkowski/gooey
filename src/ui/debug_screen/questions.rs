@@ -8,8 +8,9 @@ use {
 			file_row::Meant,
 			question::{Answer, Question},
 			remote_questions::RemoteTask,
+			switching::Switching,
 		},
-		vcs::{Head, References},
+		vcs::{Head, References, Tool},
 	},
 	gpui::{AnyElement, App, Div, IntoElement, ParentElement, Window, div},
 };
@@ -133,6 +134,16 @@ impl Questions {
 				Question::show_refusal(&Samples::rejected(), window, cx, |cx| DebugWindow::say("Closed the refusal", cx));
 			});
 		});
+		let switches = [("Use Jujutsu", Tool::Jj), ("Use Git", Tool::Git)].map(|(label, to)| {
+			DebugWindow::button(label, move |_, cx| {
+				DebugWindow::in_main_window(cx, move |_, window, cx| {
+					window.activate_window();
+					Switching::confirm(Samples::switch(to), window, cx, |switch, _, cx| {
+						DebugWindow::say(format!("Would have started {switch:?}"), cx);
+					});
+				});
+			})
+		});
 		let runner = gooey.runner.clone();
 		let clear = DebugWindow::button("Clear Old Log Entries", move |_, cx| {
 			let Ok(runner) = runner.clone() else {
@@ -156,7 +167,7 @@ impl Questions {
 			.child(Self::part("Branches, Tags, Worktrees", Self::BRANCHES, cx))
 			.child(Self::part("Remotes", Self::REMOTES, cx))
 			.child(Self::part("Stashes", Self::STASHES, cx))
-			.child(DebugWindow::section("Others", "", cx).child(DebugWindow::wrapped().child(refusal).child(clear)))
+			.child(DebugWindow::section("Others", "", cx).child(DebugWindow::wrapped().child(refusal).child(clear).children(switches)))
 	}
 }
 

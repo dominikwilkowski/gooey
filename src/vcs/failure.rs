@@ -1,5 +1,5 @@
 use {
-	super::Tool,
+	super::{NoSwitch, Tool},
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, Redacted, RunError},
 		git::{Allowed, HostName, LoginFailure},
@@ -66,6 +66,8 @@ pub enum Failure {
 	NamesPrograms(Allowed),
 	/// something that only this tool has, in a repository that is worked on with the other one
 	OnlyIn(Tool),
+	/// why the repository goes on with the tool that it is worked on with
+	NoSwitch(NoSwitch),
 	/// a name that git would have taken for an option
 	Invocation(InvocationError),
 	Journal(JournalError),
@@ -984,6 +986,7 @@ impl Display for Failure {
 				"This repository's Git settings name programs for Git to run, and you haven't allowed them yet",
 			),
 			Self::OnlyIn(Tool::Git) => formatter.write_str("This only works with Git, and this repository uses jj"),
+			Self::NoSwitch(reason) => reason.fmt(formatter),
 			Self::OnlyIn(Tool::Jj) => formatter.write_str("This only works with jj, and this repository uses Git"),
 		}
 	}

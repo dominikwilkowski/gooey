@@ -3,6 +3,7 @@ use {
 	crate::{
 		repository::{Folder, Listed, Repositories},
 		ui::off::Off,
+		vcs::Tool,
 	},
 	gpui::{Context, WeakEntity, Window},
 	gpui_component::menu::{PopupMenu, PopupMenuItem},
@@ -18,6 +19,8 @@ pub enum RepositoryMenu {
 	OpenInTerminal,
 	Locate,
 	MoveTo,
+	UseJj,
+	UseGit,
 	Rename,
 	Group,
 	Remove,
@@ -30,9 +33,19 @@ impl RepositoryMenu {
 		&[Self::ShowInFinder, Self::OpenInTerminal],
 		&[Self::Rename, Self::Group],
 		// this one moves it on the disk, and the one above only in the list
-		&[Self::Locate, Self::MoveTo],
+		&[Self::Locate, Self::MoveTo, Self::UseJj, Self::UseGit],
 		&[Self::Remove],
 	];
+
+	/// whether a repository has the entry, of which the ones about a tool are only for one that can be worked on with
+	/// another
+	fn is_there(self, to: Option<Tool>) -> bool {
+		match self {
+			Self::UseJj => to == Some(Tool::Jj),
+			Self::UseGit => to == Some(Tool::Git),
+			_ => true,
+		}
+	}
 
 	/// whether the entry can be chosen, where a folder that is gone can only be looked for, and one that is there
 	/// needs no looking for
@@ -53,17 +66,17 @@ impl RepositoryMenu {
 		cx: &mut Context<PopupMenu>,
 	) -> PopupMenu {
 		// the list or the repository in it may be gone by the time the menu opens
-		let Ok(Some((listed, is_missing, can_move, repositories))) = view.read_with(cx, |view, _| {
+		let Ok(Some((listed, is_missing, can_move, to, repositories))) = view.read_with(cx, |view, _| {
 			let listed = view.listed(folder)?.clone();
 			let repositories = view.settings.repositories.clone();
 			let is_missing = view.is_missing(folder);
-			Some((listed, is_missing, view.can_move(folder), repositories))
+			Some((listed, is_missing, view.can_move(folder), view.can_use(folder), repositories))
 		}) else {
 			return menu;
 		};
 		Self::ALL.into_iter().fold(menu, |menu, entries| {
 			let menu = menu.separator();
-			entries.iter().fold(menu, |menu, entry| match entry {
+			entries.iter().filter(|entry| entry.is_there(to)).fold(menu, |menu, entry| match entry {
 				Self::Group => {
 					let (listed, view) = (listed.clone(), view.clone());
 					let repositories = repositories.clone();
@@ -119,6 +132,8 @@ impl Display for RepositoryMenu {
 			Self::OpenInTerminal => "Open in Terminal",
 			Self::Locate => "Locate\u{2026}",
 			Self::MoveTo => "Move to\u{2026}",
+			Self::UseJj => "Use Jujutsu Here\u{2026}",
+			Self::UseGit => "Use Git Here\u{2026}",
 			Self::Rename => "Rename",
 			Self::Group => "Move to Folder",
 			Self::Remove => "Remove from List",

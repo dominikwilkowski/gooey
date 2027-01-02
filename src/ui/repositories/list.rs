@@ -25,7 +25,7 @@ use {
 		v_flex,
 	},
 	gpui_kit_assets::IconName,
-	std::ops::Range,
+	std::{ops::Range, path::Path},
 };
 
 /// what is dragged in the list, with the name that hangs at the pointer
@@ -95,6 +95,11 @@ impl RepositoriesView {
 			let sign = Icon::new(IconName::TriangleAlert).xsmall().text_color(quiet);
 			div().debug_selector(|| format!("missing {name}")).child(sign)
 		});
+		let is_of_jj = matches!(&picked, Picked::Repository(folder) if self.of_jj.contains(AsRef::<Path>::as_ref(folder)));
+		let of_jj = is_of_jj.then(|| {
+			let tag = div().debug_selector(|| format!("jj {name}")).flex_none().px_1p5().rounded_full().border_1();
+			tag.border_color(quiet).text_xs().text_color(quiet).child("jj")
+		});
 		let dragged = Dragged { picked: picked.clone(), name };
 		let is_group = is_open.is_some();
 		let line = rgb(Gooey::SELECTED);
@@ -119,6 +124,7 @@ impl RepositoriesView {
 			.child(Icon::new(icon).small().text_color(quiet))
 			.child(label)
 			.children(missing)
+			.children(of_jj)
 			.on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
 				// a click below the rows takes the selection back
 				cx.stop_propagation();

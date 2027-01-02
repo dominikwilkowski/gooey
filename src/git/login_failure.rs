@@ -159,7 +159,7 @@ impl LoginFailure {
 		folder: &Path,
 		runner: &Runner,
 	) -> Option<Self> {
-		let words = String::from_utf8_lossy(&outcome.errors);
+		let words = Self::words(outcome);
 		if let Some(file) = Self::only_at_apple(&words) {
 			return Some(Self::OnlyAtApple { file });
 		}
@@ -193,6 +193,12 @@ impl LoginFailure {
 			}
 		}
 		Some(Self::Refused { host, keys, is_kind: refusal.is_kind })
+	}
+
+	/// what openssh said, where jj puts a word of its own in front of every line of git, and more than one into a line
+	fn words(outcome: &Outcome) -> String {
+		let words = String::from_utf8_lossy(&outcome.errors);
+		words.replace("\rgit: ", "\n").replace("\ngit: ", "\n")
 	}
 
 	fn only_at_apple(words: &str) -> Option<String> {
@@ -289,7 +295,7 @@ impl LoginFailure {
 
 	/// whether the words are worth a look, which costs nothing for all the refusals that have another reason
 	pub(super) fn is_in(outcome: &Outcome) -> bool {
-		let words = String::from_utf8_lossy(&outcome.errors);
+		let words = Self::words(outcome);
 		Refusal::parse(&words).is_some() || Self::only_at_apple(&words).is_some()
 	}
 }
@@ -380,6 +386,7 @@ mod tests {
 			command::{Effect, Invocation, Program},
 			git::{Action, Failure, Repository, SigningKey},
 			sandbox::Sandbox,
+			vcs::Tool,
 		},
 		smol::future,
 		std::{fs, path::PathBuf},
@@ -554,13 +561,15 @@ mod tests {
 		let uses = "user git\nhostname github.example\nidentityfile ~/.ssh/id\n";
 		let runner = sandbox.logging_in_with(&sandbox.refusing(REFUSED, uses));
 		let target = sandbox.root().join("clone");
-		let clone = Repository::clone_to("work:me/r.git", &target, &runner, future::pending());
-		let refusal = smol::block_on(clone).expect_err("refused");
-		let Some(LoginFailure::Refused { keys: Some(offered), .. }) = refusal.login_failure() else {
-			panic!("{refusal:?}");
-		};
-		assert_eq!(offered[0].file, keys.join("id"));
-		assert!(!target.exists());
+		for tool in [Tool::Git, Tool::Jj] {
+			let clone = Repository::clone_to("work:me/r.git", &target, tool, &runner, future::pending());
+			let refusal = smol::block_on(clone).expect_err("refused");
+			let Some(LoginFailure::Refused { keys: Some(offered), .. }) = refusal.login_failure() else {
+				panic!("{refusal:?}");
+			};
+			assert_eq!(offered[0].file, keys.join("id"));
+			assert!(!target.exists());
+		}
 	}
 
 	#[test]
@@ -573,7 +582,7 @@ mod tests {
 		let runner = sandbox.logging_in_with(&sandbox.refusing(REFUSED, uses));
 		let target = sandbox.root().join("clone");
 		let address = "git@github.example:me/r.git";
-		let clone = Repository::clone_to(address, &target, &runner, future::pending());
+		let clone = Repository::clone_to(address, &target, Tool::Git, &runner, future::pending());
 		let refusal = smol::block_on(clone).expect_err("refused");
 		let expected = LoginFailure::KeyGone { host: String::from("github.example"), file: PathBuf::from("/keys/id_host") };
 		assert_eq!(refusal.login_failure(), Some(&expected));
@@ -593,7 +602,7 @@ mod tests {
 		let runner = sandbox.logging_in_with(&sandbox.refusing(REFUSED, uses));
 		let target = work.join("work/clone");
 		let address = "git@github.example:me/r.git";
-		let clone = Repository::clone_to(address, &target, &runner, future::pending());
+		let clone = Repository::clone_to(address, &target, Tool::Git, &runner, future::pending());
 		let refusal = smol::block_on(clone).expect_err("refused");
 		let asked = fs::read_to_string(sandbox.root().join("asked")).expect("asked");
 		assert!(asked.contains("-i /keys/id_work"), "{asked}");

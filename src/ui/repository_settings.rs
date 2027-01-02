@@ -7,6 +7,7 @@ use {
 		session::{Loaded, Session},
 		setting_changes::{AtHome, SettingChanges},
 		signing_keys::SigningKeys,
+		switching::Switching,
 	},
 	crate::{
 		git::{
@@ -20,7 +21,7 @@ use {
 		Styled, Subscription, Task, WeakEntity, Window, div,
 	},
 	gpui_component::{ActiveTheme, Size, StyledExt, button::Button, scroll::ScrollableElement, v_flex},
-	std::path::PathBuf,
+	std::{path::PathBuf, sync::Arc},
 };
 
 /// the settings of one repository: who commits here and what signs it, and which file says so
@@ -233,6 +234,39 @@ impl RepositorySettings {
 		Some(Preferences::row("Programs:", programs))
 	}
 
+	/// what the repository is worked on with, and the way to the other tool
+	/// without a jj there is none, and the app doesn't speak of it
+	fn tool(&self, cx: &Context<Self>) -> Option<Div> {
+		let repository = &self.session.read(cx).repository;
+		if repository.tool() == Tool::Git && !Switching::has_jj(repository.runner()) {
+			return None;
+		}
+		let (uses, explained, button, to) = match repository.tool() {
+			Tool::Git => (
+				"Git",
+				"With Jujutsu, others can still use Git. To them, nothing looks different.",
+				"Use Jujutsu\u{2026}",
+				Tool::Jj,
+			),
+			Tool::Jj => (
+				"Jujutsu, with Git underneath",
+				"With Git alone, the undo history of Jujutsu stays in the .jj folder.",
+				"Use Git\u{2026}",
+				Tool::Git,
+			),
+		};
+		let switch = Button::new("use-other").debug_selector(|| String::from("use other")).label(button).on_click(
+			cx.listener(move |this, _, window, cx| {
+				let repository = &this.session.read(cx).repository;
+				let (folder, runner) = (repository.folder().to_path_buf(), Arc::clone(repository.runner()));
+				Switching::ask(cx.entity_id(), folder, to, runner, window, cx, |_| {});
+			}),
+		);
+		let explained = div().text_xs().text_color(cx.theme().muted_foreground).child(explained);
+		let uses = v_flex().gap_1().child(Preferences::lines(uses)).child(explained).child(Preferences::line(switch));
+		Some(v_flex().gap_4().child(div().font_semibold().child("Git or Jujutsu")).child(Preferences::row("Uses:", uses)))
+	}
+
 	/// what the settings of a repository of jj have for now, where nothing can be changed yet
 	fn of_jj(&self, cx: &Context<Self>) -> Div {
 		let theme = cx.theme();
@@ -256,6 +290,7 @@ impl RepositorySettings {
 			.gap_4()
 			.child(Preferences::row("Remotes:", Preferences::lines(v_flex().gap_2().children(remotes))))
 			.children(self.programs(cx))
+			.children(self.tool(cx))
 	}
 
 	fn rows(committer: &Committer) -> [(&'static str, String, Option<&Origin>); 3] {
@@ -330,7 +365,8 @@ impl Render for RepositorySettings {
 			.child(Preferences::row("Identity:", Preferences::line(CommitterMenu::new(&self.session).in_a_form())))
 			.children(signs_with)
 			.children(logs_in_with)
-			.children(self.programs(cx));
+			.children(self.programs(cx))
+			.children(self.tool(cx));
 		page(content)
 	}
 }

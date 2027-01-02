@@ -16,7 +16,7 @@ pub use sheet::{FolderPicker, Sheet};
 use {
 	super::{
 		Gooey, SelectNext, SelectPrevious, history::History, main_window::MainWindow, open_menu::DropdownMenu,
-		quitting::Quitting, session::Loaded, sidebar::Mark,
+		quitting::Quitting, session::Loaded, sidebar::Mark, switching::Switching,
 	},
 	crate::{
 		activities::{Activities, Stops, Work},
@@ -46,7 +46,7 @@ use {
 	notice::{Notice, Offer},
 	quickly::Quickly,
 	rows::{Picked, Row},
-	smol::fs,
+	smol::{fs, future},
 	std::{
 		collections::{HashMap, HashSet},
 		path::{Path, PathBuf},
@@ -105,6 +105,8 @@ pub struct RepositoriesView {
 	missing: HashSet<PathBuf>,
 	/// the listed folders that are repositories of jj
 	of_jj: HashSet<PathBuf>,
+	/// the ones that jj knows, also where i chose git for them
+	known_to_jj: HashSet<PathBuf>,
 	/// the folders whose disk has not answered yet, and whether they are to be asked about once more after that
 	looking: HashMap<PathBuf, bool>,
 	details: Option<(Folder, Loaded<Details>)>,
@@ -200,6 +202,7 @@ impl RepositoriesView {
 			split: cx.new(|_| ResizableState::default()),
 			missing: HashSet::new(),
 			of_jj: HashSet::new(),
+			known_to_jj: HashSet::new(),
 			looking: HashMap::new(),
 			details: None,
 			reading: None,
@@ -297,7 +300,16 @@ impl RepositoriesView {
 	/// whether a repository can go elsewhere, which one of jj can't, because its other workspaces would not find it
 	/// there, and only one goes at a time
 	fn can_move(&self, folder: &Folder) -> bool {
-		!self.is_missing(folder) && !self.of_jj.contains(AsRef::<Path>::as_ref(folder)) && self.moving.is_none()
+		!self.is_missing(folder) && !self.known_to_jj.contains(AsRef::<Path>::as_ref(folder)) && self.moving.is_none()
+	}
+
+	/// the other tool that a repository could be worked on with, and nothing where there is none
+	fn can_use(&self, folder: &Folder) -> Option<Tool> {
+		match self.of_jj.contains(AsRef::<Path>::as_ref(folder)) {
+			_ if self.is_missing(folder) => None,
+			true => Some(Tool::Git),
+			false => Switching::has_jj(&self.runner).then_some(Tool::Jj),
+		}
 	}
 
 	/// asks for each folder whether it is still there and what it is, each on its own and away from the window, because
@@ -321,19 +333,21 @@ impl RepositoriesView {
 		let asked = folder.clone();
 		let look = smol::unblock(move || asked.is_missing());
 		cx.spawn(async move |this, cx| {
-			let (is_missing, tool) = (look.await, Tool::of(&path).await);
+			let tools = future::zip(Tool::of(&path), Tool::has_jj(&path));
+			let (is_missing, (tool, has_jj)) = future::zip(look, tools).await;
 			this
 				.update(cx, |this, cx| {
 					let again = this.looking.remove(&path) == Some(true);
-					match tool {
-						Some(Tool::Jj) => this.of_jj.insert(path.clone()),
-						_ => this.of_jj.remove(&path),
-					};
-					let changed = match is_missing {
-						true => this.missing.insert(path),
-						false => this.missing.remove(&path),
-					};
-					if changed {
+					let sets = [
+						(&mut this.of_jj, tool == Some(Tool::Jj)),
+						(&mut this.known_to_jj, has_jj),
+						(&mut this.missing, is_missing),
+					];
+					let changed = sets.map(|(set, is_in)| match is_in {
+						true => set.insert(path.clone()),
+						false => set.remove(&path),
+					});
+					if changed.contains(&true) {
 						this.read_details(cx);
 						cx.notify();
 					}
@@ -454,11 +468,21 @@ impl RepositoriesView {
 			RepositoryMenu::OpenInTerminal => self.open_in_terminal(path, cx),
 			RepositoryMenu::Locate => self.locate(folder.clone(), window, cx),
 			RepositoryMenu::MoveTo => self.ask_where_to(folder.clone(), window, cx),
+			RepositoryMenu::UseJj => self.ask_to_use(Tool::Jj, folder, window, cx),
+			RepositoryMenu::UseGit => self.ask_to_use(Tool::Git, folder, window, cx),
 			RepositoryMenu::Rename => self.rename(Picked::Repository(folder.clone()), window, cx),
 			RepositoryMenu::Remove => self.remove(folder, cx),
 			// it only opens the groups beside it
 			RepositoryMenu::Group => {}
 		}
+	}
+
+	fn ask_to_use(&self, tool: Tool, folder: &Folder, window: &mut Window, cx: &mut Context<Self>) {
+		let path = AsRef::<Path>::as_ref(folder).to_path_buf();
+		let view = cx.entity().downgrade();
+		Switching::ask(cx.entity_id(), path, tool, Arc::clone(&self.runner), window, cx, move |cx| {
+			view.update(cx, Self::refresh).ok();
+		});
 	}
 
 	pub fn open_in_terminal(&mut self, folder: &Path, cx: &mut Context<Self>) {
@@ -968,10 +992,13 @@ impl RepositoriesView {
 					Tool::Git => "Branch:",
 					Tool::Jj => "Change:",
 				};
-				let mut facts = vec![
+				let uses = (details.tool == Tool::Jj || Switching::has_jj(&self.runner))
+					.then(|| fact("Uses:", words(String::from(Switching::name(details.tool)))));
+				let mut facts = Vec::from_iter(uses);
+				facts.extend([
 					fact(checked_out, branch.into_any_element()),
 					fact("Changed Files:", words(details.changed_files.to_string())),
-				];
+				]);
 				let address = details.address.clone();
 				facts.extend(address.map(|address| fact("Remote:", words(address))));
 				facts
@@ -1095,7 +1122,7 @@ impl Render for RepositoriesView {
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Notice, Offer, Picked, RepositoriesView, Row, Wanted},
+		super::{Notice, Offer, Picked, RepositoriesView, RepositoryMenu, Row, Wanted},
 		crate::{
 			command::Runner,
 			repository::{Folder, Move, Repositories},
@@ -1110,7 +1137,7 @@ mod tests {
 			cell::RefCell,
 			fs,
 			os::unix::fs::symlink,
-			path::Path,
+			path::{Path, PathBuf},
 			rc::Rc,
 			sync::Arc,
 			thread,
@@ -2204,6 +2231,36 @@ mod tests {
 			assert!(view.can_move(&Folder::of(&git)));
 			assert!(!view.can_move(&Folder::of(&jj)));
 			assert!(!view.is_missing(&Folder::of(&jj)));
+		});
+	}
+
+	#[gpui::test]
+	fn ask_to_use_test_repository_goes_to_git_and_back_and_the_list_says_so(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let jj = sandbox.jj_repository("jj");
+		let listed = Folder::of(&jj);
+		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[&jj], cx);
+		for (entry, to) in [(RepositoryMenu::UseGit, Tool::Git), (RepositoryMenu::UseJj, Tool::Jj)] {
+			shown.until(|view| view.can_use(&listed) == Some(to));
+			assert_eq!(shown.cx.debug_bounds("jj jj").is_some(), to == Tool::Git);
+			shown.view.update_in(shown.cx, |view, window, cx| view.follow(entry, &listed, window, cx));
+			let began = Instant::now();
+			while shown.cx.debug_bounds("switch").is_none() {
+				assert!(began.elapsed() < Duration::from_secs(60), "never asked");
+				shown.cx.run_until_parked();
+				thread::sleep(Duration::from_millis(5));
+			}
+			shown.cx.simulate_keystrokes("enter");
+			shown.until(|view| view.can_use(&listed) != Some(to));
+			assert_eq!(smol::block_on(Tool::of(&jj)), Some(to));
+			// its other workspaces look for it here either way
+			shown.view.read_with(shown.cx, |view, _| assert!(!view.can_move(&listed)));
+		}
+		// without jj there is nothing to go over to, but always a way back to git
+		let git = Folder::of(sandbox.repository("git"));
+		sandbox.runner().use_jj(PathBuf::from("jj"));
+		shown.view.read_with(shown.cx, |view, _| {
+			assert_eq!((view.can_use(&git), view.can_use(&listed)), (None, Some(Tool::Git)));
 		});
 	}
 

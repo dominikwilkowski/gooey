@@ -3,7 +3,7 @@ use {
 	crate::{
 		command::{Effect, Invocation, Runner},
 		git::{Repository, Warnings},
-		vcs::Failure,
+		vcs::{Failure, Tool},
 	},
 	smol::fs,
 	std::{
@@ -52,10 +52,11 @@ pub struct NewRepository {
 	pub name: OsString,
 	/// the name of the first branch, where it is not the one that my own settings say
 	pub branch: Option<OsString>,
+	pub tool: Tool,
 }
 
 impl NewRepository {
-	/// makes the folder and has git make an empty repository of it, with what my own settings say about new
+	/// makes the folder and has git or jj make an empty repository of it, with what my own settings say about new
 	/// repositories
 	pub async fn create(&self, runner: &Runner) -> Result<Folder, CreateError> {
 		let folder = self.parent.child(&self.name);
@@ -77,8 +78,11 @@ impl NewRepository {
 			ErrorKind::AlreadyExists => CreateError::Exists,
 			kind => CreateError::NotMade(kind),
 		})?;
-		// the name is not passed on, git works in the folder it is started in
-		let init = Invocation::git(Effect::Writes, folder.as_ref(), &["init", "--quiet"]);
+		// the name is not passed on, both work in the folder they are started in
+		let init = match self.tool {
+			Tool::Git => Invocation::git(Effect::Writes, folder.as_ref(), &["init", "--quiet"]),
+			Tool::Jj => Invocation::jj(Effect::Writes, folder.as_ref(), &["git", "init", "--colocate"]),
+		};
 		let init = match &self.branch {
 			Some(branch) => init.option("--initial-branch", branch),
 			None => init,
@@ -102,7 +106,7 @@ mod tests {
 			git::Repository,
 			repository::{Folder, Unusable},
 			sandbox::Sandbox,
-			vcs::{Failure, Head},
+			vcs::{Failure, Head, Tool},
 		},
 		std::{
 			ffi::OsString,
@@ -116,7 +120,7 @@ mod tests {
 
 	impl Sandbox {
 		fn new_repository(&self, parent: &Path, name: &str) -> Result<Folder, CreateError> {
-			let new = NewRepository { parent: Folder::of(parent), name: OsString::from(name), branch: None };
+			let new = NewRepository { parent: Folder::of(parent), name: OsString::from(name), branch: None, tool: Tool::Git };
 			smol::block_on(new.create(self.runner()))
 		}
 
@@ -139,6 +143,21 @@ mod tests {
 				_ => None,
 			}
 		}
+	}
+
+	#[test]
+	fn create_test_repository_of_jj_has_both_and_a_name_that_is_taken_is_left_alone() {
+		let sandbox = Sandbox::new();
+		let parent = sandbox.default_folder();
+		let create = |name: &str| {
+			let (parent, name) = (Folder::of(&parent), OsString::from(name));
+			smol::block_on(NewRepository { parent, name, branch: None, tool: Tool::Jj }.create(sandbox.runner()))
+		};
+		let folder = create("my project").expect("made");
+		let folder = AsRef::<Path>::as_ref(&folder);
+		assert!(folder.join(".jj").is_dir() && folder.join(".git").is_dir());
+		assert_eq!(smol::block_on(Tool::of(folder)), Some(Tool::Jj));
+		assert_eq!(create("my project"), Err(CreateError::Exists));
 	}
 
 	#[test]
@@ -322,8 +341,12 @@ mod tests {
 			sandbox.git(&parent, &["checkout", "--quiet", branch]);
 		}
 		let create = |name: &str, branch: &str| {
-			let new =
-				NewRepository { parent: Folder::of(&parent), name: OsString::from(name), branch: Some(OsString::from(branch)) };
+			let new = NewRepository {
+				parent: Folder::of(&parent),
+				name: OsString::from(name),
+				branch: Some(OsString::from(branch)),
+				tool: Tool::Git,
+			};
 			smol::block_on(new.create(sandbox.runner()))
 		};
 		assert!(create("project", "trunk/one").is_ok());

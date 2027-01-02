@@ -459,8 +459,8 @@ impl Runner {
 					Program::Gh => None,
 					_ => i32::try_from(child.id()).ok().and_then(Pid::from_raw),
 				});
-				let is_jj = invocation.program == Program::Jj;
-				let output = Self::communicate(child, &invocation.input, &group, is_jj, stop).await;
+				let goes_on = invocation.program == Program::Jj && !invocation.ends_whole;
+				let output = Self::communicate(child, &invocation.input, &group, goes_on, stop).await;
 				// a command that ended by itself may leave a helper running on purpose
 				if output.is_ok() {
 					group.0 = None;
@@ -487,7 +487,7 @@ impl Runner {
 		mut child: Child,
 		input: &[u8],
 		group: &Group,
-		is_jj: bool,
+		goes_on: bool,
 		stop: impl Future<Output = ()>,
 	) -> io::Result<Output> {
 		let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -520,7 +520,7 @@ impl Runner {
 				None
 			};
 			match future::or(async { Some(ended.as_mut().await) }, stopped).await {
-				None if is_jj => {
+				None if goes_on => {
 					let never = async {
 						group.end_git_of_jj().await;
 						None
@@ -647,7 +647,7 @@ mod tests {
 			github::{GitHub, Owner},
 			repository::{Folder, NewRepository},
 			sandbox::Sandbox,
-			vcs::Failure,
+			vcs::{Failure, Tool},
 		},
 		nix::sys::signal::SigSet,
 		smol::{Timer, future},
@@ -871,7 +871,12 @@ mod tests {
 		// the settings of this mac are not for a test to read
 		let no_system = (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"));
 		runner.environment.push(no_system);
-		let new = NewRepository { parent: Folder::of(sandbox.root()), name: OsString::from("of the app"), branch: None };
+		let new = NewRepository {
+			parent: Folder::of(sandbox.root()),
+			name: OsString::from("of the app"),
+			branch: None,
+			tool: Tool::Git,
+		};
 		let made = smol::block_on(new.create(&runner)).expect("a repository");
 		// what git's own template brings and the one of the tests leaves out
 		let git = made.as_ref().join(".git");

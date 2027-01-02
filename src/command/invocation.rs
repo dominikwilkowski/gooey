@@ -101,6 +101,8 @@ pub struct Invocation {
 	/// which of the operands is a value that the activity log keeps and must not show
 	/// a small number, so that no command grows by it: every change holds many of them on a small stack
 	secret: Option<u16>,
+	/// whether a stop ends a jj as well, and not only the git that it started
+	pub(super) ends_whole: bool,
 }
 
 impl Invocation {
@@ -117,7 +119,13 @@ impl Invocation {
 			operands: Vec::new(),
 			paths: Vec::new(),
 			secret: None,
+			ends_whole: false,
 		}
+	}
+
+	/// has a stop end jj with everything that it started, for what works in a folder that is thrown away then
+	pub fn ending_whole(self) -> Self {
+		Self { ends_whole: true, ..self }
 	}
 
 	/// a command of jj, whose options go by the same rule

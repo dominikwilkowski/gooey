@@ -21,10 +21,10 @@ impl Words {
 	pub const UNDO_ON_CARD: &str = "Undo#2";
 	pub const QUIT: &str = "Quit Gooey";
 	pub const SHOW_WORKING_COPY: &str = "Show Working Tree";
-	pub const NEW_CLONE: &str = "Clone Git Repository…";
+	pub const NEW_CLONE: &str = "Clone Repository…";
 
 	// the titles of the dialogs
-	pub const CLONES: &str = "Clone Git Repository";
+	pub const CLONES: &str = "Clone Repository";
 
 	// the working copy
 	pub const SUBJECT: &str = "Commit Subject";

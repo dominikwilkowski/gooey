@@ -10,8 +10,8 @@ use {
 		git::Repository,
 		repository::{CreateError, Folder, NewRepository},
 		settings::Settings,
-		ui::question::Question,
-		vcs::Failure,
+		ui::{question::Question, switching::Switching},
+		vcs::{Failure, Tool},
 	},
 	gpui::{App, Context, Window},
 	gpui_kit_assets::IconName,
@@ -23,30 +23,37 @@ impl RepositoriesView {
 	pub fn ask_to_clone(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
 		let view = cx.entity().downgrade();
 		let default_folder = self.settings_file.newest().repositories.default_folder;
-		Sheet::clone_from(address, default_folder, window, cx, move |asked, window, cx| {
-			view.update(cx, |view, cx| view.make(asked, window, cx)).ok();
-		});
+		Sheet::clone_from(
+			address,
+			default_folder,
+			Switching::has_jj(&self.runner),
+			window,
+			cx,
+			move |asked, window, cx| {
+				view.update(cx, |view, cx| view.make(asked, window, cx)).ok();
+			},
+		);
 	}
 
 	pub fn ask_to_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let view = cx.entity().downgrade();
 		let default_folder = self.settings_file.newest().repositories.default_folder;
-		Sheet::create(default_folder, window, cx, move |asked, window, cx| {
+		Sheet::create(default_folder, Switching::has_jj(&self.runner), window, cx, move |asked, window, cx| {
 			view.update(cx, |view, cx| view.make(asked, window, cx)).ok();
 		});
 	}
 
 	/// makes what a sheet asked for, away from the window
 	pub(super) fn make(&mut self, asked: Asked, window: &mut Window, cx: &mut Context<Self>) {
-		let Asked { source, name, parent, becomes_default } = asked;
+		let Asked { source, name, parent, becomes_default, tool } = asked;
 		if becomes_default {
 			let folder = parent.clone();
 			self.change(|settings| settings.repositories.default_folder = Some(folder), cx);
 		}
 		match source {
-			Source::Address(address) => self.clone_into(address, name, parent, window, cx),
+			Source::Address(address) => self.clone_into(address, name, parent, tool, window, cx),
 			Source::Nothing { branch } => {
-				let new = NewRepository { parent, name: name.clone().into(), branch };
+				let new = NewRepository { parent, name: name.clone().into(), branch, tool };
 				let icon = IconName::FolderPlus;
 				// git needs no time for it, and half a repository is of no use to anyone
 				let job = self.job(icon, ["Creating", "Create failed:"], &name, Stops::Never, cx);
@@ -95,7 +102,15 @@ impl RepositoriesView {
 		}
 	}
 
-	fn clone_into(&mut self, address: String, name: String, parent: Folder, window: &mut Window, cx: &mut Context<Self>) {
+	fn clone_into(
+		&mut self,
+		address: String,
+		name: String,
+		parent: Folder,
+		tool: Tool,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
 		let Some(folder) = parent.child(name.as_ref()) else {
 			return;
 		};
@@ -107,7 +122,7 @@ impl RepositoriesView {
 			// a clone makes the folders around it, and a default folder that is gone must never be made anew
 			let usable = smol::unblock(move || parent.usable()).await;
 			usable.map_err(CreateError::In)?;
-			let cloned = Repository::clone_to(address, target.as_ref(), work.runner(), work.stopped()).await;
+			let cloned = Repository::clone_to(address, target.as_ref(), tool, work.runner(), work.stopped()).await;
 			cloned.map_err(CreateError::Git)
 		};
 		let done = format!("Cloned {name}");
@@ -181,6 +196,7 @@ mod tests {
 			sandbox::Sandbox,
 			settings::Hooked,
 			ui::repositories::{Wanted, notice::Notice, rows::Picked, tests::Shown},
+			vcs::Tool,
 		},
 		gpui::{Modifiers, TestAppContext},
 		gpui_component::WindowExt,
@@ -190,7 +206,12 @@ mod tests {
 	impl Shown<'_> {
 		/// asks for a new repository in a folder, as a yes in the sheet does
 		fn make(&mut self, source: Source, name: &str, parent: &Path) {
-			let asked = Asked { source, name: String::from(name), parent: Folder::of(parent), becomes_default: true };
+			self.make_with(Tool::Git, source, name, parent);
+		}
+
+		fn make_with(&mut self, tool: Tool, source: Source, name: &str, parent: &Path) {
+			let (name, parent) = (String::from(name), Folder::of(parent));
+			let asked = Asked { source, name, parent, becomes_default: true, tool };
 			let view = self.view.clone();
 			self.cx.update(|window, cx| view.update(cx, |view, cx| view.make(asked, window, cx)));
 		}
@@ -264,6 +285,23 @@ mod tests {
 		assert_eq!(shown.notices(), []);
 		let last = shown.wanted.borrow().last().cloned();
 		assert_eq!(last, Some(Wanted::Open(parent.join("project"))));
+	}
+
+	#[gpui::test]
+	fn clone_into_test_clone_with_jj_is_listed_as_one(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let source = sandbox.committed("source", &[("file", b"1\n")]);
+		let parent = sandbox.root().join("default");
+		fs::create_dir(&parent).expect("a new folder");
+		let mut shown = Shown::new(&sandbox, sandbox.runner(), &[], cx);
+		let address = Source::Address(String::from(source.to_str().expect("letters")));
+		for (source, name) in [(address, "cloned"), (Source::Nothing { branch: None }, "new")] {
+			shown.make_with(Tool::Jj, source, name, &parent);
+			let folder = parent.join(name);
+			shown.until(|view| view.of_jj.contains(&folder));
+			assert!(folder.join(".jj").is_dir() && folder.join(".git").is_dir(), "{name}");
+		}
+		assert!(shown.cx.debug_bounds("jj cloned").is_some());
 	}
 
 	#[gpui::test]

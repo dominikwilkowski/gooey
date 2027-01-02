@@ -1,4 +1,5 @@
 mod branches;
+mod jj_hint;
 #[cfg(feature = "debug-screen")]
 pub mod pretend;
 mod related;
@@ -316,6 +317,8 @@ struct Open {
 	/// what the sidebar lists, made once for each answer of git
 	trees: OnceCell<[Tree; 3]>,
 	settings: Entity<RepositorySettings>,
+	/// whether to ask if jj should be used here
+	hints_at_jj: bool,
 	/// what is about to be pushed in jj, in place of the view
 	pushing: Option<(Entity<PushView>, Subscription)>,
 	/// the view that it was left in, where it is put aside
@@ -599,6 +602,7 @@ impl MainWindow {
 				.detach();
 			cx.subscribe_in(&session, window, Self::branch_made).detach();
 			session.update(cx, Session::watch);
+			self.look_for_jj(&session, cx);
 			cx.subscribe_in(&session, window, Self::related_ended).detach();
 			let related = cx.new(|cx| Related::new(session.clone(), cx));
 			cx.observe(&related, |_, _, cx| cx.notify()).detach();
@@ -639,6 +643,7 @@ impl MainWindow {
 				made: BTreeSet::new(),
 				were_picked: BTreeSet::new(),
 				trees: OnceCell::new(),
+				hints_at_jj: false,
 				pushing: None,
 				section,
 			}
@@ -2040,7 +2045,7 @@ impl Render for MainWindow {
 			(Ok(_), Some(Loaded::Ready(open))) => h_resizable("main")
 				.with_state(&self.split)
 				.child(resizable_panel().size(px(220.)).size_range(px(160.)..px(420.)).child(self.sidebar(open, cx)))
-				.child(resizable_panel().child(self.with_report(self.content(open), cx)))
+				.child(resizable_panel().child(self.with_report(self.below_the_hint(open, cx), cx)))
 				.into_any_element(),
 		};
 		let theme = cx.theme();
@@ -6845,6 +6850,85 @@ mod tests {
 		shown.until("refused", |shown| shown.asks().then_some(()));
 		shown.place("Enable Colocation");
 		assert_eq!(shown.tool(), Tool::Git);
+	}
+
+	#[test]
+	fn follow_everywhere_test_every_window_goes_to_jj_and_back_with_the_message_i_typed() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let plain = sandbox.committed("plain", &[("file", b"1\n")]);
+		let (gooey, mut app) = MainWindow::started(&sandbox, &sandbox.root().join("settings.json"), 0);
+		app.executor().allow_parking();
+		app.update(|cx| cx.set_app_identity("test", "Gooey"));
+		let (_, beside) = MainWindow::beside(&gooey, &plain, &mut app);
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.open(&plain);
+		let message = (String::from("Subject"), String::from("Body"));
+		MainWindow::write(&shown.main, &message, shown.cx);
+		for (to, before) in [(Tool::Jj, Tool::Git), (Tool::Git, Tool::Jj)] {
+			shown.main.update_in(shown.cx, |main, window, cx| main.show(Section::Settings, window, cx));
+			assert_eq!(shown.tool(), before);
+			shown.click("use other", Modifiers::none());
+			shown.click("switch", Modifiers::none());
+			shown.until("the other tool", |shown| {
+				let is_there =
+					|main: &MainWindow, cx: &App| main.session().is_some_and(|session| session.read(cx).repository.tool() == to);
+				let here = shown.main.read_with(shown.cx, is_there);
+				(here && beside.read_with(shown.cx, is_there)).then_some(())
+			});
+		}
+		shown.place("Workspace Stashes");
+		assert_eq!(MainWindow::written(&shown.main, shown.cx), message);
+		assert!(plain.join(".jj").is_dir());
+	}
+
+	#[test]
+	fn carry_out_test_repository_that_gooey_is_changing_stays_with_git() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.with_other_branch("busy");
+		Sandbox::with_hook(&folder, "post-checkout", "touch began; exec sleep 600");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		shown.place("Workspace Stashes");
+		shown.main.update_in(shown.cx, |main, window, cx| main.show(Section::Settings, window, cx));
+		shown.click("use other", Modifiers::none());
+		shown.place("switch");
+		let session = shown.main.read_with(shown.cx, |main, _| main.session().cloned()).expect("open");
+		// begun while the question was open
+		let ticket = session.update(shown.cx, |session, cx| session.act(Action::Switch(OsString::from("other")), cx));
+		shown.until("the hook", |_| folder.join("began").exists().then_some(()));
+		shown.click("switch", Modifiers::none());
+		shown.place("close");
+		session.update(shown.cx, |session, cx| session.cancel_activity(ticket, cx));
+		shown.settle();
+		assert!(!folder.join(".jj").exists());
+		assert_eq!(shown.tool(), Tool::Git);
+	}
+
+	#[test]
+	fn below_the_hint_test_changes_of_jj_are_asked_about_until_i_say_no() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "one");
+		sandbox.jj(&folder, &["bookmark", "create", "mine", "--revision=@-"]);
+		// the same repository as somebody else gets it, who has only git
+		fs::remove_dir_all(folder.join(".jj")).expect("removed");
+		sandbox.git(&folder, &["switch", "--quiet", "mine"]);
+		let plain = sandbox.committed("plain", &[("file", b"1\n")]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::new(&sandbox, &folder, &mut app);
+		shown.click("bar Use Jujutsu", Modifiers::none());
+		shown.place("switch");
+		shown.cx.simulate_keystrokes("escape");
+		shown.cx.run_until_parked();
+		shown.click("bar Dismiss", Modifiers::none());
+		shown.until("noted", |_| folder.join(".git/gooey/jj-dismissed").exists().then_some(()));
+		assert!(shown.cx.debug_bounds("bar Dismiss").is_none());
+		shown.open(&plain);
+		shown.open(&folder);
+		shown.settle();
+		assert!(shown.cx.debug_bounds("bar Dismiss").is_none());
+		assert!(!folder.join(".jj").exists());
 	}
 
 	#[test]

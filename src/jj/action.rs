@@ -406,17 +406,20 @@ impl Repository {
 		Ok(back.map_or(Done::NothingChanged, |back| Done::Made { back, note }))
 	}
 
-	/// a command that reaches a remote, with the git that i chose instead of the first one that jj would find, which
-	/// a stop ends before anything else can begin here
+	/// has jj start the git that i chose, instead of the first one that it would find
+	pub(crate) fn with_my_git(asked: Invocation, runner: &Runner) -> Invocation {
+		// a path is never a value of toml, which jj takes as it is then
+		asked.option("--config", format!("git.executable-path={}", runner.git().display()))
+	}
+
+	/// a command that reaches a remote, which a stop ends before anything else can begin here
 	pub(super) async fn on_a_remote(
 		&self,
 		asked: Invocation,
 		alone: &Arc<File>,
 		stopped: &Receiver<()>,
 	) -> Result<(), Failure> {
-		// a path is never a value of toml, which jj takes as it is then
-		let git = self.git.runner().git();
-		let asked = asked.option("--config", format!("git.executable-path={}", git.display()));
+		let asked = Self::with_my_git(asked, self.git.runner());
 		let (stop, heard) = (stopped.clone(), Arc::new(AtomicBool::new(false)));
 		let hears = Arc::clone(&heard);
 		let until = async move {

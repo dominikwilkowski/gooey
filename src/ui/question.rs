@@ -2731,6 +2731,7 @@ mod tests {
 					hides_reads: false,
 					merge_commits: false,
 					push_options: false,
+					uses_jj: false,
 				};
 				if let Some(kept_in) = tick_box.kept_in {
 					*kept_in(&mut ticks) = true;
@@ -3062,6 +3063,7 @@ mod tests {
 			hides_reads: true,
 			merge_commits: true,
 			push_options: true,
+			uses_jj: true,
 		};
 		assert_eq!(
 			question.boxes_at_first(everything),

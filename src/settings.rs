@@ -199,6 +199,8 @@ pub struct Ticks {
 	pub merge_commits: bool,
 	/// the options of a push are open under their heading
 	pub push_options: bool,
+	/// a clone and a new repository are made with jj
+	pub uses_jj: bool,
 }
 
 impl Default for Ticks {
@@ -214,6 +216,7 @@ impl Default for Ticks {
 			hides_reads: true,
 			merge_commits: true,
 			push_options: false,
+			uses_jj: false,
 		}
 	}
 }
@@ -1305,6 +1308,7 @@ mod tests {
 			assert!(ticks.hides_reads, "{older}");
 			assert!(ticks.merge_commits, "{older}");
 			assert!(!ticks.push_options, "{older}");
+			assert!(!ticks.uses_jj, "{older}");
 		}
 		let left = Settings {
 			ticks: Ticks {
@@ -1318,6 +1322,7 @@ mod tests {
 				hides_reads: false,
 				merge_commits: false,
 				push_options: true,
+				uses_jj: true,
 			},
 			..Settings::default()
 		};

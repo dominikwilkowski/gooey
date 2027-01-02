@@ -1,14 +1,18 @@
 use {
 	super::{Failure, Login, LoginFailure, Repository},
-	crate::command::{Effect, Invocation, Runner},
+	crate::{
+		command::{Effect, Invocation, Runner},
+		jj,
+		vcs::Tool,
+	},
 	jiff::Timestamp,
 	smol::fs,
 	std::{ffi::OsString, io::ErrorKind, path::Path, sync::Arc},
 };
 
 impl Repository {
-	/// clones into a folder that is not there yet, and ends the clone as soon as `stop` does
-	/// git works in a folder beside it that nobody else knows of, which takes its place at the end, so cleaning up
+	/// clones with git or jj into a folder that is not there yet, and ends the clone as soon as `stop` does
+	/// it works in a folder beside it that nobody else knows of, which takes its place at the end, so cleaning up
 	/// behind a clone never touches what someone put into the folder meanwhile
 	/// a clone that comes to nothing takes its folders away again, for which `stop` has to be used, because whoever
 	/// drops this instead is not there anymore to clean up
@@ -16,6 +20,7 @@ impl Repository {
 	pub async fn clone_to(
 		address: impl Into<OsString>,
 		folder: &Path,
+		tool: Tool,
 		runner: &Arc<Runner>,
 		stop: impl Future<Output = ()>,
 	) -> Result<(), Failure> {
@@ -24,8 +29,14 @@ impl Repository {
 		// a name that says whose it is, because it stays behind when the app is killed halfway
 		let workshop = format!("gooey-clone-{}", Timestamp::now().as_nanosecond());
 		let workshop = folder.with_file_name(workshop);
-		// git runs in the new folder and is told to clone right there, so no folder can look like an option
-		let clone = Invocation::git(Effect::Writes, &workshop, &["clone", "--quiet"]);
+		// it runs in the new folder and is told to clone right there, so no folder can look like an option
+		let clone = match tool {
+			Tool::Git => Invocation::git(Effect::Writes, &workshop, &["clone", "--quiet"]),
+			Tool::Jj => {
+				let clone = Invocation::jj(Effect::Writes, &workshop, &["git", "clone", "--colocate"]);
+				jj::Repository::with_my_git(clone, runner).ending_whole()
+			}
+		};
 		let clone = clone.operand(address)?.operand(".")?;
 		if let Some(parent) = folder.parent() {
 			let made = fs::create_dir_all(parent).await;
@@ -54,7 +65,8 @@ impl Repository {
 				return placed.map_err(|_| Failure::ClonedBeside(workshop));
 			}
 			// git was stopped or died, and how much it cleaned up depends on how far it had come
-			Ok(outcome) if stopped || outcome.exit.is_none() => {
+			// jj leaves what it has without a word where only the files could not be written
+			Ok(outcome) if stopped || outcome.exit.is_none() || tool == Tool::Jj => {
 				let removed = fs::remove_dir_all(&workshop).await;
 				match removed {
 					_ if !stopped => Failure::Refused(outcome),
@@ -84,6 +96,7 @@ mod tests {
 			command::{Effect, InvocationError, LogError, RunError},
 			git::{Failure, Repository},
 			sandbox::{Random, Sandbox},
+			vcs::Tool,
 		},
 		smol::{Timer, future},
 		std::{
@@ -100,8 +113,17 @@ mod tests {
 
 	impl Sandbox {
 		fn clone(&self, address: impl Into<OsString>, folder: &Path) -> Result<(), Failure> {
-			let clone = Repository::clone_to(address, folder, self.runner(), future::pending());
+			let clone = Repository::clone_to(address, folder, Tool::Git, self.runner(), future::pending());
 			smol::block_on(clone)
+		}
+
+		fn clone_with_jj(
+			&self,
+			address: impl Into<OsString>,
+			folder: &Path,
+			stop: impl Future<Output = ()>,
+		) -> Result<(), Failure> {
+			smol::block_on(Repository::clone_to(address, folder, Tool::Jj, self.runner(), stop))
 		}
 
 		/// a clone that is stopped as soon as something writes the file `beat` into the sandbox
@@ -112,7 +134,7 @@ mod tests {
 					Timer::after(Duration::from_millis(10)).await;
 				}
 			};
-			smol::block_on(Repository::clone_to(address, folder, self.runner(), stop))
+			smol::block_on(Repository::clone_to(address, folder, Tool::Git, self.runner(), stop))
 		}
 
 		/// a clone of a real repository that is stopped while its files are written, right after `meanwhile`
@@ -127,7 +149,7 @@ mod tests {
 				}
 				meanwhile();
 			};
-			smol::block_on(Repository::clone_to(source, folder, self.runner(), stop))
+			smol::block_on(Repository::clone_to(source, folder, Tool::Git, self.runner(), stop))
 		}
 
 		/// a program that writes down what stands in the folder it runs in and then takes longer than any test
@@ -190,6 +212,61 @@ mod tests {
 		}
 		let hash = sandbox.text(&long.with_extension("clone"), &["rev-parse", "HEAD"]);
 		assert_eq!(hash.len(), 64);
+	}
+
+	#[test]
+	fn clone_to_test_clone_with_jj_holds_the_same_and_has_both() {
+		let sandbox = Sandbox::new();
+		sandbox.with_remote("source");
+		let remote = sandbox.root().join("source.git");
+		for name in ["plain", "with space ", "new/folders/above"] {
+			let folder = sandbox.root().join("clones").join(name);
+			assert_eq!(sandbox.clone_with_jj(&remote, &folder, future::pending()), Ok(()), "{name:?}");
+			assert_eq!(fs::read(folder.join("file")).expect("there"), b"1\n");
+			assert_eq!(OsStr::new(&sandbox.text(&folder, &["config", "remote.origin.url"])), remote, "{name:?}");
+			let references = sandbox.jj_references(&folder);
+			let main = references.branches.iter().find(|bookmark| bookmark.name == "main").expect("a bookmark");
+			assert!(main.follows.is_some(), "{name:?}");
+			assert_eq!(Sandbox::names_in(folder.parent().expect("a folder")).len(), 1, "{name:?}: nothing beside it");
+			fs::remove_dir_all(folder).expect("removed");
+		}
+	}
+
+	#[test]
+	fn clone_to_test_clone_with_jj_that_fails_or_is_stopped_leaves_nothing_and_the_next_one_works() {
+		let sandbox = Sandbox::new();
+		let places = sandbox.root().join("places");
+		fs::create_dir(&places).expect("a new folder");
+		let folder = places.join("clone");
+		let secret = "https://me:hunter2@127.0.0.1:9/x.git";
+		let failed = sandbox.clone_with_jj(secret, &folder, future::pending());
+		let Err(Failure::Refused(outcome)) = &failed else { panic!("{failed:?}") };
+		assert!(!outcome.errors.is_empty());
+		assert!(!failed.expect_err("refused").to_string().contains("hunter2"));
+		assert!(!sandbox.log_shows(b"hunter2"));
+		assert_eq!(Sandbox::names_in(&places), Vec::<OsString>::new());
+
+		// the git that jj starts hangs, and has a helper of its own
+		let slow = sandbox.slow_program();
+		sandbox.my_settings("[protocol \"ext\"]\n\tallow = always\n");
+		let beat = sandbox.root().join("beat");
+		let stop = async {
+			while !beat.exists() {
+				Timer::after(Duration::from_millis(10)).await;
+			}
+		};
+		let began = Instant::now();
+		let stopped = sandbox.clone_with_jj(format!("ext::{}", slow.display()), &folder, stop);
+		assert_eq!(stopped, Err(Failure::Stopped));
+		assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+		assert_eq!(Sandbox::names_in(&places), Vec::<OsString>::new());
+
+		fs::create_dir(&folder).expect("a new folder");
+		fs::write(folder.join("mine"), "mine\n").expect("written");
+		let (source, _) = sandbox.with_remote("source");
+		assert_eq!(sandbox.clone_with_jj(&source, &folder, future::pending()), Err(Failure::FolderTaken));
+		assert_eq!(Sandbox::names_in(&folder), ["mine"]);
+		assert_eq!(sandbox.clone_with_jj(&source, &places.join("other"), future::pending()), Ok(()));
 	}
 
 	#[test]

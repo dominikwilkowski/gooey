@@ -11,8 +11,8 @@ use {
 		undo::JournalError,
 		update::UpdateError,
 		vcs::{
-			Change, Commit, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Place, RemoteBranch, Status,
-			Tool, Unreadable,
+			Change, Commit, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, Meaning, NoSwitch, Place,
+			RemoteBranch, Status, Switch, Tool, Unreadable,
 		},
 	},
 	std::{
@@ -59,6 +59,27 @@ impl Samples {
 		let line = words.lines().next().unwrap_or_default();
 		let start = line.chars().take(90).collect::<String>();
 		format!("{}: {start}", Self::name(sample))
+	}
+
+	/// everything that can be different for a repository once it is worked on with a tool
+	pub fn switch(to: Tool) -> Switch {
+		let names = |names: [&str; 2]| names.map(String::from).to_vec();
+		let meanings = samples! {
+			Meaning::Stashes(_) => [Meaning::Stashes(2)],
+			Meaning::Staged { .. } => [Meaning::Staged { files: 3, differing: 1 }],
+			Meaning::Untracked(_) => [Meaning::Untracked(1)],
+			Meaning::Hidden(_) => [Meaning::Hidden(1)],
+			Meaning::Hooks(_) => [Meaning::Hooks(names(["commit-msg", "pre-commit"]))],
+			Meaning::Filters(_) => [Meaning::Filters(vec![String::from("git-crypt")])],
+			Meaning::Worktrees(_) => [Meaning::Worktrees(1)],
+			Meaning::Nameless => [Meaning::Nameless],
+			Meaning::Unnamed(_) => [Meaning::Unnamed(2)],
+			Meaning::Edited(_) => [Meaning::Edited(2)],
+			Meaning::Merge => [Meaning::Merge],
+			Meaning::NoBranch => [Meaning::NoBranch],
+			Meaning::Unreadable => [Meaning::Unreadable],
+		};
+		Switch { folder: Self::path("/Users/somebody/project"), to, meanings }
 	}
 
 	pub fn path(name: &str) -> PathBuf {
@@ -158,6 +179,14 @@ impl Samples {
 			Failure::MovedSince => [Failure::MovedSince],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
+			Failure::NoSwitch(_) => [
+				NoSwitch::Changing,
+				NoSwitch::Concluding,
+				NoSwitch::Lfs,
+				NoSwitch::Sparse,
+				NoSwitch::KeptElsewhere,
+			]
+			.map(Failure::from),
 			Failure::OnlyAsAWhole => [Failure::OnlyAsAWhole],
 			Failure::Inseparable => [Failure::Inseparable],
 			Failure::UndoStale(_) => [Failure::UndoStale(String::from("Commit"))],

@@ -528,10 +528,14 @@ impl Parts {
 			"Something is so right now, and you may want to do something about it. It never blocks anything.",
 			[DebugWindow::button("Show Why", |_, cx| DebugWindow::say("Clicked Show Why", cx))],
 		);
+		let asks = Bar::question(
+			"Something is fine as it is, and you're asked about it.",
+			[DebugWindow::button("Dismiss", |_, cx| DebugWindow::say("Clicked Dismiss", cx))],
+		);
 		let left_out = WorkingCopy::left_out_row("large.bin", "What jj says about it", 0, cx);
 		div()
 			.child(DebugWindow::section("A Card", "", cx).child(h_flex().child(card)))
-			.child(DebugWindow::section("A Bar", "On top of a view.", cx).child(bar))
+			.child(DebugWindow::section("A Bar", "On top of a view.", cx).child(bar).child(asks))
 			.child(DebugWindow::section("A File That jj Left Out", "Point at it for why.", cx).child(left_out))
 			.child(
 				DebugWindow::section("Things to Copy", "They really copy.", cx)

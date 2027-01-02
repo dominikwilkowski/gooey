@@ -1,9 +1,9 @@
 use {
 	crate::{
 		repository::{CreateError, Folder},
-		settings::{Settings, SettingsFile},
-		ui::{Gooey, folder_field::FolderField, off::Off},
-		vcs::Failure,
+		settings::{Settings, SettingsFile, Ticks},
+		ui::{Gooey, folder_field::FolderField, off::Off, switching::Switching},
+		vcs::{Failure, Tool},
 	},
 	gpui::{
 		App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -16,6 +16,7 @@ use {
 		dialog::DialogFooter,
 		h_flex,
 		input::{Input, InputEvent, InputState},
+		radio::{Radio, RadioGroup},
 		v_flex,
 	},
 	std::{
@@ -97,6 +98,7 @@ pub struct Asked {
 	pub parent: Folder,
 	/// the folder that it goes into is the default from now on
 	pub becomes_default: bool,
+	pub tool: Tool,
 }
 
 /// asks where a new repository goes: its folder starts with the default one, and its name is written behind it
@@ -112,6 +114,8 @@ pub struct Sheet {
 	/// whether all that it found is that no name was written yet, which is no mistake
 	is_unwritten: bool,
 	becomes_default: bool,
+	/// whether there is a jj to choose, without which nothing speaks of it
+	has_jj: bool,
 	/// there while the disk is asked about what the sheet names now
 	looking: Option<Task<()>>,
 	_subscriptions: [Subscription; 2],
@@ -129,29 +133,31 @@ impl Sheet {
 	pub fn clone_from(
 		address: &str,
 		default_folder: Option<Folder>,
+		has_jj: bool,
 		window: &mut Window,
 		cx: &mut App,
 		yes: impl Fn(Asked, &mut Window, &mut App) + 'static,
 	) {
 		let address = Self::field(address, "https://github.com/owner/name.git", window, cx);
-		Self::ask(Way::Clone { address }, default_folder, window, cx, yes);
+		Self::ask(Way::Clone { address }, default_folder, has_jj, window, cx, yes);
 	}
 
 	pub fn create(
 		default_folder: Option<Folder>,
+		has_jj: bool,
 		window: &mut Window,
 		cx: &mut App,
 		yes: impl Fn(Asked, &mut Window, &mut App) + 'static,
 	) {
 		let branch = Self::field("", "As in your Git settings", window, cx);
-		Self::ask(Way::Create { branch }, default_folder, window, cx, yes);
+		Self::ask(Way::Create { branch }, default_folder, has_jj, window, cx, yes);
 	}
 
 	fn field(holds: &str, placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
 		cx.new(|cx| InputState::new(window, cx).default_value(String::from(holds)).placeholder(placeholder))
 	}
 
-	fn new(way: Way, default_folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+	fn new(way: Way, default_folder: Option<Folder>, has_jj: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
 		let name = Self::field("", "", window, cx);
 		let (Way::Clone { address: own } | Way::Create { branch: own }) = &way;
 		let mut sheet = Self {
@@ -176,9 +182,15 @@ impl Sheet {
 			default_folder,
 			found: None,
 			is_unwritten: false,
+			has_jj,
 			looking: None,
 		};
 		cx.observe_global::<SettingsFile>(Self::take_default).detach();
+		if has_jj {
+			let before = Gooey::colored(cx);
+			cx.on_release(move |_, cx| Gooey::color_sheet(None, before, cx)).detach();
+			Gooey::color_sheet(Some(sheet.tool(cx)), before, cx);
+		}
 		sheet.follow_the_address(window, cx);
 		if let Some(folder) = sheet.default_folder.clone() {
 			sheet.put_into(folder, cx);
@@ -291,33 +303,45 @@ impl Sheet {
 		let is_free = self.looking.is_none() && self.found == Some(Ok(()));
 		let parent = self.folder.clone().filter(|_| is_free)?;
 		let name = written(&self.name)?;
+		let tool = self.tool(cx);
 		Some(Asked {
 			source: match &self.way {
 				Way::Clone { address } => Source::Address(written(address)?),
-				Way::Create { branch } => Source::Nothing { branch: written(branch).map(OsString::from) },
+				Way::Create { branch } => Source::Nothing {
+					// jj knows no branch that has no commit yet
+					branch: written(branch).filter(|_| tool == Tool::Git).map(OsString::from),
+				},
 			},
 			name,
+			tool,
 			becomes_default: self.becomes_default && self.default_folder.as_ref() != Some(&parent),
 			parent,
 		})
 	}
 
+	/// what it will be worked on with, which is what i chose the last time until i choose again
+	fn tool(&self, cx: &App) -> Tool {
+		match self.has_jj && cx.try_global::<Ticks>().is_some_and(|ticks| ticks.uses_jj) {
+			true => Tool::Jj,
+			false => Tool::Git,
+		}
+	}
+
 	fn ask(
 		way: Way,
 		default_folder: Option<Folder>,
+		has_jj: bool,
 		window: &mut Window,
 		cx: &mut App,
 		yes: impl Fn(Asked, &mut Window, &mut App) + 'static,
 	) {
 		let (title, text, confirm) = match &way {
-			Way::Clone { .. } => (
-				"Clone Git Repository",
-				"Clones into a new folder. Its name comes from the URL, change it if you like.",
-				"Clone",
-			),
+			Way::Clone { .. } => {
+				("Clone Repository", "Clones into a new folder. Its name comes from the URL, change it if you like.", "Clone")
+			}
 			Way::Create { .. } => ("Create New Repository", "Makes an empty repository in a new folder.", "Create"),
 		};
-		let sheet = cx.new(|cx| Self::new(way, default_folder, window, cx));
+		let sheet = cx.new(|cx| Self::new(way, default_folder, has_jj, window, cx));
 		// the button depends on what the fields hold
 		window.observe(&sheet, cx, |_, window, _| window.refresh()).detach();
 		let first = match &sheet.read(cx).way {
@@ -364,6 +388,27 @@ impl Sheet {
 
 	pub fn field_row(label: &'static str, field: &Entity<InputState>) -> Div {
 		Self::row(label, Input::new(field).aria_label(label))
+	}
+
+	fn tool_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+		let tool = self.tool(cx);
+		let tools = RadioGroup::horizontal("tools")
+			.children([Tool::Git, Tool::Jj].map(|tool| {
+				let name = Switching::name(tool);
+				Radio::new(name).debug_selector(|| format!("use {name}")).label(name)
+			}))
+			.selected_index(Some(usize::from(tool == Tool::Jj)))
+			.on_click(cx.listener(|this, place: &usize, _, cx| {
+				cx.default_global::<Ticks>().uses_jj = *place == 1;
+				let tool = this.tool(cx);
+				Gooey::color_sheet(Some(tool), tool, cx);
+				cx.notify();
+			}));
+		let others = (tool == Tool::Jj).then(|| {
+			let quiet = div().text_xs().text_color(cx.theme().muted_foreground);
+			quiet.child("Others can keep using Git. To them, nothing looks different.")
+		});
+		Self::row("Use:", v_flex().gap_1().child(tools).children(others)).items_start()
 	}
 
 	/// where the new repository goes: the folder, which is chosen, and behind it the name, which is written
@@ -425,9 +470,10 @@ impl Render for Sheet {
 			Way::Create { .. } => ("Create In:", rows),
 		};
 		let rows = rows.child(Self::row(place, self.place_row(window, cx))).child(below_the_folder);
+		let rows = rows.children(self.has_jj.then(|| self.tool_row(cx)));
 		match &self.way {
-			Way::Clone { .. } => rows,
-			Way::Create { branch } => rows.child(Self::field_row("Initial Branch:", branch)),
+			Way::Create { branch } if self.tool(cx) == Tool::Git => rows.child(Self::field_row("Initial Branch:", branch)),
+			_ => rows,
 		}
 	}
 }
@@ -439,8 +485,9 @@ mod tests {
 		crate::{
 			repository::{CreateError, Folder, Unusable},
 			sandbox::Sandbox,
-			settings::{Settings, SettingsFile},
-			vcs::Failure,
+			settings::{Settings, SettingsFile, Ticks},
+			ui::Gooey,
+			vcs::{Failure, Tool},
 		},
 		gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, point, px},
 		gpui_component::{Root, input::InputState},
@@ -500,7 +547,7 @@ mod tests {
 					None => Way::Create { branch: own },
 				};
 				let folder = Some(Folder::of(default_folder));
-				let sheet = shown.insert(cx.new(|cx| Self::new(way, folder, window, cx)));
+				let sheet = shown.insert(cx.new(|cx| Self::new(way, folder, true, window, cx)));
 				Root::new(sheet.clone(), window, cx)
 			});
 			cx.run_until_parked();
@@ -546,6 +593,7 @@ mod tests {
 			name: String::from(name),
 			parent: Folder::of(&parent),
 			becomes_default: false,
+			tool: Tool::Git,
 		};
 		assert_eq!(Sheet::settled(&sheet, cx), Some(asked("foo")));
 		assert_eq!(Sheet::name(&sheet, " bar ", cx), Some(asked("bar")));
@@ -625,6 +673,35 @@ mod tests {
 		let asked = Sheet::name(&sheet, "bar", cx).expect("a free name");
 		assert_eq!(asked.source, Source::Nothing { branch: None });
 		assert_eq!(asked.name, "bar");
+	}
+
+	#[gpui::test]
+	fn tool_row_test_choice_stays_for_the_next_sheet_and_jj_is_asked_for_no_branch(cx: &mut TestAppContext) {
+		let sandbox = Sandbox::new();
+		let (sheet, cx) = Sheet::shown(None, sandbox.root(), cx);
+		let asked = Sheet::name(&sheet, "foo", cx).expect("a free name");
+		assert_eq!(asked.tool, Tool::Git);
+		sheet.update_in(cx, |sheet, window, cx| {
+			let Way::Create { branch } = &sheet.way else {
+				panic!("no new one");
+			};
+			branch.update(cx, |branch, cx| branch.set_value("trunk", window, cx));
+		});
+		let asked = Sheet::settled(&sheet, cx).expect("a free name");
+		assert_eq!(asked.source, Source::Nothing { branch: Some("trunk".into()) });
+		let jj = cx.debug_bounds("use Jujutsu").expect("drawn").center();
+		cx.simulate_click(jj, Modifiers::none());
+		let asked = Sheet::settled(&sheet, cx).expect("a free name");
+		assert_eq!((asked.tool, asked.source), (Tool::Jj, Source::Nothing { branch: None }));
+		assert!(cx.update(|_, cx| cx.global::<Ticks>().uses_jj && Gooey::colored(cx) == Tool::Jj));
+		// a jj that was chosen the last time and is gone by now is not asked for
+		sheet.update(cx, |sheet, cx| {
+			sheet.has_jj = false;
+			cx.notify();
+		});
+		cx.run_until_parked();
+		assert_eq!(Sheet::settled(&sheet, cx).expect("a free name").tool, Tool::Git);
+		assert!(cx.debug_bounds("use Jujutsu").is_none());
 	}
 
 	#[gpui::test]
@@ -716,7 +793,7 @@ mod tests {
 		};
 		let sheet = cx.update(|window, cx| {
 			let branch = Sheet::field("", "", window, cx);
-			cx.new(|cx| Sheet::new(Way::Create { branch }, None, window, cx))
+			cx.new(|cx| Sheet::new(Way::Create { branch }, None, true, window, cx))
 		});
 		let shown =
 			|cx: &mut VisualTestContext| sheet.read_with(cx, |sheet, _| (sheet.folder.clone(), sheet.becomes_default));

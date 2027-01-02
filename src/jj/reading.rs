@@ -388,23 +388,8 @@ impl Repository {
 		let rules = rules.split(|byte| *byte == 0).filter(|name| !name.is_empty());
 		// the one at the top can be new, and jj doesn't know it then
 		let rules = rules.chain([&b".gitattributes"[..]]).map(|name| self.folder().join(OsStr::from_bytes(name)));
-		for rules in rules.collect::<BTreeSet<_>>() {
-			// git follows no link here
-			if !fs::symlink_metadata(&rules).await.is_ok_and(|rules| rules.is_file()) {
-				continue;
-			}
-			let rules = match fs::read(&rules).await {
-				Ok(rules) => rules,
-				Err(error) if error.kind() == ErrorKind::NotFound => continue,
-				Err(error) => return Err(Failure::FileUnreadable(error.kind())),
-			};
-			let mut rules = rules.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
-			let names_it = |rule: &[u8]| rule.split(u8::is_ascii_whitespace).any(|word| word == b"filter=lfs");
-			if rules.any(|rule| !rule.starts_with(b"#") && names_it(rule)) {
-				return Ok(true);
-			}
-		}
-		Ok(false)
+		let filters = Self::filters_in(rules.collect()).await?;
+		Ok(filters.iter().any(|filter| filter == "lfs"))
 	}
 
 	/// what git has begun here and not ended
