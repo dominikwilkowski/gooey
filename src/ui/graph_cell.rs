@@ -58,6 +58,7 @@ impl GraphCell {
 	const SIGN: f32 = 10.;
 	/// for a line that leads over commits that are not in the list, as jj calls them
 	const ELIDED: &str = "Elided revisions";
+	const UNPUSHED: &str = "Not pushed yet";
 
 	/// for a line without a name: git knows one for each that wasn't merged under a message without it, and jj needs
 	/// none
@@ -117,6 +118,8 @@ impl GraphCell {
 			let words = match (name, stroke) {
 				(Some(name), Stroke::Dashed) => format!("{}\n{}", name.called(tool), Self::ELIDED),
 				(None, Stroke::Dashed) => String::from(Self::ELIDED),
+				(Some(name), Stroke::Unpushed) => format!("{}\n{}", name.called(tool), Self::UNPUSHED),
+				(None, Stroke::Unpushed) => format!("{}\n{}", Self::nameless(tool), Self::UNPUSHED),
 				(Some(name), _) => name.called(tool),
 				(None, _) => String::from(Self::nameless(tool)),
 			};
@@ -146,7 +149,7 @@ impl GraphCell {
 		let halves = [true, false].map(|is_upper| Self::half(named, tool, is_upper).swap_remove(lane));
 		let names = halves.iter().map(|words| {
 			// what a line leads over or where it comes from is no name of the commit that it is at
-			let words = words.lines().filter(|line| *line != Self::ELIDED);
+			let words = words.lines().filter(|line| ![Self::ELIDED, Self::UNPUSHED].contains(line));
 			words.collect::<Vec<_>>().join("\n")
 		});
 		names.into_iter().find(|words| !words.is_empty())
@@ -243,7 +246,7 @@ impl GraphCell {
 	fn line([from, bend, to]: [Point<Pixels>; 3], width: Pixels, color: Hsla, stroke: Stroke, window: &mut Window) {
 		let (mut line, paint) = match stroke {
 			Stroke::Whole => (PathBuilder::stroke(width), color.into()),
-			Stroke::Dashed => (PathBuilder::stroke(width).dash_array(&[px(3.), px(3.)]), color.into()),
+			Stroke::Dashed | Stroke::Unpushed => (PathBuilder::stroke(width).dash_array(&[px(3.), px(3.)]), color.into()),
 			Stroke::Fading => {
 				let gone = linear_color_stop(color.opacity(0.), 1.);
 				(PathBuilder::stroke(width), linear_gradient(180., linear_color_stop(color, 0.3), gone))

@@ -1,6 +1,11 @@
 use {
-	super::{Branch, Commit, Graph, GraphRow, Head, References, Segment, Stroke, Tool},
-	std::{cmp::Reverse, collections::HashMap, ffi::OsStr, sync::Arc},
+	super::{Branch, Commit, Edge, Graph, GraphRow, Head, References, Segment, Stroke, Tool},
+	std::{
+		cmp::Reverse,
+		collections::{HashMap, HashSet},
+		ffi::OsStr,
+		sync::Arc,
+	},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,6 +149,8 @@ pub struct NamedGraph {
 	/// whose line is in each lane below the last row
 	lanes: Vec<Option<Arc<BranchLine>>>,
 	known: Arc<Known>,
+	/// the hashes of the commits that no remote has
+	unpushed: Arc<HashSet<String>>,
 }
 
 impl NamedGraph {
@@ -151,8 +158,21 @@ impl NamedGraph {
 		Self { known: Arc::new(Known::of(references, head)), ..Self::default() }
 	}
 
+	pub fn set_unpushed(&mut self, unpushed: HashSet<String>) {
+		self.unpushed = Arc::new(unpushed);
+	}
+
 	pub fn row(&mut self, commit: &Commit) -> NamedRow {
-		let row = self.graph.row(commit);
+		let row = match self.unpushed.contains(&commit.hash) {
+			true => {
+				let edges = commit.edges.iter().cloned().map(|edge| match edge {
+					Edge::Direct(parent) => Edge::Unpushed(parent),
+					edge => edge,
+				});
+				self.graph.row(&Commit { edges: edges.collect(), ..commit.clone() })
+			}
+			false => self.graph.row(commit),
+		};
 		let subject = commit.subject.to_string_lossy();
 		let merged = Self::merged_names(&subject);
 		// a message that names more or fewer branches than were merged can't say which one is which
@@ -224,7 +244,7 @@ impl NamedGraph {
 mod tests {
 	use {
 		super::NamedGraph,
-		crate::vcs::{Branch, Commit, Edge, Head, References, RemoteBranch, Segment, Tag, Tool, Upstream},
+		crate::vcs::{Branch, Commit, Edge, Head, References, RemoteBranch, Segment, Stroke, Tag, Tool, Upstream},
 		std::ffi::OsString,
 	};
 
@@ -278,6 +298,27 @@ mod tests {
 			}
 			references
 		}
+	}
+
+	#[test]
+	fn row_test_line_is_unpushed_from_each_commit_that_no_remote_has_down_to_its_parents_and_no_further() {
+		let mut graph = NamedGraph::default();
+		graph.set_unpushed(["m", "b"].map(String::from).into());
+		let commits = [("m", vec!["b", "s"]), ("b", vec!["a"]), ("s", vec!["a"]), ("a", vec!["r"]), ("r", vec![])];
+		let strokes = commits.map(|(hash, parents)| {
+			let edges = parents.into_iter().map(|parent| Edge::Direct(String::from(parent))).collect();
+			graph.row(&Commit { hash: String::from(hash), edges, ..Commit::default() }).row.strokes
+		});
+		let (pushed, unpushed) = (Stroke::Whole, Stroke::Unpushed);
+		let expected = [
+			vec![unpushed, unpushed],
+			vec![unpushed, unpushed, unpushed],
+			// what was merged is on a remote already, and only the merge is not
+			vec![unpushed, unpushed, pushed],
+			vec![unpushed, pushed, pushed],
+			vec![pushed],
+		];
+		assert_eq!(strokes, expected);
 	}
 
 	#[test]

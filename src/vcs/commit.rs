@@ -39,6 +39,8 @@ impl Search {
 pub enum Edge {
 	/// to a parent that is in the list
 	Direct(String),
+	/// the same from a commit that no remote has
+	Unpushed(String),
 	/// over commits that the list leaves out, to the next one that is in it
 	Indirect(String),
 	/// to commits that the list leaves out, with nothing in it that no other line leads to
@@ -49,7 +51,7 @@ impl Edge {
 	/// the commit of the list that the line ends at
 	pub fn target(&self) -> Option<&str> {
 		match self {
-			Self::Direct(hash) | Self::Indirect(hash) => Some(hash),
+			Self::Direct(hash) | Self::Unpushed(hash) | Self::Indirect(hash) => Some(hash),
 			Self::Missing => None,
 		}
 	}

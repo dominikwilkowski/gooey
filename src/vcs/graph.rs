@@ -15,6 +15,8 @@ pub enum Segment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stroke {
 	Whole,
+	/// it comes from a commit that no remote has
+	Unpushed,
 	/// it leads over commits that the list leaves out
 	Dashed,
 	/// it leads out of the list and ends in this row
@@ -25,6 +27,7 @@ impl From<&Edge> for Stroke {
 	fn from(edge: &Edge) -> Self {
 		match edge {
 			Edge::Direct(_) => Self::Whole,
+			Edge::Unpushed(_) => Self::Unpushed,
 			Edge::Indirect(_) => Self::Dashed,
 			Edge::Missing => Self::Fading,
 		}

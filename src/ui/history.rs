@@ -813,6 +813,9 @@ impl History {
 		let mut lanes = self.lanes.clone();
 		// asked once for a list, and only where the counts say that there is something to find
 		let has_waiting = self.seen.as_ref().is_some_and(Seen::has_waiting);
+		// without a branch of a remote nothing was ever pushed, and there is nothing to tell apart
+		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
+		let has_remote = references.is_some_and(|references| !references.remote_branches.is_empty());
 		// a part that is still on its way belongs to a list that was given up, and goes with it
 		self.reading = Some(cx.spawn(async move |this, cx| {
 			let read = async move {
@@ -824,8 +827,16 @@ impl History {
 						_ => None,
 					}
 				};
+				let unpushed = async {
+					let git = repository.git().filter(|_| skip == 0 && has_remote)?;
+					// whatever fails here only leaves the lines whole
+					git.unpushed().await.ok()
+				};
 				let part = scope.nearest_part(&repository, skip, size, is_similar);
-				let (part, waiting) = future::zip(part, waiting).await;
+				let ((part, waiting), unpushed) = future::zip(future::zip(part, waiting), unpushed).await;
+				if let Some(unpushed) = unpushed {
+					lanes.set_unpushed(unpushed);
+				}
 				let (commits, is_similar) = part?;
 				// the lines of the graph are worked out here too, away from where the window is drawn
 				let listed =

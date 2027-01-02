@@ -458,6 +458,9 @@ impl Render for Drawings {
 		let references = References { branches: vec![main], ..References::default() };
 		let tool = DebugWindow::tool(cx);
 		let mut graph = NamedGraph::of(Some(&references), None);
+		if tool == Tool::Git {
+			graph.set_unpushed(["a", "b"].map(String::from).into());
+		}
 		let graph = commits.map(|(hash, parents, subject)| {
 			let commit = Commit {
 				hash: String::from(hash),
@@ -480,7 +483,9 @@ impl Render for Drawings {
 			h_flex().h(px(28.)).gap_2().child(cell).child(format!("Commit {hash}"))
 		});
 		let about = match tool {
-			Tool::Git => "Hold the pointer over a line for the name of its branch.",
+			Tool::Git => {
+				"Hold the pointer over a line for the name of its branch. It's dashed where a commit isn't pushed yet."
+			}
 			Tool::Jj => {
 				"Hold the pointer over a line for the name of its bookmark. The list leaves commits out where a line is \
 				 dashed or ends."

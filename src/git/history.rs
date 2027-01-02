@@ -419,6 +419,15 @@ impl Repository {
 		waiting.ok_or(Failure::Unreadable(Unreadable::History))
 	}
 
+	/// the hashes of the commits that my branches or what is checked out hold, and no branch of a remote
+	pub async fn unpushed(&self) -> Result<HashSet<String>, Failure> {
+		let list = Invocation::git(Effect::Reads, &self.folder, &["rev-list", "--stdin"]);
+		let list = list.input(b"HEAD\n--branches\n--not\n--remotes\n".to_vec());
+		let listed = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
+		let lines = listed.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+		lines.map(Field::hash).collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::History))
+	}
+
 	/// the commits that only this branch holds, named in full as in `refs/heads/topic`
 	/// they are what nothing shows anymore once the branch is deleted
 	pub async fn only_on(&self, branch: &[u8]) -> Result<Vec<Commit>, Failure> {
@@ -498,6 +507,26 @@ mod tests {
 				.option("--message", message);
 			assert!(self.run(commit).succeeded());
 		}
+	}
+
+	#[test]
+	fn unpushed_test_commits_of_every_branch_of_mine_until_a_remote_has_them() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.with_remote("unpushed");
+		let unpushed = || smol::block_on(sandbox.open(&folder).unpushed()).expect("the list is readable");
+		assert_eq!(unpushed(), HashSet::new());
+		let commit = |file: &str| {
+			sandbox.commit(&folder, file, "1\n");
+			sandbox.text(&folder, &["rev-parse", "HEAD"])
+		};
+		// a branch that follows nothing counts too, and so does a commit on no branch at all
+		sandbox.git(&folder, &["checkout", "--quiet", "-b", "side"]);
+		let side = commit("side");
+		sandbox.git(&folder, &["checkout", "--quiet", "--detach", "main"]);
+		let detached = commit("detached");
+		assert_eq!(unpushed(), HashSet::from([side.clone(), detached.clone()]));
+		sandbox.git(&folder, &["push", "--quiet", "origin", "side"]);
+		assert_eq!(unpushed(), HashSet::from([detached]));
 	}
 
 	#[test]
