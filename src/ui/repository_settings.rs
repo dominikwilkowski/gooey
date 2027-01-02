@@ -14,6 +14,7 @@ use {
 			Action, Allowed, Committer, Login, LoginKey, NamedProgram, Origin, Remote, Repository, Setting, Setup,
 			SigningKey, SignsWith,
 		},
+		jj,
 		vcs::{Failure, Tool},
 	},
 	gpui::{
@@ -21,6 +22,7 @@ use {
 		Styled, Subscription, Task, WeakEntity, Window, div,
 	},
 	gpui_component::{ActiveTheme, Size, StyledExt, button::Button, scroll::ScrollableElement, v_flex},
+	smol::future,
 	std::{path::PathBuf, sync::Arc},
 };
 
@@ -31,6 +33,8 @@ pub struct RepositorySettings {
 	keys: SigningKeys,
 	/// what the settings of a repository of jj show in the place of who commits there
 	remotes: Loaded<Vec<Remote>>,
+	/// who commits there, by the settings of jj
+	committer: Loaded<jj::Committer>,
 	reading: Option<Task<()>>,
 	/// keys can be made in a terminal, and nothing looks for them before these settings are shown for the first time
 	returning: Option<Subscription>,
@@ -45,19 +49,34 @@ impl RepositorySettings {
 
 	pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
 		cx.observe(&session, |_, _, cx| cx.notify()).detach();
-		Self { session, keys: SigningKeys::default(), remotes: Loaded::Loading, reading: None, returning: None }
+		Self {
+			session,
+			keys: SigningKeys::default(),
+			remotes: Loaded::Loading,
+			committer: Loaded::Loading,
+			reading: None,
+			returning: None,
+		}
 	}
 
 	fn read(&mut self, cx: &mut Context<Self>) {
 		let repository = &self.session.read(cx).repository;
 		let Some(signing) = repository.git().map(Repository::signing) else {
 			let repository = repository.clone();
-			let remotes = cx.background_spawn(async move { repository.remotes().await });
+			let read = cx.background_spawn(async move {
+				let committer = async {
+					match repository.jj() {
+						Some(repository) => repository.committer().await,
+						None => Err(Failure::OnlyIn(Tool::Jj)),
+					}
+				};
+				future::zip(repository.remotes(), committer).await
+			});
 			self.reading = Some(cx.spawn(async move |this, cx| {
-				let remotes = remotes.await.into();
+				let (remotes, committer) = read.await;
 				this
 					.update(cx, |this, cx| {
-						this.remotes = remotes;
+						(this.remotes, this.committer) = (remotes.into(), committer.into());
 						cx.notify();
 					})
 					.ok();
@@ -273,6 +292,25 @@ impl RepositorySettings {
 		Some(v_flex().gap_4().child(div().font_semibold().child("Git or Jujutsu")).child(Preferences::row("Uses:", uses)))
 	}
 
+	/// one setting with where it is from below it
+	fn shown(label: &'static str, value: String, origin: String, cx: &App) -> impl IntoElement + use<> {
+		let origin = div().text_xs().text_color(cx.theme().muted_foreground).child(origin);
+		Preferences::row(label, v_flex().child(Preferences::lines(value)).child(origin))
+	}
+
+	fn rows_of_jj(committer: &jj::Committer) -> [(&'static str, String, &'static str); 3] {
+		let row = |label: &'static str, setting: &Option<jj::Configured>| {
+			let value = setting.as_ref().map_or_else(|| String::from("Not set"), |setting| setting.value.clone());
+			(label, value, jj::Configured::origin(setting.as_ref()))
+		};
+		let (signing, decides) = committer.signing();
+		[
+			row("Name:", &committer.name),
+			row("Email:", &committer.email),
+			("Signing:", signing, jj::Configured::origin(decides)),
+		]
+	}
+
 	/// what the settings of a repository of jj have for now, where nothing can be changed yet
 	fn of_jj(&self, cx: &Context<Self>) -> Div {
 		let theme = cx.theme();
@@ -291,9 +329,18 @@ impl RepositorySettings {
 				remotes.collect()
 			}
 		};
+		let rows = self.committer.ready().map(Self::rows_of_jj).into_iter().flatten();
+		let rows = rows.map(|(label, value, origin)| Self::shown(label, value, String::from(origin), cx));
+		let failure = self.committer.failure().map(|error| {
+			let failure = div().text_color(theme.danger).child(error.to_string());
+			Preferences::row("", Preferences::lines(failure))
+		});
 		v_flex()
 			.p_6()
 			.gap_4()
+			.child(div().font_semibold().child("Who commits here"))
+			.children(failure)
+			.children(rows)
 			.child(Preferences::row("Remotes:", Preferences::lines(v_flex().gap_2().children(remotes))))
 			.children(self.programs(cx))
 			.children(self.tool(cx))
@@ -334,11 +381,8 @@ impl Render for RepositorySettings {
 		let theme = cx.theme();
 		let committer = &self.session.read(cx).committer;
 		let rows = committer.ready().map(Self::rows);
-		let rows = rows.into_iter().flatten().map(|(label, value, origin)| {
-			let origin = div().text_xs().text_color(theme.muted_foreground).child(Self::origin(origin));
-			let value = v_flex().child(Preferences::lines(value)).child(origin);
-			Preferences::row(label, value)
-		});
+		let rows = rows.into_iter().flatten();
+		let rows = rows.map(|(label, value, origin)| Self::shown(label, value, Self::origin(origin), cx));
 		let keys = committer.ready().map(|committer| {
 			let explained = div().text_xs().text_color(theme.muted_foreground).child(
 				"Default uses the key you chose for the host in the Hosts tab of Preferences. If there's none, your global Git settings and ~/.ssh/config decide. If you choose a key here, SSH won't try any other key of yours for this repository, except one that your own lines in ~/.ssh/config name for the host.",

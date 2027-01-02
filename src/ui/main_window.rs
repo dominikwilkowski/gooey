@@ -6818,6 +6818,19 @@ mod tests {
 		shown.place("close evolution");
 	}
 
+	#[test]
+	fn settings_test_jj_says_who_commits_and_where_that_is_set() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.cx.simulate_keystrokes("cmd-3");
+		let name = shown.place("label Name:");
+		for below in ["label Email:", "label Signing:", "label Remotes:", "label Uses:"] {
+			assert!(shown.place(below).y > name.y, "{below}");
+		}
+	}
+
 	impl Shown<'_> {
 		/// asks for a folder that may not open
 		fn ask_for(&mut self, folder: &Path) {

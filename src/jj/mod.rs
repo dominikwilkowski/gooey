@@ -2,6 +2,7 @@ mod action;
 mod beginning;
 mod blame;
 mod browsing;
+mod committer;
 mod details;
 mod dropping;
 mod evolution;
@@ -38,6 +39,7 @@ use {
 };
 pub use {
 	action::{Action, Moved, Target},
+	committer::{Committer, Configured},
 	dropping::{Dropped, Landing, Place, Way},
 	evolution::Evolved,
 	files::Restored,
