@@ -186,12 +186,19 @@ impl Carried {
 		}
 	}
 
-	/// what a drop onto `onto` does, by what jj said, and nothing until it did
+	/// what a drop onto `onto` does, by what jj said, and until it did only what the keys stand for
 	fn words(&self, dropped: &Dropped, onto: &str, forces: bool, landing: Option<&Result<Landing, Failure>>) -> Words {
 		let name = &self.spot.name;
 		let not = |reason: String| Words { title: name.clone(), hint: Some(reason), fits: false };
 		let along = match landing {
-			None => return Words { title: name.clone(), hint: None, fits: false },
+			None => {
+				let title = match dropped.way {
+					Way::Rebase => format!("Rebase {name} onto {onto}"),
+					Way::Merge => format!("Merge {name} and {onto}"),
+					Way::Move => format!("Move {name} to {onto}"),
+				};
+				return Words { title, hint: Some(String::from("Asking jj\u{2026}")), fits: false };
+			}
 			Some(Err(failure)) => return not(failure.to_string()),
 			// a bookmark that stands right at the change
 			Some(Ok(Landing::OnTop)) if dropped.held.commit == dropped.onto.commit => {
