@@ -12,6 +12,7 @@ mod operations;
 mod parts;
 mod pushing;
 mod reading;
+mod resolving;
 mod revsets;
 mod rewriting;
 
@@ -40,6 +41,7 @@ pub use {
 	parts::{Part, Parts},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
+	resolving::{Above, Choices, Conflicts, InConflict, Label, Opened, Resolution, Solved},
 	revsets::{Revset, Revsets},
 	rewriting::{Rewriting, Seen},
 };

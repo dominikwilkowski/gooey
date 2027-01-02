@@ -2,6 +2,7 @@ use {
 	super::{
 		evolution_view::EvolutionView,
 		push_view::{Closed, PushView, PushWanted},
+		resolve_view::{ResolveView, ResolveWanted},
 		revset_view::RevsetView,
 		rewrite_view::{RewriteView, Way},
 		session::Session,
@@ -25,6 +26,7 @@ pub enum Topic {
 	/// what of a change goes to a remote, or of my latest one
 	Push(Option<PushWanted>),
 	Rewrite(Way, Target),
+	Resolve(ResolveWanted),
 	/// the versions that a change had
 	Evolution(Target),
 	/// a revset that is changed or else a new one, and the people that it can name
@@ -44,6 +46,7 @@ impl EventEmitter<ScreenWanted> for Session {}
 pub enum Screen {
 	Push(Entity<PushView>),
 	Rewrite(Entity<RewriteView>),
+	Resolve(Entity<ResolveView>),
 	Evolution(Entity<EvolutionView>),
 	Revset(Entity<RevsetView>),
 }
@@ -53,6 +56,7 @@ impl Screen {
 		match topic {
 			Topic::Push(wanted) => Self::Push(cx.new(|cx| PushView::new(session, wanted, window, cx))),
 			Topic::Rewrite(way, change) => Self::Rewrite(cx.new(|cx| RewriteView::new(session, way, change, window, cx))),
+			Topic::Resolve(wanted) => Self::Resolve(cx.new(|cx| ResolveView::new(session, wanted, window, cx))),
 			Topic::Evolution(change) => Self::Evolution(cx.new(|cx| EvolutionView::new(session, change, window, cx))),
 			Topic::Revset { before, people } => {
 				Self::Revset(cx.new(|cx| RevsetView::new(session, before, people, window, cx)))
@@ -64,6 +68,7 @@ impl Screen {
 		match self {
 			Self::Push(view) => view.entity_id(),
 			Self::Rewrite(view) => view.entity_id(),
+			Self::Resolve(view) => view.entity_id(),
 			Self::Evolution(view) => view.entity_id(),
 			Self::Revset(view) => view.entity_id(),
 		}
@@ -73,6 +78,7 @@ impl Screen {
 		match self {
 			Self::Push(view) => view.clone().into_any_element(),
 			Self::Rewrite(view) => view.clone().into_any_element(),
+			Self::Resolve(view) => view.clone().into_any_element(),
 			Self::Evolution(view) => view.clone().into_any_element(),
 			Self::Revset(view) => view.clone().into_any_element(),
 		}
@@ -87,6 +93,7 @@ impl Screen {
 		match self {
 			Self::Push(view) => Self::hear(view, window, cx, closed),
 			Self::Rewrite(view) => Self::hear(view, window, cx, closed),
+			Self::Resolve(view) => Self::hear(view, window, cx, closed),
 			Self::Evolution(view) => Self::hear(view, window, cx, closed),
 			Self::Revset(view) => Self::hear(view, window, cx, closed),
 		}
@@ -106,7 +113,7 @@ impl Screen {
 		match self {
 			Self::Push(view) => view.read(cx).is_sending(),
 			Self::Rewrite(view) => view.read(cx).is_sending(),
-			Self::Evolution(_) => false,
+			Self::Resolve(_) | Self::Evolution(_) => false,
 			Self::Revset(view) => view.read(cx).is_saving(),
 		}
 	}
@@ -131,14 +138,27 @@ impl Screen {
 				view.update(cx, |view, _| view.leave());
 				true
 			}
+			Self::Resolve(view) => view.read(cx).has_picks(cx),
 			Self::Revset(view) => view.read(cx).is_unsaved(cx),
 			Self::Push(_) | Self::Evolution(_) => false,
+		}
+	}
+
+	/// has the keyboard where it is needed, and goes on where i left it if i did
+	pub fn resume(&self, topic: &Topic, window: &mut Window, cx: &mut App) {
+		match (self, topic) {
+			(Self::Rewrite(view), _) => view.update(cx, |view, cx| view.resume(window, cx)),
+			(Self::Resolve(view), Topic::Resolve(wanted)) => {
+				view.update(cx, |view, cx| view.resume(wanted.path.as_ref(), window, cx));
+			}
+			_ => {}
 		}
 	}
 
 	pub fn is_for(&self, topic: &Topic, cx: &App) -> bool {
 		match (self, topic) {
 			(Self::Rewrite(view), Topic::Rewrite(way, change)) => view.read(cx).is_for(*way, change, cx),
+			(Self::Resolve(view), Topic::Resolve(wanted)) => view.read(cx).is_about(&wanted.target),
 			// a second click must not take away what was typed
 			(Self::Revset(view), Topic::Revset { before, .. }) => view.read(cx).before() == before.as_ref(),
 			_ => false,

@@ -16,16 +16,18 @@ use {
 		off::Off,
 		open_menu::{DropdownMenu, OpenMenu},
 		question::Question,
+		resolve_view::ResolveWanted,
 		resolving::Resolving,
 		row_menu::{Outline, RowMenu},
 		row_selection::{SelectableRows, SelectedRows, Spot},
+		screen::{ScreenWanted, Topic},
 		session::{Finished, Loaded, NowWaits, Refreshed, Session},
 		sideways::Sideways,
 		stashes::Stashes,
 	},
 	crate::{
 		git::{Action, NewPattern, PatternFile, Resolved, Side},
-		jj::{self, HeldBack},
+		jj::{self, HeldBack, Target},
 		settings::FileView,
 		vcs::{
 			self, Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status, Tool,
@@ -1390,6 +1392,17 @@ impl WorkingCopy {
 		self.files(cx).any(|file| file.path == path && file.state == of_the_parent)
 	}
 
+	/// what brings a file on screen that the current change of jj has in conflict
+	fn resolve_wanted(&self, path: &Path, cx: &App) -> Option<ResolveWanted> {
+		let status = self.session.read(cx).status.ready()?;
+		let Head::Change { change, .. } = &status.head else {
+			return None;
+		};
+		let is_conflicted = |file: &FileStatus| matches!(file.state, FileState::InChange { is_conflicted: true, .. });
+		let is_there = status.files.iter().any(|file| file.path == path && is_conflicted(file));
+		is_there.then(|| ResolveWanted { target: Target::Change(change.clone()), path: Some(path.to_path_buf()) })
+	}
+
 	/// the name of the shown file, and the switch between what is staged of it and what is not
 	fn diff_heading(&self, selection: &Selection, cx: &Context<Self>) -> impl IntoElement + use<> {
 		let theme = cx.theme();
@@ -1408,6 +1421,13 @@ impl WorkingCopy {
 			_ => SharedString::default(),
 		};
 		let name = selection.shown.path.to_string_lossy().into_owned();
+		let resolve = self.resolve_wanted(&selection.shown.path, cx).map(|wanted| {
+			let session = self.session.downgrade();
+			let button = Button::new("resolve-file").debug_selector(|| String::from("resolve in change"));
+			button.label("Resolve").primary().small().on_click(move |_, _, cx| {
+				session.update(cx, |_, cx| cx.emit(ScreenWanted(Topic::Resolve(wanted.clone())))).ok();
+			})
+		});
 		let sides = ButtonGroup::new("side")
 			.child(side("Staged", Side::Staged, state.is_some_and(FileState::has_staged)))
 			.child(side("Unstaged", Side::Unstaged, state.is_none_or(|state| !state.has_staged() || state.has_unstaged())));
@@ -1422,6 +1442,7 @@ impl WorkingCopy {
 					.gap_2()
 					.child(Icon::new(IconName::File).small())
 					.child(div().flex_1().truncate().font_weight(FontWeight::MEDIUM).child(FileRow::one_line(&name)))
+					.children(resolve)
 					.children((self.current.is_none() && state != Some(FileState::UNCHANGED)).then_some(sides)),
 			)
 			.child(
@@ -1571,7 +1592,7 @@ impl WorkingCopy {
 					true => "used for the whole file, which deletes it",
 					false => "used for the whole file",
 				};
-				let side = &waits.sides[half as usize];
+				let side = &waits.sides[half.place()];
 				(Some(half), side.beside(half, words, cx))
 			}
 			None => {

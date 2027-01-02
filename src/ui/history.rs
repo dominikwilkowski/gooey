@@ -1044,7 +1044,11 @@ impl History {
 			.gap_1()
 			.border_b_1()
 			.when(selected, |row| row.bg(rgb(Gooey::SELECTED)).text_color(white()))
-			.when(!selected, |row| row.border_color(theme.border).hover(|row| row.bg(Gooey::hovered(cx))))
+			.when(!selected, |row| {
+				let is_conflicted = commit.revision.as_ref().is_some_and(|revision| revision.is_conflicted);
+				let row = row.border_color(theme.border).when(is_conflicted, |row| row.bg(theme.danger.opacity(0.15)));
+				row.hover(|row| row.bg(Gooey::hovered(cx)))
+			})
 			.on_click(cx.listener(move |this, _, window, cx| {
 				this.focus.focus(window, cx);
 				this.select(index, cx);
@@ -1120,6 +1124,12 @@ impl History {
 		self.title_and_name(cx).0
 	}
 
+	/// how many of the changes that are listed so far have a conflict
+	fn in_conflict(&self) -> usize {
+		let revisions = self.commits.iter().filter_map(|listed| listed.commit.revision.as_ref());
+		revisions.filter(|revision| revision.is_conflicted).count()
+	}
+
 	/// which commits the list holds, with the way back to all of them
 	fn heading(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
 		let theme = cx.theme();
@@ -1140,6 +1150,17 @@ impl History {
 		let quiet = (name < title.len()).then_some((name..title.len(), quiet));
 		let reading =
 			self.pages.asked.then(|| div().flex_none().text_xs().text_color(theme.muted_foreground).child("Loading\u{2026}"));
+		let in_conflict = (self.in_conflict() > 0).then(|| {
+			let words = Changeset::counted(self.in_conflict(), "change in conflict", "changes in conflict");
+			h_flex()
+				.debug_selector(|| String::from("changes in conflict"))
+				.flex_none()
+				.gap_1()
+				.text_sm()
+				.text_color(theme.danger)
+				.child(Icon::new(IconName::TriangleAlert).xsmall())
+				.child(Text::new("in-conflict".into(), words.into()))
+		});
 		// the way back from a branch is the history in the sidebar
 		let show_all = self.scope.is_search().then(|| {
 			Button::new("show-all")
@@ -1163,6 +1184,7 @@ impl History {
 					.font_weight(FontWeight::MEDIUM)
 					.child(StyledText::new(title).with_highlights(quiet)),
 			)
+			.children(in_conflict)
 			.children(reading)
 			.children(show_all)
 	}

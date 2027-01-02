@@ -1137,13 +1137,13 @@ impl MainWindow {
 		let session = open.session.clone();
 		let left = open.left.iter().position(|(screen, _)| screen.is_for(&topic, cx)).map(|place| open.left.remove(place));
 		open.screen = Some(left.unwrap_or_else(|| {
-			let screen = Screen::new(topic, session.clone(), window, cx);
+			let screen = Screen::new(topic.clone(), session.clone(), window, cx);
 			let closed = screen.on_closed(window, cx, Self::screen_closed);
 			(screen, closed)
 		}));
 		open.related.update(cx, |related, _| related.picked = None);
-		if let Some((Screen::Rewrite(view), _)) = &open.screen {
-			view.update(cx, |view, cx| view.resume(window, cx));
+		if let Some((screen, _)) = &open.screen {
+			screen.resume(&topic, window, cx);
 		}
 		// a file can have been edited since the last look
 		session.update(cx, Session::refresh);
@@ -1161,8 +1161,13 @@ impl MainWindow {
 			open.left.retain(|(screen, _)| screen.id() != closed);
 		}
 		if let Some(Loaded::Ready(open)) = &mut self.open
-			&& let Some((screen, _)) = open.screen.take_if(|(screen, _)| screen.id() == closed)
+			&& let Some((screen, closed_by)) = open.screen.take_if(|(screen, _)| screen.id() == closed)
 		{
+			// the way back from picks that aren't used yet is no end of them
+			if matches!(screen, Screen::Resolve(_)) && screen.leave(cx) {
+				open.left.push((screen, closed_by));
+				return self.bring(self.section, window, cx);
+			}
 			// what was written there is shown right away
 			match screen.written(cx) {
 				Some(revset) => self.show_revset(&revset, window, cx),
@@ -1390,6 +1395,7 @@ impl MainWindow {
 		let reports = warning.into_iter().chain(Updates::card(cx)).chain(cards).chain(report);
 		let reports = reports.collect::<Vec<_>>();
 		let foot = match (&self.open, self.section) {
+			(Some(Loaded::Ready(Open { screen: Some((Screen::Resolve(view), _)), .. })), _) => view.read(cx).foot(cx),
 			(Some(Loaded::Ready(open)), Section::WorkingCopy) => open.working_copy.read(cx).foot(cx),
 			_ => Pixels::ZERO,
 		};
@@ -1957,7 +1963,7 @@ impl MainWindow {
 		let takes_changes = section == Section::WorkingCopy && tool == Tool::Git;
 		let mark = session.status.ready().and_then(|status| match section {
 			// the sign takes the place of the number
-			Section::WorkingCopy if session.waits().is_some() => Some(Mark::Waits),
+			Section::WorkingCopy if session.waits().is_some() || status.has_conflict_in_change() => Some(Mark::Waits),
 			Section::WorkingCopy => Some(Mark::Files(status.files.len())),
 			Section::Stashes => Some(Mark::Stashes(status.stashes)),
 			Section::History | Section::Settings => None,

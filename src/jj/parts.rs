@@ -230,7 +230,7 @@ mod tests {
 
 	impl Sandbox {
 		/// a file as a change has it, and nothing where it has none
-		fn jj_file(&self, folder: &Path, revset: &str, path: &str) -> Option<Vec<u8>> {
+		pub fn jj_file(&self, folder: &Path, revset: &str, path: &str) -> Option<Vec<u8>> {
 			let show = Invocation::jj(Effect::Reads, folder, &["file", "show"]).option("--revision", revset);
 			let shown = self.run(show.paths([path]));
 			shown.succeeded().then_some(shown.output)

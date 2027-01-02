@@ -13,6 +13,7 @@ use {
 	},
 	crate::{
 		git::{Action, InProgress, Operation, Rebase, Replayed, Repository, Stopped, TerminalCommand},
+		jj::Label,
 		vcs::{Commit, Conflict, Failure, FileStatus, Head, References},
 	},
 	gpui::{
@@ -64,11 +65,36 @@ impl Side {
 	const NO_BRANCH: &'static str = "a branch Git didn't record";
 	const NO_COMMIT: &'static str = "a commit Git didn't record";
 	const NO_SOURCE: &'static str = "a source Git didn't record";
+	const NO_CHANGE: &'static str = "A change jj didn't record";
 
 	/// one that goes by its name everywhere
 	fn named(role: &'static str, name: impl Into<SharedString>) -> Self {
 		let name = name.into();
 		Self { role: role.into(), in_words: name.clone(), name, detail: None, source: Source::Change }
+	}
+
+	/// a side of a conflict in jj, by what jj wrote beside it, where more than two also go by their numbers
+	pub fn labeled(label: &Label, place: usize, count: usize) -> Self {
+		// jj itself still says revision here and there, where everything else says change
+		let remark = label.remark.replace("revision", "change");
+		let mut letters = remark.chars();
+		let remark = letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>());
+		let number = format!("Side {}", place + 1);
+		let role = match remark {
+			Some(remark) if count > 2 => [number, remark].join(Self::BETWEEN),
+			Some(remark) => remark,
+			None => number,
+		};
+		let (name, detail, in_words) = match &label.change {
+			Some((letters, hash)) => {
+				let name = if label.words.is_empty() { "(no description set)" } else { &label.words[..] };
+				let detail = [&letters[..], Commit::short(hash)].join(Self::BETWEEN);
+				(String::from(name), Some(detail.into()), format!("change {letters}"))
+			}
+			None if label.words.is_empty() => (String::from(Self::NO_CHANGE), None, format!("side {}", place + 1)),
+			None => (label.words.clone(), None, label.words.clone()),
+		};
+		Self { role: role.into(), name: name.into(), detail, in_words: in_words.into(), source: Source::Change }
 	}
 
 	/// makes it a branch, by what stands behind "since" where it left the lines as they were

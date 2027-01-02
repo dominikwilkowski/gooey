@@ -216,7 +216,7 @@ impl DiffRow {
 
 	/// a changed line has only a hint of green or red, which leaves the words and their colors easy to read
 	/// the dark takes a little more of it to be seen
-	fn ground(kind: LineKind, theme: &Theme) -> Hsla {
+	pub(super) fn ground(kind: LineKind, theme: &Theme) -> Hsla {
 		let strength = if theme.is_dark() { 0.12 } else { 0.1 };
 		match kind {
 			LineKind::Context => theme.background,

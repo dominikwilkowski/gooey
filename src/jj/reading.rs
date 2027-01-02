@@ -395,14 +395,21 @@ impl Repository {
 		Ok(filters.iter().any(|filter| filter == "lfs"))
 	}
 
+	/// what jj puts into the index where a conflict has more sides than git knows, so that nobody commits it with git
+	const MORE_SIDES: &'static [u8] = b".jj-do-not-resolve-this-conflict";
+
 	/// what git has begun here and not ended
 	async fn git_halfway(&self, mut status: Status) -> Result<Option<git::Operation>, Failure> {
 		// jj tells git of its own conflicts, which are no reason to wait, and git can't say whose they are
 		if status.files.iter().any(|file| matches!(file.state, FileState::Conflicted(_))) {
-			let known =
-				["log", "--no-graph", "--revisions=@", "--template=conflicted_files.map(|file| file.path() ++ \"\\0\")"];
+			let known = [
+				"log",
+				"--no-graph",
+				"--revisions=@",
+				"--template=conflicted_files.map(|file| file.path() ++ \"\\0\").join(\"\")",
+			];
 			let known = self.ask(|folder| Invocation::jj(Effect::Reads, folder, &known)).await?;
-			let known = known.split(|byte| *byte == 0).collect::<BTreeSet<_>>();
+			let known = known.split(|byte| *byte == 0).chain([Self::MORE_SIDES]).collect::<BTreeSet<_>>();
 			status.files.retain(|file| !known.contains(file.path.as_os_str().as_bytes()));
 		}
 		Ok(self.git.in_progress(&status).await?.map(|waits| waits.operation))
@@ -637,6 +644,16 @@ mod tests {
 		assert!(reading.saved.is_ok(), "{:?}", reading.saved);
 		let inherited = FileState::InChange { change: None, is_conflicted: true };
 		assert_eq!(reading.files(), [("both", None, inherited)]);
+		// one with more sides than git knows is told to git with a name that no change has
+		let three = sandbox.jj_repository("three sides");
+		sandbox.jj_sides(&three, "file", Some(b"0\n"), &[Some(b"1\n"), Some(b"2\n"), Some(b"3\n")]);
+		let reading = sandbox.jj_reading(&three, false);
+		assert!(reading.saved.is_ok(), "{:?}", reading.saved);
+		// every file counts where there are several
+		let several = sandbox.jj_repository("several files");
+		sandbox.jj_files_in_conflict(&several, &["a", "b c", "d"]);
+		let reading = sandbox.jj_reading(&several, false);
+		assert!(reading.saved.is_ok(), "{:?}", reading.saved);
 		// a file that only git has in conflict still counts
 		let blob = sandbox.text(&folder, &["rev-parse", "left:left"]);
 		let sides = (1..=3).map(|side| format!("100644 {blob} {side}\tleft\n")).collect::<String>();

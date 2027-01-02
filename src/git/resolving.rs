@@ -28,9 +28,12 @@ use {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflicted {
 	pub path: PathBuf,
-	step: Stop,
-	/// what the index holds of the file, so that two looks at it are only equal while both sides are the same
-	stages: Vec<IndexEntry>,
+	/// nothing for a change of jj, which has its conflicts inside of it and stops nowhere
+	pub(crate) step: Option<Stop>,
+	/// what the index or the change holds of the file, so that two looks at it are only equal while every side is the
+	/// same
+	pub(crate) stages: Vec<IndexEntry>,
+	/// the file with its markers, which is on disk for git
 	pub disk: Vec<u8>,
 	/// at least one, from the top of the file to its end
 	pub conflicts: Vec<OpenConflict>,
@@ -77,6 +80,8 @@ pub struct Resolved {
 pub enum Half {
 	Here,
 	There,
+	/// one of the further sides that only jj has, counted from zero
+	More(usize),
 }
 
 /// how a file in conflict is resolved, with the file as it was shown, which it must still be
@@ -108,9 +113,12 @@ pub struct OpenConflict {
 	pub block: Range<usize>,
 	pub here: Range<usize>,
 	pub there: Range<usize>,
+	/// the further sides, and what each side was made from, which both only jj writes down
+	pub more: Vec<Range<usize>>,
+	pub originals: Vec<Range<usize>>,
 	/// how many bytes at the end of here and of there are in neither version, because git ended a last line without
 	/// a newline to give its marker a line of its own
-	added: [usize; 2],
+	pub(crate) added: [usize; 2],
 }
 
 /// which lines stay in the place of a conflict
@@ -120,6 +128,7 @@ pub enum Pick {
 	There,
 	/// the lines of here and then the ones of there
 	Both,
+	More(usize),
 }
 
 /// why a file in conflict has no lines to choose from
@@ -168,11 +177,39 @@ impl Solution {
 	}
 }
 
+impl OpenConflict {
+	/// the lines of one side, which are none where there is no such side
+	pub fn side(&self, half: Half) -> Range<usize> {
+		match half {
+			Half::Here => self.here.clone(),
+			Half::There => self.there.clone(),
+			Half::More(more) => self.more.get(more).cloned().unwrap_or_default(),
+		}
+	}
+}
+
 impl Half {
+	/// the side that is at this place, where here comes first
+	pub fn at(place: usize) -> Self {
+		match place {
+			0 => Self::Here,
+			1 => Self::There,
+			more => Self::More(more - 2),
+		}
+	}
+
+	pub fn place(self) -> usize {
+		match self {
+			Self::Here => 0,
+			Self::There => 1,
+			Self::More(more) => more + 2,
+		}
+	}
+
 	fn stage(self) -> u8 {
 		match self {
 			Self::Here => 2,
-			Self::There => 3,
+			Self::There | Self::More(_) => 3,
 		}
 	}
 
@@ -180,6 +217,7 @@ impl Half {
 		match self {
 			Self::Here => Pick::Here,
 			Self::There => Pick::There,
+			Self::More(more) => Pick::More(more),
 		}
 	}
 }
@@ -287,7 +325,7 @@ impl Split {
 		}
 		let there = Self::lines(disk, Self::marker(disk, end, b'=')?, &self.there)?;
 		let end = Self::marker(disk, there.end, b'>')?;
-		Some(OpenConflict { block: start..end, here, there, added: [0, 0] })
+		Some(OpenConflict { block: start..end, here, there, more: Vec::new(), originals: Vec::new(), added: [0, 0] })
 	}
 
 	/// where the line behind a marker begins, whose label can say anything, while git writes none behind equals signs
@@ -367,7 +405,7 @@ impl Conflicted {
 	}
 
 	/// the file with one pick for each of its conflicts, where every byte around them is the one on disk
-	/// there is none where the picks are not as many as the conflicts
+	/// there is none where the picks are not as many as the conflicts, or one is of a side that there isn't
 	pub fn with(&self, picks: &[Pick]) -> Option<Vec<u8>> {
 		if picks.len() != self.conflicts.len() {
 			return None;
@@ -377,12 +415,14 @@ impl Conflicted {
 			file.extend_from_slice(&self.disk[copied..conflict.block.start]);
 			let here = &self.disk[conflict.here.clone()];
 			let there = &self.disk[conflict.there.clone()];
+			let more = |more: usize| Some(self.disk[conflict.more.get(more)?.clone()].to_vec());
 			let [here_added, there_added] = conflict.added;
 			// only what is written last may end without a newline, or two lines would become one
 			let (lines, added) = match (pick, there.is_empty()) {
 				(Pick::Here, _) | (Pick::Both, true) => (here.to_vec(), here_added),
 				(Pick::There, _) => (there.to_vec(), there_added),
 				(Pick::Both, false) => ([here, there].concat(), there_added),
+				(Pick::More(place), _) => (more(*place)?, 0),
 			};
 			file.extend_from_slice(&lines[..lines.len() - added]);
 			copied = conflict.block.end;
@@ -448,8 +488,11 @@ impl Repository {
 		// git runs the content filters of the repository on what it looks for
 		self.check_programs().await?;
 		let mut credits = Credits { places: vec![[None, None]; file.conflicts.len()], holder: None };
-		let marked = file.step.operation.clone();
-		let (Some(head), Some(operation)) = (&file.step.commit, self.behind(&file.path, marked).await?) else {
+		let Some(step) = &file.step else {
+			return Ok(credits);
+		};
+		let marked = step.operation.clone();
+		let (Some(head), Some(operation)) = (&step.commit, self.behind(&file.path, marked).await?) else {
 			return Ok(credits);
 		};
 		let Some(other) = operation.incoming() else {
@@ -499,12 +542,8 @@ impl Repository {
 		let count = |bytes: &[u8]| bytes.split_inclusive(|byte| *byte == b'\n').count();
 		let (mut next, mut read) = (1, 0);
 		let places = file.conflicts.iter().map(|conflict| {
-			let lines = match side {
-				Half::Here => &conflict.here,
-				Half::There => &conflict.there,
-			};
 			let start = next + count(&file.disk[read..conflict.block.start]);
-			next = start + count(&file.disk[lines.clone()]);
+			next = start + count(&file.disk[conflict.side(side)]);
 			read = conflict.block.end;
 			start..next
 		});
@@ -679,7 +718,8 @@ impl Repository {
 			let merged = self.merged_with_letters(&versions, algorithm).await?;
 			let (splits, ends) = Split::cut(&merged);
 			if let Some(conflicts) = Conflicted::find(&disk, &splits, ends, [here, there]) {
-				return Ok(Ok(Conflicted { path: path.to_path_buf(), step, stages, disk, conflicts }));
+				let path = path.to_path_buf();
+				return Ok(Ok(Conflicted { path, step: Some(step), stages, disk, conflicts }));
 			}
 		}
 		Ok(Err(NoLines::NotAsWritten))
@@ -887,20 +927,25 @@ impl Repository {
 		let Some(commit) = commit else {
 			return Ok(None);
 		};
+		Ok(self.entries_at(commit, &[OsStr::from_bytes(path)]).await?.pop().map(|(_, entry)| entry))
+	}
+
+	/// what a commit holds at some names, or right at its top without one
+	pub(crate) async fn entries_at(&self, commit: &str, paths: &[&OsStr]) -> Result<Vec<(PathBuf, IndexEntry)>, Failure> {
 		let list = Invocation::git(Effect::Reads, &self.folder, &["ls-tree", "-z"]);
-		let list = list.operand(commit)?.paths([OsStr::from_bytes(path)]);
+		let list = list.operand(commit)?.paths(paths);
 		let list = Self::read(&self.runner, list, Warnings::SpoilTheAnswer).await?;
-		if list.is_empty() {
-			return Ok(None);
-		}
-		let held = Field::split_once(&list, b"\t").and_then(|(held, _)| {
+		let entries = list.split(|byte| *byte == 0).filter(|entry| !entry.is_empty());
+		let entries = entries.map(|entry| {
+			let (held, name) = Field::split_once(entry, b"\t")?;
 			let held = held.split(|byte| *byte == b' ').collect::<Vec<_>>();
 			let [mode, _, blob] = held[..] else {
 				return None;
 			};
-			Some(IndexEntry { mode: Field::mode(mode)?, blob: Field::hash(blob)?, stage: 0 })
+			let entry = IndexEntry { mode: Field::mode(mode)?, blob: Field::hash(blob)?, stage: 0 };
+			Some((PathBuf::from(OsStr::from_bytes(name)), entry))
 		});
-		held.map(Some).ok_or(Failure::Unreadable(Unreadable::Index))
+		entries.collect::<Option<_>>().ok_or(Failure::Unreadable(Unreadable::Index))
 	}
 
 	/// brings the conflict of a file back as git left it, if everything about it is still as it was shown
@@ -1045,7 +1090,7 @@ impl Repository {
 	async fn side(&self, path: &Path, half: Half) -> Result<Standing, Failure> {
 		let option = match half {
 			Half::Here => "--stage=2",
-			Half::There => "--stage=3",
+			Half::There | Half::More(_) => "--stage=3",
 		};
 		let write = |folder: &Path| {
 			let write = Invocation::git(Effect::Reads, &self.folder, &["checkout-index", option]);

@@ -138,6 +138,13 @@ pub enum Head {
 }
 
 /// what is checked out in words: the name of the branch, or the start of the hash without one
+impl Status {
+	/// whether the current change of jj has a file in conflict
+	pub fn has_conflict_in_change(&self) -> bool {
+		self.files.iter().any(|file| matches!(file.state, FileState::InChange { is_conflicted: true, .. }))
+	}
+}
+
 impl Display for Head {
 	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
 		match self {

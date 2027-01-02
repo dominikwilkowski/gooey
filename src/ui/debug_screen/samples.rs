@@ -2,7 +2,7 @@ use {
 	crate::{
 		command::{BinaryError, InvocationError, LogError, Outcome, RunError},
 		git::{
-			Action, Allowed, AtStake, Done, FetchFrom, GoesWithRemote, Hooks, HostName, InProgress, Lands, LastCommit,
+			self, Action, Allowed, AtStake, Done, FetchFrom, GoesWithRemote, Hooks, HostName, InProgress, Lands, LastCommit,
 			LoginFailure, MergeCommit, NamedProgram, NewBranch, NewPattern, NewTag, NewWorktree, News, OfferedKey, Operation,
 			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
 			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
@@ -690,6 +690,11 @@ impl Samples {
 			jj::Action::Restore(_) => [
 				jj::Action::Restore(Restored { names: None, what: String::from("all files") }),
 			],
+			jj::Action::Resolve(_) => [jj::Action::Resolve(Box::new(jj::Resolution {
+				target: change(),
+				path: Self::path("src/main.rs"),
+				solved: jj::Solved::Whole(Vec::new(), git::Half::Here),
+			}))],
 			jj::Action::Trash(_) => [jj::Action::Trash(vec!["notes.md".into()])],
 			jj::Action::Ignore(..) => [
 				jj::Action::Ignore(NewPattern::Extension("log".into()), PatternFile::Gitignore),

@@ -11,8 +11,8 @@ use {
 		open_menu::{Hinted, OpenMenu},
 	},
 	crate::{
-		git::{Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
-		vcs::{Commit, Conflict},
+		git::{Conflicted, Credit, Credits, Half, NoLines, OpenConflict, Pick, Solution},
+		vcs::{Commit, Conflict, LineKind, Tool},
 	},
 	gpui::{
 		AnyElement, App, Context, Div, ElementId, EventEmitter, FontWeight, Hsla, IntoElement, ListAlignment, ListOffset,
@@ -23,7 +23,7 @@ use {
 	gpui_component::{
 		ActiveTheme, Icon, Sizable, blue,
 		button::{Button, ButtonVariants},
-		h_flex, orange,
+		h_flex, orange, purple,
 		scroll::ScrollableElement,
 		v_flex,
 	},
@@ -40,15 +40,17 @@ use {
 };
 
 /// how a side looks in the picker: here is on the left in blue, and there on the right in orange
+/// more sides stand below each other, and the third one is purple
 impl Half {
 	const ALL: [Self; 2] = [Self::Here, Self::There];
 
 	/// the columns whose lines a pick keeps, in the order in which they are written
-	fn of(pick: Pick) -> &'static [Self] {
+	fn of(pick: Pick) -> Vec<Self> {
 		match pick {
-			Pick::Here => &[Self::Here],
-			Pick::There => &[Self::There],
-			Pick::Both => &Self::ALL,
+			Pick::Here => vec![Self::Here],
+			Pick::There => vec![Self::There],
+			Pick::Both => Self::ALL.to_vec(),
+			Pick::More(more) => vec![Self::More(more)],
 		}
 	}
 
@@ -57,8 +59,10 @@ impl Half {
 		match (self, cx.theme().is_dark()) {
 			(Self::Here, false) => blue(500),
 			(Self::There, false) => orange(500),
+			(Self::More(_), false) => purple(500),
 			(Self::Here, true) => rgb(0x8db4f0).into(),
 			(Self::There, true) => rgb(0xeca572).into(),
+			(Self::More(_), true) => rgb(0xc4a5f2).into(),
 		}
 	}
 
@@ -69,13 +73,15 @@ impl Half {
 			Self::Here => blue(600),
 			// the darker ones of the scale turn red, which stands for something else here
 			Self::There => Hsla { l: 0.34, ..orange(500) },
+			Self::More(_) => purple(600),
 		}
 	}
 
-	fn id(self) -> &'static str {
+	fn id(self) -> SharedString {
 		match self {
-			Self::Here => "left",
-			Self::There => "right",
+			Self::Here => "left".into(),
+			Self::There => "right".into(),
+			Self::More(more) => format!("side {}", more + 3).into(),
 		}
 	}
 
@@ -125,14 +131,14 @@ impl Side {
 			.text_ellipsis_middle()
 			.font_weight(FontWeight::SEMIBOLD)
 			.text_color(column.strong(cx))
-			.child(Text::new(("name", column as usize).into(), FileRow::one_line(name)))
+			.child(Text::new(("name", column.place()).into(), FileRow::one_line(name)))
 	}
 
 	/// the side as it stands above the file, with the button that takes it
 	fn card(&self, column: Half, more: Option<String>, button: Button, cx: &App) -> Div {
 		let name = FileRow::one_line(&self.name);
 		let words = v_flex()
-			.id(("side", column as usize))
+			.id(("side", column.place()))
 			.flex_1()
 			.min_w(Self::NAME)
 			.child(Self::small("role", self.role.clone(), cx))
@@ -207,11 +213,12 @@ impl Side {
 			.children(count.map(|count| Self::small("conflicts", count, cx).flex_none()))
 	}
 
-	/// both sides beside each other for a file that is taken as a whole
-	fn cards(cards: [Div; 2], cx: &App) -> Div {
+	/// both sides beside each other for a file that is taken as a whole, or more than two below each other
+	fn cards(cards: Vec<Div>, cx: &App) -> Div {
 		div()
 			.flex_none()
 			.flex()
+			.when(cards.len() > 2, |band| band.flex_col())
 			.gap_3()
 			.p_3()
 			.border_b_1()
@@ -241,6 +248,58 @@ impl Line {
 		});
 		lines.collect()
 	}
+
+	fn bytes(self, file: &Conflicted) -> &[u8] {
+		&file.disk[self.start..self.end]
+	}
+
+	/// what one side made of the lines that it was made from
+	fn compared(file: &Conflicted, old: &[Self], new: &[Self]) -> Vec<(LineKind, Self)> {
+		/// two long parts would take a long time, and are then all that changed
+		const CELLS: usize = 1_000_000;
+		let is_same = |(old, new): &(&Self, &Self)| old.bytes(file) == new.bytes(file);
+		let above = old.iter().zip(new).take_while(is_same).count();
+		let (old, same, new) = (&old[above..], &new[..above], &new[above..]);
+		let below = old.iter().rev().zip(new.iter().rev()).take_while(is_same).count();
+		let (old, same_below, new) = (&old[..old.len() - below], &new[new.len() - below..], &new[..new.len() - below]);
+		let every = |kind: LineKind, lines: &[Self]| lines.iter().map(|line| (kind, *line)).collect::<Vec<_>>();
+		let mut compared = every(LineKind::Context, same);
+		if old.len() * new.len() > CELLS {
+			compared.extend(every(LineKind::Removed, old));
+			compared.extend(every(LineKind::Added, new));
+		} else {
+			// how many lines are the same from a line of each on
+			let width = new.len() + 1;
+			let mut same = vec![0_usize; (old.len() + 1) * width];
+			for (row, line) in old.iter().enumerate().rev() {
+				for (column, other) in new.iter().enumerate().rev() {
+					let at = row * width + column;
+					same[at] = match is_same(&(line, other)) {
+						true => same[at + width + 1] + 1,
+						false => same[at + width].max(same[at + 1]),
+					};
+				}
+			}
+			let (mut row, mut column) = (0, 0);
+			while let (Some(line), Some(other)) = (old.get(row), new.get(column)) {
+				let at = row * width + column;
+				if is_same(&(line, other)) {
+					compared.push((LineKind::Context, *other));
+					(row, column) = (row + 1, column + 1);
+				} else if same[at + width] >= same[at + 1] {
+					compared.push((LineKind::Removed, *line));
+					row += 1;
+				} else {
+					compared.push((LineKind::Added, *other));
+					column += 1;
+				}
+			}
+			compared.extend(every(LineKind::Removed, &old[row..]));
+			compared.extend(every(LineKind::Added, &new[column..]));
+		}
+		compared.extend(every(LineKind::Context, same_below));
+		compared
+	}
 }
 
 /// one row of the file below the bar
@@ -258,6 +317,26 @@ enum Row {
 	Pair {
 		conflict: usize,
 		lines: [Option<Line>; 2],
+	},
+	/// what more than two sides were made from, which stands above them
+	Before {
+		conflict: usize,
+		original: usize,
+	},
+	BeforeLine {
+		conflict: usize,
+		line: Line,
+	},
+	/// where one of more than two sides comes from, above what it changed
+	Headline {
+		conflict: usize,
+		column: Half,
+	},
+	Changed {
+		conflict: usize,
+		column: Half,
+		kind: LineKind,
+		line: Line,
 	},
 	/// what was picked for a conflict
 	Picked {
@@ -279,29 +358,49 @@ impl Row {
 
 	/// the whole file with one pick for each conflict, or none where it is still open
 	fn of(file: &Conflicted, picks: &[Option<Pick>]) -> Vec<Self> {
-		let (mut rows, mut at, mut next) = (Vec::new(), 0, [1, 1]);
+		let first = &file.conflicts[0];
+		// the sides first, and then what they were made from
+		let (mut rows, mut at) = (Vec::new(), 0);
+		let mut next = vec![1; 2 + first.more.len() + first.originals.len()];
 		for (conflict, (open, pick)) in file.conflicts.iter().zip(picks).enumerate() {
 			let between = Line::all(&file.disk, at..open.block.start, next[0]);
-			next = next.map(|number| number + between.len());
 			rows.extend(Self::between(&between, conflict > 0, true));
-			let here = Line::all(&file.disk, open.here.clone(), next[0]);
-			let there = Line::all(&file.disk, open.there.clone(), next[1]);
-			next = [next[0] + here.len(), next[1] + there.len()];
+			let parts = [&open.here, &open.there].into_iter().chain(&open.more).chain(&open.originals);
+			let parts = parts.zip(&mut next).map(|(part, next)| {
+				let lines = Line::all(&file.disk, part.clone(), *next + between.len());
+				*next += between.len() + lines.len();
+				lines
+			});
+			let parts = parts.collect::<Vec<_>>();
+			let (sides, originals) = parts.split_at(2 + open.more.len());
 			match *pick {
-				None => {
+				None if open.more.is_empty() => {
+					let (here, there) = (&sides[0], &sides[1]);
 					rows.extend([Self::Bar(conflict), Self::Headlines(conflict)]);
 					let pairs = (0..here.len().max(there.len()))
 						.map(|line| Self::Pair { conflict, lines: [here.get(line).copied(), there.get(line).copied()] });
 					rows.extend(pairs);
 				}
+				None => {
+					rows.push(Self::Bar(conflict));
+					for (original, lines) in originals.iter().enumerate() {
+						if Self::before(open, &file.disk, original) == original {
+							rows.push(Self::Before { conflict, original });
+							rows.extend(lines.iter().map(|line| Self::BeforeLine { conflict, line: *line }));
+						}
+					}
+					for (place, lines) in sides.iter().enumerate() {
+						let column = Half::at(place);
+						rows.push(Self::Headline { conflict, column });
+						let compared = Line::compared(file, &originals[place.saturating_sub(1)], lines).into_iter();
+						rows.extend(compared.map(|(kind, line)| Self::Changed { conflict, column, kind, line }));
+					}
+				}
 				Some(pick) => {
 					rows.push(Self::Picked { conflict, pick });
 					for column in Half::of(pick) {
-						let lines = match column {
-							Half::Here => &here,
-							Half::There => &there,
-						};
-						rows.extend(lines.iter().map(|line| Self::PickedLine { conflict, column: *column, line: *line }));
+						let lines = sides[column.place()].iter();
+						rows.extend(lines.map(|line| Self::PickedLine { conflict, column, line: *line }));
 					}
 				}
 			}
@@ -310,6 +409,12 @@ impl Row {
 		let rest = Line::all(&file.disk, at..file.disk.len(), next[0]);
 		rows.extend(Self::between(&rest, true, false));
 		rows
+	}
+
+	/// the first one that is the same as an original, which stands for all that are
+	fn before(open: &OpenConflict, disk: &[u8], original: usize) -> usize {
+		let same = open.originals.iter().position(|other| disk[other.clone()] == disk[open.originals[original].clone()]);
+		same.unwrap_or(original)
 	}
 
 	/// the lines without a conflict that show, and how many don't
@@ -334,6 +439,10 @@ impl Row {
 			Self::Bar(conflict)
 			| Self::Headlines(conflict)
 			| Self::Pair { conflict, .. }
+			| Self::Before { conflict, .. }
+			| Self::BeforeLine { conflict, .. }
+			| Self::Headline { conflict, .. }
+			| Self::Changed { conflict, .. }
 			| Self::Picked { conflict, .. }
 			| Self::PickedLine { conflict, .. } => Some(conflict),
 		}
@@ -341,7 +450,10 @@ impl Row {
 
 	/// whether it holds lines and doesn't stand above them
 	fn has_lines(&self) -> bool {
-		!matches!(self, Self::Bar(_) | Self::Headlines(_) | Self::Picked { .. })
+		!matches!(
+			self,
+			Self::Bar(_) | Self::Headlines(_) | Self::Before { .. } | Self::Headline { .. } | Self::Picked { .. }
+		)
 	}
 
 	/// whether the lines of both rows stand together without anything between them
@@ -369,7 +481,9 @@ impl Row {
 /// a file in conflict, where i pick a side for each conflict, and nothing is written before the last click
 pub struct ConflictView {
 	file: Conflicted,
-	sides: [Side; 2],
+	/// one for each side that the conflicts have, and the names of what they were made from, where jj says them
+	sides: Vec<Side>,
+	originals: Vec<Side>,
 	picks: Vec<Option<Pick>>,
 	/// nothing until git has answered
 	credits: Option<Credits>,
@@ -407,13 +521,14 @@ impl ConflictView {
 	/// how tall the row is that says how much is picked
 	pub const FOOT: Pixels = px(44.);
 
-	pub fn new(file: Conflicted, sides: [Side; 2]) -> Self {
+	pub fn new(file: Conflicted, sides: impl Into<Vec<Side>>) -> Self {
+		let sides = sides.into();
 		let alike = file.conflicts.iter().map(|conflict| {
-			let [here, there] = [&conflict.here, &conflict.there].map(|side| {
-				let lines = file.disk[side.clone()].split(|byte| *byte == b'\n');
+			let lines = |side: Half| {
+				let lines = file.disk[conflict.side(side)].split(|byte| *byte == b'\n');
 				lines.map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-			});
-			here.eq(there)
+			};
+			(1..sides.len()).all(|side| lines(Half::Here).eq(lines(Half::at(side))))
 		});
 		let picks = vec![None; file.conflicts.len()];
 		let rows = Row::of(&file, &picks);
@@ -435,13 +550,30 @@ impl ConflictView {
 			zone: TimeZone::system(),
 			file,
 			sides,
+			originals: Vec::new(),
 		}
+	}
+
+	/// the same with the names of what its sides were made from
+	pub fn made_from(mut self, originals: Vec<Side>) -> Self {
+		self.originals = originals;
+		self
+	}
+
+	/// the tool that wrote the conflicts, where jj says itself what each of them was
+	fn tool(&self) -> Tool {
+		if self.file.step.is_some() { Tool::Git } else { Tool::Jj }
+	}
+
+	fn columns(&self) -> impl Iterator<Item = Half> + use<> {
+		(0..self.sides.len()).map(Half::at)
 	}
 
 	/// the view that takes the place of this one, or nothing where the file is the same and git does the same with it
 	/// it has to be an entity of its own, so that no click or answer meant for the old file gets to the new one
 	/// a side alone can get another name, as when a fetch moves its branch, and that says nothing about the picks
-	pub fn after(&mut self, file: Conflicted, sides: [Side; 2], cx: &mut Context<Self>) -> Option<Self> {
+	pub fn after(&mut self, file: Conflicted, sides: impl Into<Vec<Side>>, cx: &mut Context<Self>) -> Option<Self> {
+		let sides = sides.into();
 		let mut roles = self.sides.iter().zip(&sides);
 		let is_same = self.file == file && roles.all(|(old, new)| old.role == new.role);
 		if !is_same {
@@ -518,6 +650,10 @@ impl ConflictView {
 		self.picks.iter().copied().collect()
 	}
 
+	pub fn has_picks(&self) -> bool {
+		self.picks.iter().any(Option::is_some)
+	}
+
 	/// what the picks make of the file, once there is one for every conflict
 	pub fn solution(&self) -> Option<Solution> {
 		Some(Solution::Lines(self.file.clone(), self.picked()?))
@@ -549,16 +685,12 @@ impl ConflictView {
 	}
 
 	fn has_lines(&self, conflict: usize, column: Half) -> bool {
-		let conflict = &self.file.conflicts[conflict];
-		!match column {
-			Half::Here => conflict.here.is_empty(),
-			Half::There => conflict.there.is_empty(),
-		}
+		!self.file.conflicts[conflict].side(column).is_empty()
 	}
 
 	/// the side, whose role also names the branch that holds a picked commit once that is known
 	fn role(&self, column: Half) -> SharedString {
-		let side = &self.sides[column as usize];
+		let side = &self.sides[column.place()];
 		let holder = self.credits.as_ref();
 		let holder = holder.and_then(|credits| credits.holder.as_ref());
 		match (&side.source, holder) {
@@ -568,14 +700,14 @@ impl ConflictView {
 	}
 
 	fn headline(&self, conflict: usize, column: Half) -> Headline {
-		let side = &self.sides[column as usize];
+		let side = &self.sides[column.place()];
 		let lacks_lines = !self.has_lines(conflict, column);
 		let lacks_lines = lacks_lines.then(|| String::from(Self::LACKS_LINES));
 		let Source::Branch { since, replayed } = &side.source else {
 			return Headline { words: lacks_lines, detail: side.detail.as_ref().map(|detail| detail.to_string()) };
 		};
 		let credit = self.credits.as_ref();
-		let credit = credit.and_then(|credits| credits.places.get(conflict)?[column as usize].as_ref());
+		let credit = credit.and_then(|credits| credits.places.get(conflict)?[column.place()].as_ref());
 		let (words, detail) = match credit {
 			_ if lacks_lines.is_some() => (lacks_lines, None),
 			None => (None, None),
@@ -626,8 +758,13 @@ impl ConflictView {
 		div().flex_1().min_w_0().border_l(Self::STRIP).border_color(column.strong(cx))
 	}
 
-	fn button(id: &'static str, conflict: usize, label: &'static str) -> Button {
-		Button::new((id, conflict)).label(label).small().flex_none().debug_selector(move || format!("{id} {conflict}"))
+	fn button(id: impl Into<SharedString>, conflict: usize, label: &'static str) -> Button {
+		let id = id.into();
+		Button::new((id.clone(), conflict))
+			.label(label)
+			.small()
+			.flex_none()
+			.debug_selector(move || format!("{id} {conflict}"))
 	}
 
 	fn bar(&self, conflict: usize, cx: &Context<Self>) -> Div {
@@ -637,12 +774,19 @@ impl ConflictView {
 			true => ", only the line endings differ",
 			false => "",
 		};
-		let [here, there] = &self.sides;
-		let hint =
-			format!("Keeps the lines of both, first the ones of {} and then the ones of {}", here.in_words, there.in_words);
-		let both = Self::button("both", conflict, "Use Both").hinted(hint).on_click(cx.listener(move |this, _, _, cx| {
-			this.pick(conflict, Some(Pick::Both), cx);
-		}));
+		let more = match &self.sides[..] {
+			// jj has no such pick either
+			_ if self.tool() == Tool::Jj => (self.sides.len() > 2)
+				.then(|| Side::small("changes", "Each side shows what it changed", cx).flex_none().into_any_element()),
+			[here, there, ..] => {
+				let (here, there) = (&here.in_words, &there.in_words);
+				let hint = format!("Keeps the lines of both, first the ones of {here} and then the ones of {there}");
+				let both = Self::button("both", conflict, "Use Both").hinted(hint);
+				let both = both.on_click(cx.listener(move |this, _, _, cx| this.pick(conflict, Some(Pick::Both), cx)));
+				Some(both.into_any_element())
+			}
+			_ => None,
+		};
 		h_flex()
 			.h(px(36.))
 			.px_3()
@@ -657,54 +801,84 @@ impl ConflictView {
 					.font_weight(FontWeight::SEMIBOLD)
 					.child(Text::new("conflict".into(), format!("Conflict {} of {count}{alike}", conflict + 1).into())),
 			)
-			.child(both)
+			.children(more)
 	}
 
 	fn headlines(&self, conflict: usize, cx: &Context<Self>) -> Div {
-		let halves = Half::ALL.map(|column| {
-			let side = &self.sides[column as usize];
-			let Headline { words, detail } = self.headline(conflict, column);
-			let is_branch = matches!(side.source, Source::Branch { .. });
-			let role = (!is_branch).then(|| Side::small("role", self.role(column), cx));
-			// a commit says it in its column, where a branch has its words here
-			let words = words.filter(|_| is_branch);
-			let button = Self::button(column.id(), conflict, "Use This").on_click(cx.listener(move |this, _, _, cx| {
-				this.pick(conflict, Some(column.pick()), cx);
-			}));
-			let words = v_flex()
-				.id(("side", column as usize))
-				.flex_1()
-				.min_w(Side::NAME)
-				.children(role)
-				.child(Side::title(&side.name, column, cx))
-				.children(words.map(|words| {
-					let words = Text::new("words".into(), FileRow::one_line(&words));
-					div().truncate().text_sm().child(words)
-				}))
-				.children(detail.map(|detail| Side::small("detail", detail, cx)));
-			Self::half(column, cx).bg(column.ground(cx)).child(
-				h_flex()
-					.size_full()
-					.flex_wrap()
-					.content_start()
-					.items_start()
-					.gap_2()
-					.pl_2()
-					.pr_3()
-					.py_2()
-					.border_b_1()
-					.border_color(column.edge(cx))
-					.child(words)
-					.child(button),
-			)
+		div().flex().children(Half::ALL.map(|column| self.headline_row(conflict, column, cx)))
+	}
+
+	/// where the lines of a side come from, with the button that takes them
+	fn headline_row(&self, conflict: usize, column: Half, cx: &Context<Self>) -> Div {
+		let side = &self.sides[column.place()];
+		let Headline { words, detail } = self.headline(conflict, column);
+		let is_branch = matches!(side.source, Source::Branch { .. });
+		let role = (!is_branch).then(|| Side::small("role", self.role(column), cx));
+		// a commit says it in its column, where a branch has its words here
+		let words = words.filter(|_| is_branch);
+		let button = Self::button(column.id(), conflict, "Use This").on_click(cx.listener(move |this, _, _, cx| {
+			this.pick(conflict, Some(column.pick()), cx);
+		}));
+		let words = v_flex()
+			.id(("side", column.place()))
+			.flex_1()
+			.min_w(Side::NAME)
+			.children(role)
+			.child(Side::title(&side.name, column, cx))
+			.children(words.map(|words| {
+				let words = Text::new("words".into(), FileRow::one_line(&words));
+				div().truncate().text_sm().child(words)
+			}))
+			.children(detail.map(|detail| Side::small("detail", detail, cx)));
+		Self::half(column, cx).bg(column.ground(cx)).child(
+			h_flex()
+				.size_full()
+				.flex_wrap()
+				.content_start()
+				.items_start()
+				.gap_2()
+				.pl_2()
+				.pr_3()
+				.py_2()
+				.border_b_1()
+				.border_color(column.edge(cx))
+				.child(words)
+				.child(button),
+		)
+	}
+
+	/// what stands above the lines that the sides were made from
+	fn before(&self, conflict: usize, original: usize, cx: &App) -> Div {
+		let open = &self.file.conflicts[conflict];
+		let is_only = (0..open.originals.len()).all(|other| Row::before(open, &self.file.disk, other) == original);
+		// with more than one of them, a side says by its place which one it changed
+		let used = (0..self.sides.len()).filter(|side| {
+			let made_from = side.saturating_sub(1);
+			!is_only && Row::before(open, &self.file.disk, made_from) == original
 		});
-		div().flex().children(halves)
+		let used = used.map(|side| format!("side {}", side + 1)).collect::<Vec<_>>();
+		let role = match used.is_empty() {
+			true => String::from("Before"),
+			false => format!("Before {}", used.join(" and ")),
+		};
+		let name = self.originals.get(original).map(|side| {
+			let words = iter::once(side.name.clone()).chain(side.detail.clone()).collect::<Vec<_>>();
+			Side::small("name", FileRow::one_line(&words.join(Side::BETWEEN)), cx).flex_1()
+		});
+		let lacks_lines = open.originals[original].is_empty();
+		h_flex()
+			.h(px(32.))
+			.pl(Self::STRIP + px(8.))
+			.pr_3()
+			.gap_2()
+			.child(div().flex_none().font_weight(FontWeight::MEDIUM).child(Text::new("before".into(), role.into())))
+			.children(name)
+			.children(lacks_lines.then(|| Side::small("lacks-lines", Self::LACKS_LINES, cx).flex_none()))
 	}
 
 	/// the side that every conflict of the file is picked from, however that came about
 	fn whole(&self) -> Option<Half> {
-		let mut halves = Half::ALL.into_iter();
-		halves.find(|half| self.picks.iter().all(|pick| *pick == Some(half.pick())))
+		self.columns().find(|half| self.picks.iter().all(|pick| *pick == Some(half.pick())))
 	}
 
 	/// one side for the whole file, apart from the conflicts below, which each have a choice of their own
@@ -735,7 +909,7 @@ impl ConflictView {
 				let words = self.side(column).beside(column, words, cx);
 				Side::chosen(Some(column), words, change, cx)
 			}
-			None => h_flex().px_3().gap_3().children(Half::ALL.map(|column| self.use_all(column, cx))),
+			None => h_flex().px_3().gap_3().children(self.columns().map(|column| self.use_all(column, cx))),
 		};
 		v_flex()
 			.flex_none()
@@ -758,17 +932,18 @@ impl ConflictView {
 			1 => "Use",
 			_ => "Use All From",
 		};
-		let hint = format!("Uses {} in every conflict of this file. Lines that Git merged on its own stay.", side.in_words);
+		let (name, tool) = (&side.in_words, self.tool());
+		let hint = format!("Uses {name} in every conflict of this file. Lines that {tool} merged on its own stay.");
 		let dot = div().flex_none().size_2().rounded_full().bg(column.strong(cx));
 		let name = div().min_w_0().overflow_hidden().text_ellipsis_middle().child(FileRow::one_line(&side.in_words));
-		let button = Button::new(("all", column as usize))
+		let button = Button::new(("all", column.place()))
 			.accessibility_label(format!("{words} {}", FileRow::one_line(&side.in_words)))
 			.child(dot)
 			.child(div().flex_none().child(words))
 			.child(name)
 			.small()
 			.max_w_full()
-			.debug_selector(move || format!("all {}", column as usize))
+			.debug_selector(move || format!("all {}", column.place()))
 			.hinted(hint)
 			.on_click(cx.listener(move |this, _, _, cx| this.pick_all(column.pick(), cx)));
 		let what = iter::once(side.role).chain(side.detail);
@@ -778,13 +953,13 @@ impl ConflictView {
 			.min_w_0()
 			.items_start()
 			.gap_1()
-			.child(Side::small(("what", column as usize), what, cx).max_w_full())
+			.child(Side::small(("what", column.place()), what, cx).max_w_full())
 			.child(button)
 	}
 
 	/// a side with the role that names the branch of a picked commit as well
 	fn side(&self, column: Half) -> Side {
-		Side { role: self.role(column), ..self.sides[column as usize].clone() }
+		Side { role: self.role(column), ..self.sides[column.place()].clone() }
 	}
 
 	/// what stands above the lines of a pick
@@ -792,7 +967,7 @@ impl ConflictView {
 		let columns = Half::of(pick);
 		let first = columns[0];
 		let name = |column: Half| {
-			let name = Side::title(&self.sides[column as usize].name, column, cx);
+			let name = Side::title(&self.sides[column.place()].name, column, cx);
 			name.flex_shrink_1()
 		};
 		let words = match pick {
@@ -801,7 +976,7 @@ impl ConflictView {
 				.child(name(Half::Here))
 				.child(Side::small("then", "then", cx).flex_none())
 				.child(name(Half::There)),
-			Pick::Here | Pick::There => {
+			Pick::Here | Pick::There | Pick::More(_) => {
 				let Headline { words, detail } = self.headline(conflict, first);
 				let rest = words.into_iter().chain(detail).collect::<Vec<_>>();
 				let rest = FileRow::one_line(&rest.join(Side::BETWEEN));
@@ -835,15 +1010,28 @@ impl ConflictView {
 			Row::Headlines(conflict) => self.headlines(conflict, cx),
 			Row::Pair { conflict, lines } => {
 				let halves = Half::ALL.map(|column| {
-					let is_change = self.sides[column as usize].source == Source::Change;
+					let is_change = self.sides[column.place()].source == Source::Change;
 					let lacks_lines = is_change && !self.has_lines(conflict, column);
 					let lacks_lines = (is_first && lacks_lines)
 						.then(|| Side::small("lacks-lines", Self::LACKS_LINES, cx).font_family(theme.font_family.clone()).pl_2());
-					let line = lines[column as usize];
+					let line = lines[column.place()];
 					let line = line.map(|line| self.line(line, cx));
 					spaced(Self::half(column, cx).children(line).children(lacks_lines))
 				});
 				div().flex().when(is_last, |pair| pair.border_b_1().border_color(theme.border)).children(halves)
+			}
+			Row::Before { conflict, original } => self.before(conflict, original, cx),
+			Row::BeforeLine { line, .. } => spaced(self.line(line, cx).pl(Self::STRIP).text_color(theme.muted_foreground)),
+			Row::Headline { conflict, column } => self.headline_row(conflict, column, cx).w_full(),
+			Row::Changed { column, kind, line, .. } => {
+				let sign = match kind {
+					LineKind::Context => "",
+					LineKind::Added => "+",
+					LineKind::Removed => "-",
+				};
+				let sign = div().flex_none().w(px(18.)).pl_2().child(sign);
+				let line = div().flex().child(sign).child(self.line(line, cx).flex_1().min_w_0());
+				spaced(Self::half(column, cx).child(line.bg(DiffRow::ground(kind, theme))))
 			}
 			Row::Picked { conflict, pick } => self.picked_row(conflict, pick, cx),
 			Row::PickedLine { column, line, .. } => {
@@ -947,13 +1135,16 @@ pub enum UseWhole {
 /// a file in conflict without lines to choose from, where one click takes the file of a side as it is
 pub struct WholeView {
 	path: PathBuf,
-	conflict: Conflict,
+	/// what became of the file on each side that has none
+	missing: Vec<Option<String>>,
 	reason: NoLines,
-	sides: [Side; 2],
+	sides: Vec<Side>,
+	/// whether it is in a change of jj, which has nothing to do with the disk
+	is_in_change: bool,
 	/// whether the file on disk still has marks of a conflict, and nothing where there is no file to keep
 	has_marks: Option<bool>,
 	/// the file of each side, where it is an image
-	pictures: [Option<Arc<RenderImage>>; 2],
+	pictures: Vec<Option<Arc<RenderImage>>>,
 	is_busy: bool,
 }
 
@@ -961,11 +1152,21 @@ impl EventEmitter<UseWhole> for WholeView {}
 
 impl WholeView {
 	pub fn new(path: PathBuf, conflict: Conflict, reason: NoLines, sides: [Side; 2], has_marks: Option<bool>) -> Self {
-		Self { path, conflict, reason, sides, has_marks, pictures: [None, None], is_busy: false }
+		let missing = Half::ALL.map(|column| Self::gone(conflict, column, &sides[column.place()].in_words));
+		let (missing, sides) = (missing.to_vec(), sides.to_vec());
+		Self { path, missing, reason, sides, is_in_change: false, has_marks, pictures: Vec::new(), is_busy: false }
 	}
 
-	pub fn set_pictures(&mut self, pictures: [Option<Arc<RenderImage>>; 2], cx: &mut Context<Self>) {
-		self.pictures = pictures;
+	/// one in a change of jj, by which of its sides have the file
+	pub fn in_change(path: PathBuf, has: &[bool], reason: NoLines, sides: Vec<Side>) -> Self {
+		let missing = has.iter().zip(&sides).map(|(has, side)| (!has).then(|| format!("Deleted in {}", side.in_words)));
+		let missing = missing.collect();
+		let pictures = Vec::new();
+		Self { path, missing, reason, sides, is_in_change: true, has_marks: None, pictures, is_busy: false }
+	}
+
+	pub fn set_pictures(&mut self, pictures: impl Into<Vec<Option<Arc<RenderImage>>>>, cx: &mut Context<Self>) {
+		self.pictures = pictures.into();
 		cx.notify();
 	}
 
@@ -978,14 +1179,13 @@ impl WholeView {
 	}
 
 	/// whether it still says why there are no lines, and names the sides as they are called now
-	pub fn is_about(&self, reason: NoLines, sides: &[Side; 2]) -> bool {
+	pub fn is_about(&self, reason: NoLines, sides: &[Side]) -> bool {
 		self.reason == reason && self.sides == *sides
 	}
 
 	/// what became of the file on a side that has none
-	fn missing(&self, column: Half) -> Option<String> {
-		let name = &self.sides[column as usize].in_words;
-		match (self.conflict, column) {
+	fn gone(conflict: Conflict, column: Half, name: &str) -> Option<String> {
+		match (conflict, column) {
 			(Conflict::DeletedByUs, Half::Here) | (Conflict::DeletedByThem, Half::There) => {
 				Some(format!("Deleted in {name}"))
 			}
@@ -995,14 +1195,26 @@ impl WholeView {
 		}
 	}
 
+	fn missing(&self, column: Half) -> Option<String> {
+		self.missing.get(column.place())?.clone()
+	}
+
+	fn columns(&self) -> impl Iterator<Item = Half> + use<> {
+		(0..self.sides.len()).map(Half::at)
+	}
+
 	/// why there are no lines
 	fn reason(&self) -> String {
 		let name = self.path.file_name().unwrap_or(self.path.as_os_str());
 		let name = format!("\u{201c}{}\u{201d}", FileRow::one_line(&name.to_string_lossy()));
 		match self.reason {
+			NoLines::OneSided if self.sides.len() > 2 => format!("{name} isn't on every side."),
 			NoLines::OneSided => format!("{name} isn't on both sides."),
 			NoLines::NotText => format!("{name} isn't text."),
 			NoLines::TooLarge => format!("{name} is too large to choose line by line."),
+			NoLines::NotAsWritten if self.is_in_change => {
+				format!("Gooey can't tell which lines in {name} belong to the conflicts.")
+			}
 			NoLines::NotAsWritten if self.has_marks.is_none() => {
 				format!("{name} is gone from the disk. Use This brings it back.")
 			}
@@ -1013,7 +1225,7 @@ impl WholeView {
 	}
 
 	fn picture(&self, column: Half, cx: &App) -> Div {
-		let picture = self.pictures[column as usize].as_ref();
+		let picture = self.pictures.get(column.place()).and_then(Option::as_ref);
 		let missing = || {
 			let missing = self.missing(column);
 			missing.unwrap_or_else(|| String::from("This image can't be shown"))
@@ -1028,23 +1240,23 @@ impl WholeView {
 			.p_4()
 			.text_center()
 			.children(picture.map(|picture| ImageSide::picture(column.id(), picture, cx)))
-			.child(Side::small(("caption", column as usize), caption, cx).pt_2())
+			.child(Side::small(("caption", column.place()), caption, cx).pt_2())
 	}
 }
 
 impl Render for WholeView {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let theme = cx.theme();
-		let cards = Half::ALL.map(|column| {
+		let cards = self.columns().map(|column| {
 			let missing = self.missing(column);
 			let label = match missing {
 				Some(_) => "Delete File",
 				None => "Use This",
 			};
-			let button = ConflictView::button("whole", column as usize, label)
+			let button = ConflictView::button("whole", column.place(), label)
 				.off(self.is_busy)
 				.on_click(cx.listener(move |_, _, _, cx| cx.emit(UseWhole::Side(column))));
-			self.sides[column as usize].card(column, missing, button, cx)
+			self.sides[column.place()].card(column, missing, button, cx)
 		});
 		let keep = self.has_marks.map(|has_marks| {
 			let marks = has_marks.then_some("The file still has conflict marks.");
@@ -1081,12 +1293,12 @@ impl Render for WholeView {
 				.child(Text::new("why".into(), self.reason().into()))
 		});
 		let pictures =
-			has_pictures.then(|| div().flex().gap_3().px_3().children(Half::ALL.map(|column| self.picture(column, cx))));
+			has_pictures.then(|| div().flex().gap_3().px_3().children(self.columns().map(|column| self.picture(column, cx))));
 		v_flex()
 			.size_full()
 			.bg(theme.background)
 			.child(Side::heading(&self.path, None, cx))
-			.child(Side::cards(cards, cx))
+			.child(Side::cards(cards.collect(), cx))
 			.children(keep)
 			.child(div().id("whole").flex_1().min_h_0().overflow_y_scroll().children(reason).children(pictures))
 	}
@@ -1100,7 +1312,7 @@ mod tests {
 			git::{Conflicted, Credit, Credits, Half, NoLines, Pick, Solution},
 			sandbox::{Random, Sandbox},
 			ui::{Gooey, image_heading::ImageHeading, message_images::MessageImages},
-			vcs::{BlamedCommit, Conflict, Person},
+			vcs::{BlamedCommit, Conflict, LineKind, Person},
 		},
 		gpui::{
 			App, AppContext, Context, Entity, IntoElement, ListOffset, Modifiers, MouseDownEvent, MouseUpEvent,
@@ -1203,12 +1415,6 @@ mod tests {
 		}
 	}
 
-	impl Line {
-		fn bytes(self, file: &Conflicted) -> &[u8] {
-			&file.disk[self.start..self.end]
-		}
-	}
-
 	#[test]
 	fn of_test_rows_without_an_open_conflict_are_the_file_that_is_written() {
 		let sandbox = Sandbox::new();
@@ -1245,6 +1451,32 @@ mod tests {
 	}
 
 	#[test]
+	fn compared_test_kept_lines_with_the_removed_or_the_added_ones_are_the_old_or_the_new_part() {
+		let sandbox = Sandbox::new();
+		let mut random = Random(5);
+		let mut file = sandbox.random_conflict(&mut random, 1);
+		for _ in 0..200 {
+			file.disk.clear();
+			let mut part = |lines: u64| {
+				let start = file.disk.len();
+				for _ in 0..lines {
+					file.disk.extend([b"a\n", b"b\n", b"c\n"][random.next() as usize % 3]);
+				}
+				start..file.disk.len()
+			};
+			let (old, new) = (part(7), part(5));
+			let (old, new) = (Line::all(&file.disk, old, 1), Line::all(&file.disk, new, 1));
+			let compared = Line::compared(&file, &old, &new);
+			let without = |gone: LineKind| {
+				let left = compared.iter().filter(|(kind, _)| *kind != gone);
+				left.flat_map(|(_, line)| line.bytes(&file).to_vec()).collect::<Vec<_>>()
+			};
+			let bytes = |lines: &[Line]| lines.iter().flat_map(|line| line.bytes(&file).to_vec()).collect::<Vec<_>>();
+			assert_eq!((without(LineKind::Added), without(LineKind::Removed)), (bytes(&old), bytes(&new)));
+		}
+	}
+
+	#[test]
 	fn of_test_pick_changes_only_its_conflict() {
 		let sandbox = Sandbox::new();
 		let mut random = Random(2);
@@ -1272,7 +1504,7 @@ mod tests {
 		let count = file.conflicts.len();
 		let versions = [Pick::Here, Pick::There].map(|pick| file.with(&vec![pick; count]).expect("a pick for each"));
 		let check = |column: Half, line: Line| {
-			let mut lines = versions[column as usize].split(|byte| *byte == b'\n');
+			let mut lines = versions[column.place()].split(|byte| *byte == b'\n');
 			let shown = line.bytes(&file);
 			assert_eq!(lines.nth(line.number - 1), Some(shown.strip_suffix(b"\n").unwrap_or(shown)), "{column:?} {line:?}");
 		};

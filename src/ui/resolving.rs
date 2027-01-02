@@ -3,19 +3,22 @@ use {
 		changed_image::ImageChange,
 		conflict_view::{ConflictView, UseWhole, WholeView},
 		conflicts::{Side, Waits},
+		copied::CopiedLine,
 		image_heading::ImageHeading,
 		message_images::MessageImages,
 		session::{Refreshed, Session},
 	},
 	crate::{
-		git::{Action, Conflicted, Half, NoLines, Repository, Sides, Solution},
-		vcs::{self, Failure, FileState, VersionContent},
+		command::{Invocation, ShellWord},
+		git::{self, Action, Conflicted, Half, IndexEntry, NoLines, Sides, Solution},
+		jj::{self, Choices, Opened, Resolution, Solved, Target},
+		vcs::{self, Commit, Failure, FileState, Version, VersionContent},
 	},
 	gpui::{
-		App, AppContext, Context, Entity, ImageFormat, IntoElement, ParentElement, Pixels, Render, RenderImage, Styled,
-		Subscription, SvgRenderer, Task, Text, Window, div,
+		App, AppContext, Context, Div, Entity, ImageFormat, IntoElement, ParentElement, Pixels, Render, RenderImage,
+		Styled, Subscription, SvgRenderer, Task, Text, Window, div, prelude::*,
 	},
-	gpui_component::ActiveTheme,
+	gpui_component::{ActiveTheme, v_flex},
 	std::{
 		collections::BTreeMap,
 		path::{Path, PathBuf},
@@ -23,12 +26,21 @@ use {
 	},
 };
 
-/// what git says about a file in conflict when it is asked
+/// what git or jj says about a file in conflict when it is asked
 enum Found {
 	Lines(Conflicted),
-	Whole(NoLines, Sides),
+	Whole(NoLines, Whole),
 	/// a submodule, or something in the place of the file that no side can be written over
 	Nothing,
+	/// a file of a change, which brings the names of its sides along
+	InChange(Opened),
+}
+
+/// what each side has of a file that is taken as a whole
+#[derive(Clone, PartialEq)]
+enum Whole {
+	OnDisk(Box<Sides>),
+	InChange(Vec<Option<IndexEntry>>),
 }
 
 /// a file in conflict that has been on screen, which holds what was picked in it
@@ -40,11 +52,13 @@ enum Shown {
 	},
 	Whole {
 		view: Entity<WholeView>,
-		file: Box<Sides>,
+		file: Whole,
 		_kept: (Subscription, Task<()>),
 	},
 	/// nothing can be picked, and the panel has the commands for it
 	Panel,
+	/// the same in a change, with the commit that each side can be taken from in a terminal, as far as jj names it
+	Apart(Vec<(Side, Option<String>)>),
 	Failed(Failure),
 }
 
@@ -52,6 +66,8 @@ enum Shown {
 /// what was picked in the other files stays for the way back to them, as long as nothing about them changes
 pub struct Resolving {
 	session: Entity<Session>,
+	/// the change of jj that the files are in, and nothing for the working copy of git
+	change: Option<Target>,
 	/// the one that is on screen, if one is
 	path: Option<PathBuf>,
 	files: BTreeMap<PathBuf, Shown>,
@@ -61,42 +77,83 @@ pub struct Resolving {
 	_subscriptions: [Subscription; 2],
 }
 
+impl Whole {
+	/// the file of one side, if that has it
+	fn version(&self, half: Half) -> Option<Version> {
+		match self {
+			Self::OnDisk(sides) => sides.version(half),
+			Self::InChange(sides) => {
+				let entry = sides.get(half.place())?.as_ref()?;
+				Some(Version::Stored(entry.blob.clone()))
+			}
+		}
+	}
+
+	/// how many sides there are
+	fn count(&self) -> usize {
+		match self {
+			Self::OnDisk(_) => 2,
+			Self::InChange(sides) => sides.len(),
+		}
+	}
+}
+
 impl Found {
-	async fn read(repository: Repository, path: PathBuf) -> Result<Self, Failure> {
+	async fn read_change(repository: jj::Repository, target: Target, path: PathBuf) -> Result<Self, Failure> {
+		let commit = repository.commit_of(&target).await?;
+		repository.conflict_in(&commit, &path).await.map(Self::InChange)
+	}
+
+	async fn read(repository: git::Repository, path: PathBuf) -> Result<Self, Failure> {
 		let reason = match repository.conflicted(&path).await? {
 			Ok(file) => return Ok(Self::Lines(file)),
 			Err(reason) => reason,
 		};
 		let sides = repository.sides(&path).await?;
-		Ok(sides.map_or(Self::Nothing, |sides| Self::Whole(reason, sides)))
+		Ok(sides.map_or(Self::Nothing, |sides| Self::Whole(reason, Whole::OnDisk(Box::new(sides)))))
 	}
 }
 
 impl Resolving {
 	pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
 		let refreshed = cx.subscribe(&session, |this, session, _: &Refreshed, cx| {
-			// a status that could not be read says nothing about the files
-			if let Some(status) = session.read(cx).status.ready() {
+			// a status that could not be read says nothing about the files, and none says anything about a change
+			if this.change.is_none()
+				&& let Some(status) = session.read(cx).status.ready()
+			{
 				let files = status.files.iter();
 				let files = files.filter(|file| matches!(file.state, FileState::Conflicted(_)));
-				let files = files.map(|file| &file.path).collect::<Vec<_>>();
-				this.files.retain(|path, _| files.contains(&path));
-				let picked =
-					this.files.keys().filter(|path| this.path.as_ref() != Some(*path) && this.solution(path, cx).is_some());
-				let picked = picked.cloned().collect::<Vec<_>>();
-				let rereading = picked.into_iter().map(|path| this.read(path, cx));
-				this._rereading = rereading.collect();
+				let files = files.map(|file| file.path.clone()).collect::<Vec<_>>();
+				this.keep(&files, cx);
 			}
 		});
 		let changed = cx.observe(&session, |this, _, cx| this.set_busy(cx));
 		Self {
 			session,
+			change: None,
 			path: None,
 			files: BTreeMap::new(),
 			_reading: Task::ready(()),
 			_rereading: Vec::new(),
 			_subscriptions: [refreshed, changed],
 		}
+	}
+
+	/// the same for the files that a change of jj has in conflict, whoever shows it says which ones those are
+	pub fn in_change(session: Entity<Session>, change: Target, cx: &mut Context<Self>) -> Self {
+		Self { change: Some(change), ..Self::new(session, cx) }
+	}
+
+	pub fn has_picks(&self, cx: &App) -> bool {
+		self.files.values().any(|shown| matches!(shown, Shown::Lines { view, .. } if view.read(cx).has_picks()))
+	}
+
+	/// lets go of every file but these, and looks again at the ones with picks that are out of sight
+	pub fn keep(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+		self.files.retain(|path, _| files.contains(path));
+		let picked = self.files.keys().filter(|path| self.path.as_ref() != Some(*path) && self.is_picked(path, cx));
+		let picked = picked.cloned().collect::<Vec<_>>();
+		self._rereading = picked.into_iter().map(|path| self.read(path, cx)).collect();
 	}
 
 	/// brings a file on screen, or looks again at the one that is there, or takes it off where no file in conflict is
@@ -108,12 +165,14 @@ impl Resolving {
 	}
 
 	fn read(&self, path: PathBuf, cx: &mut Context<Self>) -> Task<()> {
-		let Some(repository) = self.session.read(cx).repository.git().cloned() else {
-			return Task::ready(());
+		let repository = &self.session.read(cx).repository;
+		let read = match (repository.git().cloned(), repository.jj().cloned().zip(self.change.clone())) {
+			(Some(repository), _) => cx.background_spawn(Found::read(repository, path.clone())),
+			(None, Some((repository, change))) => cx.background_spawn(Found::read_change(repository, change, path.clone())),
+			(None, None) => return Task::ready(()),
 		};
-		let read = Found::read(repository, path.clone());
 		cx.spawn(async move |this, cx| {
-			let found = cx.background_spawn(read).await;
+			let found = read.await;
 			// the window may have closed while git was asked
 			this.update(cx, |this, cx| this.take(path, found, cx)).ok();
 		})
@@ -121,9 +180,32 @@ impl Resolving {
 
 	/// takes in what git said about a file, where everything that is on screen stays unless it is another one now
 	fn take(&mut self, path: PathBuf, found: Result<Found, Failure>, cx: &mut Context<Self>) {
-		let sides = Waits::of(&self.session, cx).map(|waits| waits.sides);
-		let Some(sides) = sides else {
-			return;
+		let (found, sides, originals) = match found {
+			Ok(Found::InChange(opened)) => {
+				let count = opened.sides.len();
+				let named = |labels: &[jj::Label]| {
+					let sides = labels.iter().enumerate().map(|(place, label)| Side::labeled(label, place, count));
+					sides.collect::<Vec<_>>()
+				};
+				let (sides, originals) = (named(&opened.sides), named(&opened.originals));
+				let found = match opened.choices {
+					Choices::Nothing => {
+						let commits = opened.sides.into_iter().map(|label| label.change.map(|(_, hash)| hash));
+						self.files.insert(path, Shown::Apart(sides.into_iter().zip(commits).collect()));
+						cx.notify();
+						return;
+					}
+					Choices::Lines(file) => Found::Lines(file),
+					Choices::Whole(reason, file) => Found::Whole(reason, Whole::InChange(file)),
+				};
+				(Ok(found), sides, originals)
+			}
+			// what failed has no sides
+			found if self.change.is_some() => (found, Vec::new(), Vec::new()),
+			found => match Waits::of(&self.session, cx) {
+				Some(waits) => (found, Vec::from(waits.sides), Vec::new()),
+				None => return,
+			},
 		};
 		let shown = match (found, self.files.remove(&path)) {
 			// it is solved by now, and the refresh that says so is on its way
@@ -131,21 +213,21 @@ impl Resolving {
 			(Err(error), _) => Shown::Failed(error),
 			(Ok(Found::Lines(file)), Some(Shown::Lines { view, _kept })) => {
 				match view.update(cx, |view, cx| view.after(file.clone(), sides, cx)) {
-					Some(after) => self.lines(file, after, cx),
+					Some(after) => self.lines(file, after.made_from(originals), cx),
 					None => Shown::Lines { view, _kept },
 				}
 			}
 			(Ok(Found::Lines(file)), _) => {
-				let view = ConflictView::new(file.clone(), sides);
+				let view = ConflictView::new(file.clone(), sides).made_from(originals);
 				self.lines(file, view, cx)
 			}
 			(Ok(Found::Whole(reason, now)), Some(Shown::Whole { view, file, _kept }))
-				if *file == now && view.read(cx).is_about(reason, &sides) =>
+				if file == now && view.read(cx).is_about(reason, &sides) =>
 			{
 				Shown::Whole { view, file, _kept }
 			}
 			(Ok(Found::Whole(reason, file)), _) => self.whole(path.clone(), reason, file, sides, cx),
-			(Ok(Found::Nothing), _) => Shown::Panel,
+			(Ok(Found::Nothing | Found::InChange(_)), _) => Shown::Panel,
 		};
 		self.files.insert(path, shown);
 		self.set_busy(cx);
@@ -157,7 +239,13 @@ impl Resolving {
 		let repository = self.session.read(cx).repository.git().cloned();
 		let view = cx.new(|_| view);
 		let resolves = cx.subscribe(&view, |this, _, solution: &Solution, cx| {
-			this.begin(Action::Resolve(Box::new(solution.clone())), cx);
+			let action = match (&this.change, solution) {
+				(Some(target), Solution::Lines(file, picks)) => {
+					this.solved(target, &file.path, Solved::Lines(file.clone(), picks.clone()))
+				}
+				_ => Action::Resolve(Box::new(solution.clone())).into(),
+			};
+			this.begin(action, cx);
 		});
 		let reads = view.update(cx, |_, cx| {
 			cx.spawn(async move |view, cx| {
@@ -171,15 +259,35 @@ impl Resolving {
 		Shown::Lines { view, _kept: (resolves, reads) }
 	}
 
-	fn whole(&self, path: PathBuf, reason: NoLines, file: Sides, sides: [Side; 2], cx: &mut Context<Self>) -> Shown {
+	/// what takes a file of a change out of its conflict
+	fn solved(&self, target: &Target, path: &Path, solved: Solved) -> vcs::Action {
+		let resolution = Resolution { target: target.clone(), path: path.to_path_buf(), solved };
+		jj::Action::Resolve(Box::new(resolution)).into()
+	}
+
+	fn whole(&self, path: PathBuf, reason: NoLines, file: Whole, sides: Vec<Side>, cx: &mut Context<Self>) -> Shown {
 		let repository = self.session.read(cx).repository.clone();
 		let is_named = ImageChange::names_an_image(&path);
 		let (kept, used) = (path.clone(), file.clone());
-		let view = cx.new(|_| WholeView::new(path, file.conflict(), reason, sides, file.has_marks));
+		let view = match (&file, <[Side; 2]>::try_from(sides)) {
+			(Whole::OnDisk(file), Ok(sides)) => WholeView::new(path, file.conflict(), reason, sides, file.has_marks),
+			(_, sides) => {
+				let has = (0..file.count()).map(|place| file.version(Half::at(place)).is_some()).collect::<Vec<_>>();
+				WholeView::in_change(path, &has, reason, sides.map_or_else(|sides| sides, Vec::from))
+			}
+		};
+		let view = cx.new(|_| view);
 		let resolves = cx.subscribe(&view, move |this, _, whole: &UseWhole, cx| {
-			let action = match whole {
-				UseWhole::Side(half) => Action::Resolve(Box::new(Solution::Whole(used.clone(), *half))),
-				UseWhole::OnDisk => Action::Stage(vec![kept.clone()]),
+			let action = match (whole, &used, &this.change) {
+				(UseWhole::Side(half), Whole::OnDisk(file), _) => {
+					Action::Resolve(Box::new(Solution::Whole(Sides::clone(file), *half))).into()
+				}
+				(UseWhole::Side(half), Whole::InChange(file), Some(target)) => {
+					this.solved(target, &kept, Solved::Whole(file.clone(), *half))
+				}
+				(UseWhole::OnDisk, Whole::OnDisk(_), _) => Action::Stage(vec![kept.clone()]).into(),
+				// a change has no file of its own on the disk
+				_ => return,
 			};
 			this.begin(action, cx);
 		});
@@ -187,25 +295,28 @@ impl Resolving {
 		let reads = view.update(cx, |_, cx| {
 			cx.spawn(async move |view, cx| {
 				let pictures = cx.background_spawn(async move {
-					let picture = |half| Self::picture(&repository, &read, half, is_named, renderer.clone());
-					[picture(Half::Here).await, picture(Half::There).await]
+					let mut pictures = Vec::new();
+					for place in 0..read.count() {
+						let version = read.version(Half::at(place));
+						pictures.push(Self::picture(&repository, version, is_named, renderer.clone()).await);
+					}
+					pictures
 				});
 				let pictures = pictures.await;
 				view.update(cx, |view, cx| view.set_pictures(pictures, cx)).ok();
 			})
 		});
-		Shown::Whole { view, file: Box::new(file), _kept: (resolves, reads) }
+		Shown::Whole { view, file, _kept: (resolves, reads) }
 	}
 
 	/// the file of a side, where it is an image, which only the name says of an svg
 	async fn picture(
 		repository: &vcs::Repository,
-		file: &Sides,
-		half: Half,
+		version: Option<Version>,
 		is_named: bool,
 		renderer: SvgRenderer,
 	) -> Option<Arc<RenderImage>> {
-		let content = repository.content(&file.version(half)?).await;
+		let content = repository.content(&version?).await;
 		let Ok(VersionContent::Bytes(bytes)) = content else {
 			return None;
 		};
@@ -227,7 +338,7 @@ impl Resolving {
 		}
 	}
 
-	fn begin(&self, action: Action, cx: &mut Context<Self>) {
+	fn begin(&self, action: vcs::Action, cx: &mut Context<Self>) {
 		self.session.update(cx, |session, cx| {
 			session.act(action, cx);
 		});
@@ -243,7 +354,7 @@ impl Resolving {
 				Shown::Whole { view, .. } => {
 					view.update(cx, |view, cx| view.set_busy(is_busy, cx));
 				}
-				Shown::Panel | Shown::Failed(_) => {}
+				Shown::Panel | Shown::Apart(_) | Shown::Failed(_) => {}
 			}
 		}
 	}
@@ -260,12 +371,47 @@ impl Resolving {
 		})
 	}
 
+	fn is_picked(&self, path: &Path, cx: &App) -> bool {
+		self.solution(path, cx).is_some()
+	}
+
 	/// what is picked in a file, once every conflict of it has a pick
 	fn solution(&self, path: &Path, cx: &App) -> Option<Solution> {
 		match self.files.get(path)? {
 			Shown::Lines { view, .. } => view.read(cx).solution(),
 			_ => None,
 		}
+	}
+
+	/// what the sides of a file are that jj only takes as a whole, and how to go on with it
+	fn apart(&self, sides: &[(Side, Option<String>)], cx: &App) -> Div {
+		const LINES: [&str; 4] = ["take side 1", "take side 2", "take side 3", "take side 4"];
+		let path = self.path.as_deref().unwrap_or(Path::new("")).to_string_lossy();
+		let file = format!("root-file:{}", Invocation::quoted(&path));
+		let change = match &self.change {
+			Some(Target::Change(name) | Target::Commit(name)) => Commit::short(name),
+			_ => "@",
+		};
+		let mut lines = LINES.into_iter();
+		let sides = sides.iter().enumerate().map(|(place, (side, commit))| {
+			let command = commit.as_ref().zip(lines.next()).map(|(commit, line)| {
+				let command = format!("jj restore --from {commit} --into {change} {}", ShellWord(file.as_bytes()));
+				CopiedLine::new(line, command.into())
+			});
+			v_flex()
+				.gap_1()
+				.child(side.beside(Half::at(place), side.detail.clone().unwrap_or_default(), cx))
+				.children(command)
+		});
+		let why = "One side of this file is a link, a folder or a submodule, or the sides can't be told apart. jj has no way \
+		           to resolve that here. Each of these commands takes the file from one side, so run one of them in Terminal.";
+		v_flex()
+			.debug_selector(|| String::from("apart"))
+			.p_4()
+			.gap_4()
+			.text_sm()
+			.child(div().text_color(cx.theme().muted_foreground).child(Text::new("why".into(), why.into())))
+			.children(sides)
 	}
 
 	fn as_picked(&self, action: Action, cx: &App) -> Vec<Action> {
@@ -298,6 +444,7 @@ impl Render for Resolving {
 			Some(Shown::Lines { view, .. }) => pane.child(view.clone()),
 			Some(Shown::Whole { view, .. }) => pane.child(view.clone()),
 			Some(Shown::Panel) => pane.children(Waits::of(&self.session, cx).map(|waits| waits.panel(cx))),
+			Some(Shown::Apart(sides)) => pane.child(self.apart(sides, cx)),
 			Some(Shown::Failed(error)) => pane.child(message(error.to_string(), theme.danger)),
 			None => pane.child(message(String::from("Loading conflicts\u{2026}"), theme.muted_foreground)),
 		}
@@ -415,7 +562,7 @@ mod tests {
 			let pictured = repository.into();
 			for (half, expected) in [(Half::Here, (height, width)), (Half::There, (width, height))] {
 				let renderer = SvgRenderer::new(Arc::new(()));
-				let picture = Resolving::picture(&pictured, &sides, half, false, renderer);
+				let picture = Resolving::picture(&pictured, sides.version(half), false, renderer);
 				let size = smol::block_on(picture).expect(kind).size(0);
 				let size = (size.width.0.to_string(), size.height.0.to_string());
 				let expected = (String::from(expected.0), String::from(expected.1));

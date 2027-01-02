@@ -7,6 +7,7 @@ use {
 		push_view::PushWanted,
 		question::Question,
 		remote_questions::RemoteTask,
+		resolve_view::ResolveWanted,
 		rewrite_view::Way,
 		screen::{ScreenWanted, Topic},
 		session::Session,
@@ -35,6 +36,8 @@ pub enum CommitMenu {
 	/// goes on with a change that is there, which only jj does
 	Edit,
 	Describe,
+	/// shows the files that a change has in conflict
+	Resolve,
 	Split,
 	Squash,
 	Rebase,
@@ -108,7 +111,7 @@ impl CommitMenu {
 	const OF_JJ: [&'static [Self]; 7] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
 		&[Self::New, Self::Edit],
-		&[Self::Describe, Self::Split, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
+		&[Self::Resolve, Self::Describe, Self::Split, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
 		&[Self::Evolution],
 		&[Self::CreateBranch, Self::CreateTag],
@@ -134,6 +137,7 @@ impl CommitMenu {
 			Self::New => String::from("New Change on Top"),
 			Self::Edit => of_change("Edit"),
 			Self::Describe => format!("{}\u{2026}", of_change("Describe")),
+			Self::Resolve => String::from("Resolve Conflicts\u{2026}"),
 			Self::Split => format!("{}\u{2026}", of_change("Split")),
 			Self::Squash => format!("{}\u{2026}", of_change("Squash")),
 			Self::Rebase => format!("{}\u{2026}", of_change("Rebase")),
@@ -166,6 +170,7 @@ impl CommitMenu {
 			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
 			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
 			Self::Describe => Chosen::Describe(commit.hash.clone()),
+			Self::Resolve => Chosen::Show(Topic::Resolve(ResolveWanted { target: Self::target(commit), path: None })),
 			Self::Split => Chosen::Show(Topic::Rewrite(Way::Split, Self::target(commit))),
 			Self::Squash => Chosen::Show(Topic::Rewrite(Way::Squash, Self::target(commit))),
 			Self::Evolution => Chosen::Show(Topic::Evolution(Self::target(commit))),
@@ -224,7 +229,7 @@ impl CommitMenu {
 			// nothing of it is missing there, and the opposite of the current change would be undone by that very change
 			Self::Merge => commit.revision.as_ref().is_some_and(|revision| revision.is_below),
 			Self::Revert => commit.revision.is_some() && is_head(),
-			Self::Describe | Self::Split | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
+			Self::Describe | Self::Resolve | Self::Split | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
 			_ => false,
 		}
 	}
@@ -255,13 +260,15 @@ impl CommitMenu {
 		let (moves_head, checked_out) = (open.moves_head(), open.status.ready().map(|status| &status.head));
 		// nobody made the first change of all, and nothing but a new one on top can come of it
 		let is_root = commit.revision.as_ref().is_some_and(|revision| revision.change.is_root());
+		let is_conflicted = commit.revision.as_ref().is_some_and(|revision| revision.is_conflicted);
+		let is_there = |entry: Self| (!is_root || entry.is_for_root()) && (is_conflicted || entry != Self::Resolve);
 		let session = session.downgrade();
 		let head = Session::head_in_words(&session, cx);
 		for (number, group) in groups.iter().enumerate() {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in group.iter().filter(|entry| !is_root || entry.is_for_root()) {
+			for entry in group.iter().filter(|entry| is_there(**entry)) {
 				let (commit, session) = (commit.clone(), session.clone());
 				let is_off = entry.is_off(&commit, checked_out, moves_head);
 				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(is_off);
@@ -348,6 +355,7 @@ mod tests {
 				"Copy Commit Details",
 				"New Change on Top",
 				edit,
+				"Resolve Conflicts\u{2026}",
 				describe,
 				"Split \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Squash \u{201c}kkkkkkkk/1\u{201d}\u{2026}",

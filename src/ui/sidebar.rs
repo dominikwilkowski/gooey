@@ -34,7 +34,7 @@ pub enum Mark {
 	/// so many files have changes
 	Files(usize),
 	Stashes(usize),
-	/// git waits here for me to go on
+	/// git waits here for me to go on, or the current change of jj has files in conflict
 	Waits,
 	/// a remote names this branch as its default, or the one that this branch of mine follows, which stands
 	/// in a quiet word of its own

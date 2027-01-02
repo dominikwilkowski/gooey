@@ -225,7 +225,8 @@ impl Side {
 	}
 
 	/// a picture on a checkered ground, with a point for each pixel or less where it would not fit
-	pub fn picture(name: &'static str, drawn: &Arc<RenderImage>, cx: &App) -> Stateful<Div> {
+	pub fn picture(name: impl Into<SharedString>, drawn: &Arc<RenderImage>, cx: &App) -> Stateful<Div> {
+		let name = name.into();
 		let [width, height] = {
 			let size = drawn.size(0);
 			[size.width, size.height].map(|side| u32::from(side) as f32)
@@ -235,8 +236,8 @@ impl Side {
 		let theme = cx.theme();
 		let frame = div().absolute().inset(px(-1.)).border_1();
 		div()
-			.id(name)
-			.debug_selector(|| format!("image {name}"))
+			.id(name.clone())
+			.debug_selector(move || format!("image {name}"))
 			.relative()
 			.mx_auto()
 			.w(px(width))

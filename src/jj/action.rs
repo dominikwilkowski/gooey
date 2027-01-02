@@ -1,5 +1,7 @@
 use {
-	super::{Named, Naming, Part, Parts, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
+	super::{
+		Named, Naming, Part, Parts, Push, Remoting, Repository, Resolution, Restored, Seen, Step, operations::Operation,
+	},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -82,6 +84,8 @@ pub enum Action {
 	Name(Naming),
 	Remote(Remoting),
 	Restore(Restored),
+	/// takes a file of any change out of its conflict
+	Resolve(Box<Resolution>),
 	Trash(Vec<PathBuf>),
 	Ignore(NewPattern, PatternFile),
 	/// takes a file into the current change that jj leaves out because of its size
@@ -216,6 +220,9 @@ impl Action {
 			Self::Name(naming) => naming.described(),
 			Self::Remote(remoting) => remoting.described(),
 			Self::Restore(restored) => (["Restoring", "Restored", "Restore failed:"], restored.what.clone()),
+			Self::Resolve(resolution) => {
+				(["Resolving", "Resolved", "Resolve failed:"], resolution.path.to_string_lossy().into_owned())
+			}
 			Self::Trash(files) => {
 				let what = match &files[..] {
 					[file] => file.display().to_string(),
@@ -367,6 +374,7 @@ impl Repository {
 			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
 			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
 			Action::Restore(restored) => self.restore_files(&restored, &alone).await,
+			Action::Resolve(resolution) => self.resolve_file(&resolution, &alone).await,
 			Action::Trash(files) => self.trash_files(&files, &alone).await,
 			Action::Ignore(new, file) => self.ignore_files(&new, file, &alone).await,
 			Action::Track(file) => {
@@ -593,7 +601,7 @@ impl Repository {
 		self.ask(|folder| Self::log_of(folder, template, target.every())).await
 	}
 
-	fn log_of(folder: &Path, template: &'static str, revset: String) -> Invocation {
+	pub(super) fn log_of(folder: &Path, template: &str, revset: String) -> Invocation {
 		let log = Invocation::jj(Effect::Reads, folder, &["log", "--no-graph"]);
 		log.option("--template", template).option("--revisions", revset)
 	}

@@ -15,8 +15,10 @@ use {
 		message_images::MessageImages,
 		message_view::MessageView,
 		off::Off,
+		resolve_view::{ResolveView, ResolveWanted},
 		row_menu::{Outline, RowMenu},
 		row_selection::{DrawnRow, SelectedRows, Spot},
+		screen::{ScreenWanted, Topic},
 		session::{Loaded, Session},
 		sideways::Sideways,
 		stashes::DraggedStash,
@@ -27,7 +29,7 @@ use {
 	},
 	crate::{
 		git::StashedFile,
-		jj,
+		jj::{self, Conflicts},
 		vcs::{
 			self, Body, Change, ChangeId, Commit, Details, DraftFile, Failure, FileDiff, Immutable, LineKind, Person,
 			Revision, Tool,
@@ -36,8 +38,8 @@ use {
 	gpui::{
 		AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HitboxBehavior,
 		Hsla, IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-		SharedString, Styled, Subscription, Task, TextLayout, Window, canvas, div, linear_color_stop, linear_gradient,
-		point, prelude::*, px, relative, size,
+		SharedString, Styled, StyledText, Subscription, Task, TextLayout, Window, canvas, div, linear_color_stop,
+		linear_gradient, point, prelude::*, px, relative, size,
 	},
 	gpui_base::{SelectableText, TextSelectionHandle},
 	gpui_component::{
@@ -186,6 +188,8 @@ struct Content {
 	files: Vec<ChangedFile>,
 	summary: SharedString,
 	is_merge: bool,
+	/// what is in conflict, where jj says that something is
+	conflicts: Option<Conflicts>,
 }
 
 impl Content {
@@ -201,6 +205,7 @@ impl Content {
 			files: files.iter().map(ChangedFile::of).collect(),
 			summary: SharedString::from(Self::summary(files)),
 			is_merge: details.parents.len() > 1,
+			conflicts: None,
 		}
 	}
 
@@ -577,6 +582,13 @@ impl Changeset {
 					files.extend(repository.changes_of(OsStr::new(beside), &[]).await?);
 				}
 				let mut content = Content::of(&details, &files, &TimeZone::system());
+				content.conflicts = match (repository.jj(), &details.revision) {
+					(Some(jj), Some(revision)) if revision.is_conflicted => {
+						// the rest of the change shows also where this can't be told
+						jj.counted_conflicts_of(&jj::Target::Commit(details.hash.clone())).await.ok()
+					}
+					_ => None,
+				};
 				let kept = content.draft(&repository).map(|draft| draft.read());
 				content.has_draft = kept.is_some_and(|kept| {
 					kept != Default::default() && kept != MessageEditor::fields(&String::from_utf8_lossy(&details.message))
@@ -1299,6 +1311,96 @@ impl Changeset {
 	}
 }
 
+impl Changeset {
+	/// how many changes on top show before the rest is only a number
+	const ABOVE: usize = 8;
+
+	/// what is in conflict in a change, with the way to solve it here and what comes of that further up
+	fn conflicts(&self, shown: &Shown, content: &Content, cx: &App) -> Option<impl IntoElement + use<>> {
+		let (conflicts, theme) = (content.conflicts.as_ref()?, cx.theme());
+		let quiet = |words: String| div().text_sm().text_color(theme.muted_foreground).child(words);
+		let strong = |words: String| div().font_weight(FontWeight::MEDIUM).child(words);
+		let target = content.change.as_ref()?.target(&shown.commit);
+		let is_current = self.session.read(cx).is_current(&target);
+		let is_locked = conflicts.change.revision.as_ref().is_some_and(|revision| revision.immutable.is_some());
+		let files = conflicts.files.iter().enumerate().map(|(place, file)| {
+			let sides = Self::counted(file.sides, "side", "sides");
+			let count = file.conflicts.map(|count| format!("{}, ", Self::counted(count, "conflict", "conflicts")));
+			let more = count.unwrap_or_default() + &sides;
+			let (session, wanted) =
+				(self.session.downgrade(), ResolveWanted { target: target.clone(), path: Some(file.path.clone()) });
+			ResolveView::row(file, more, place, false, cx).rounded(theme.radius).when(!is_locked, |row| {
+				row.cursor_pointer().on_click(move |_, _, cx| {
+					session.update(cx, |_, cx| cx.emit(ScreenWanted(Topic::Resolve(wanted.clone())))).ok();
+				})
+			})
+		});
+		let files = v_flex().id("conflicts-of-change").gap_0p5().children(files);
+		let resolve = (!is_locked).then(|| {
+			let (session, wanted) = (self.session.downgrade(), ResolveWanted { target: target.clone(), path: None });
+			let button = Button::new("resolve-change").debug_selector(|| String::from("details Resolve"));
+			button.label("Resolve").primary().small().flex_none().on_click(move |_, _, cx| {
+				session.update(cx, |_, cx| cx.emit(ScreenWanted(Topic::Resolve(wanted.clone())))).ok();
+			})
+		});
+		let words = match (is_locked, is_current) {
+			(true, _) => "This change is immutable, so jj doesn't let you change it.",
+			(false, true) => "The result is saved in this change.",
+			(false, false) => "The result is saved in this change. You stay in your current change.",
+		};
+		let above = (!conflicts.above.is_empty()).then(|| {
+			let count = conflicts.above.len();
+			let counted = match count {
+				jj::Repository::ABOVE.. => format!("{count} or more changes on top are"),
+				1 => String::from("1 change on top is"),
+				_ => format!("{count} changes on top are"),
+			};
+			let rows = conflicts.above.iter().take(Self::ABOVE).map(|above| {
+				let change = above.change.short();
+				let id = StyledText::new(change.to_string()).with_highlights(change.looks(theme.blue));
+				let files = match &above.paths[..] {
+					[path] => path.to_string_lossy().into_owned(),
+					paths => Self::counted(paths.len(), "file", "files"),
+				};
+				let subject = FileRow::one_line(&above.change.described(&above.subject));
+				h_flex()
+					.gap_2()
+					.child(Icon::new(IconName::TriangleAlert).xsmall().flex_none().text_color(theme.danger))
+					.child(div().flex_none().font_family(theme.mono_font_family.clone()).text_xs().child(id))
+					.child(div().flex_1().truncate().child(subject))
+					.child(quiet(FileRow::one_line(&files).to_string()).flex_none().max_w(relative(0.4)).truncate())
+			});
+			let more = (count > Self::ABOVE).then(|| quiet(format!("and {} more", count - Self::ABOVE)));
+			v_flex()
+				.debug_selector(|| String::from("conflicts on top"))
+				.gap_1()
+				.child(strong(format!("{counted} in conflict in the same files")))
+				.children(rows)
+				.children(more)
+				.child(quiet(String::from(
+					"jj rebases these onto the result. One that changed the same lines can stay in conflict.",
+				)))
+		});
+		let heading = h_flex()
+			.gap_2()
+			.child(Icon::new(IconName::TriangleAlert).small().flex_none().text_color(theme.warning))
+			.child(strong(String::from("This change has a conflict")));
+		Some(
+			v_flex()
+				.debug_selector(|| String::from("conflicts of change"))
+				.flex_none()
+				.p_3()
+				.gap_3()
+				.border_t_1()
+				.border_color(theme.border)
+				.child(heading)
+				.child(files)
+				.child(h_flex().gap_3().child(quiet(String::from(words)).flex_1().min_w_0()).children(resolve))
+				.children(above),
+		)
+	}
+}
+
 impl Render for Changeset {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		self.settle_area(window, cx);
@@ -1413,6 +1515,7 @@ impl Render for Changeset {
 					.when(shown.is_long && self.area.is_none(), |details| {
 						details.child(h_flex().flex_none().px_3().py_2().child(all))
 					})
+					.children(self.conflicts(shown, content, cx))
 					.map(|details| match content.files.is_empty() {
 						true => details.child(Self::no_files(self.nothing(content), cx)),
 						false => details.child(Self::summary(shown, content, cx)).child(Self::files(shown, cx)),

@@ -68,6 +68,7 @@ mod remote_questions;
 mod repositories;
 mod repository_settings;
 mod reset;
+mod resolve_view;
 mod resolving;
 mod revset_names;
 mod revset_view;
