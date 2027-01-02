@@ -132,6 +132,12 @@ impl Operation {
 		self.workspace.is_empty() || self.workspace == workspace
 	}
 
+	/// the step that takes back what was done just now, on top of everything else
+	pub(super) fn taken_back(self) -> Option<Step> {
+		let to = self.before().map(String::from)?;
+		Some(Step { title: self.title(), leaves: self.leaves(), to, seen: self.id })
+	}
+
 	/// the remote that it pushed to
 	fn pushed_to(&self) -> Option<&str> {
 		self.description.strip_prefix("push ")?.rsplit_once(" to git remote ").map(|(_, remote)| remote)

@@ -310,6 +310,10 @@ impl Samples {
 		let entry = Self::ENTRY;
 		samples! {
 			Done::Quietly => [Done::Quietly],
+			Done::Made { .. } => ["", " and its bookmark topic"].map(|note| {
+				Done::Made { back: step("Abandon commit", None), note: String::from(note) }
+			}),
+			Done::NothingChanged => [Done::NothingChanged],
 			Done::Widened => [Done::Widened],
 			Done::Committed(_) => [Done::Committed(entry)],
 			Done::Concluded => [Done::Concluded],
@@ -604,6 +608,15 @@ impl Samples {
 			jj::Action::Push(_) => [jj::How::AsItIs, jj::How::MoveTo(change()), jj::How::New(change())].map(|how| {
 				jj::Action::Push(push(how))
 			}),
+			jj::Action::Rebase { .. } => [
+				jj::Action::Rebase { moved: jj::Moved::Source(change()), onto: jj::Target::Bookmark("main".into()) },
+			],
+			jj::Action::Merge(_) => [jj::Action::Merge(change())],
+			jj::Action::Abandon(_) => [jj::Action::Abandon(change())],
+			jj::Action::Revert(_) => [jj::Action::Revert(change())],
+			jj::Action::Duplicate { .. } => [
+				jj::Action::Duplicate { target: change(), onto: jj::Target::Current },
+			],
 			jj::Action::Track(_) => [jj::Action::Track(Self::path("film.mov"))],
 			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
 			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],

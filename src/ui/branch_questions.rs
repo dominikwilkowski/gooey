@@ -5,6 +5,7 @@ use {
 	},
 	crate::{
 		git::{Action, Hooks, MergeCommit, NewTag, OwnCommits, PushTo, Repository, Risk},
+		jj::{self, Moved, Target},
 		vcs::{Commit, Head, Place, References},
 	},
 	gpui::{App, WeakEntity, Window},
@@ -56,6 +57,34 @@ impl Question {
 			),
 		};
 		Some(Self::plain(title, text, confirm, rebase))
+	}
+
+	/// asks where changes of jj are moved to, which `what` names
+	pub fn rebase_jj(moved: Moved, what: &str) -> Self {
+		Self {
+			fields: vec![(Field::Bookmark, String::new())],
+			..Self::plain(
+				"Rebase",
+				format!("Rebases {what} onto the bookmark you pick. Undo takes it back."),
+				"Rebase",
+				jj::Action::Rebase { moved, onto: Target::Current },
+			)
+		}
+	}
+
+	/// asks where a copy of a change goes, which is empty right below the current one where that has all of it already
+	pub fn duplicate(target: Target, name: &str, is_below: bool) -> Self {
+		Self {
+			fields: vec![(Field::Bookmark, String::from(if is_below { "" } else { "@" }))],
+			..Self::plain(
+				"Duplicate Change",
+				format!(
+					"Puts a copy of \u{201c}{name}\u{201d} on top of the bookmark you pick. With @ it goes right below your current change, so its edits show up in your files."
+				),
+				"Duplicate",
+				jj::Action::Duplicate { target, onto: Target::Current },
+			)
+		}
 	}
 
 	/// asks for another name of a branch of mine

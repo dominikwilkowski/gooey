@@ -205,6 +205,13 @@ pub enum Done {
 	SteppedBack(Step),
 	/// an undo of jj was taken back, with the step that is there again
 	SteppedForward(Step),
+	/// something that jj did, with the step that takes it back and what else went with it
+	Made {
+		back: Step,
+		note: String,
+	},
+	/// jj had nothing to do
+	NothingChanged,
 	/// git did it and had something to say about it, as when an abort leaves a commit of mine where it is
 	GitSays(String),
 }
@@ -244,13 +251,15 @@ impl Display for Done {
 			| Self::Applied(_)
 			| Self::Configured(_)
 			| Self::Initialized(_)
-			| Self::Updated(_) => Ok(()),
+			| Self::Updated(_)
+			| Self::Made { .. } => Ok(()),
 			Self::Widened => formatter
 				.write_str("Also staged the newline added to the old last line. The lines after it can't be staged without it"),
 			Self::Found(news) => news.fmt(formatter),
 			Self::Pruned(_) => formatter.write_str("Pruned what's gone on the remote"),
 			Self::Stashed(_) => formatter.write_str("Stashed"),
 			Self::NothingStashed => formatter.write_str("Nothing to stash"),
+			Self::NothingChanged => formatter.write_str("Nothing changed"),
 			Self::AppliedWithConflicts { files, left, skipped, .. } => {
 				formatter.write_str(
 					"Applied, but some changes conflict. The files in conflict have both versions, and the stash stays in the list",

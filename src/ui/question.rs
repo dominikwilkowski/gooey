@@ -64,6 +64,8 @@ pub enum Field {
 	Stash,
 	/// a branch of mine or of a remote, and never the one that is checked out
 	Branch,
+	/// a bookmark of jj, here or on a remote
+	Bookmark,
 	LocalTag,
 	/// the words of a tag, which can be several lines
 	TagMessage,
@@ -97,6 +99,7 @@ impl Display for Field {
 			Self::BranchName => "Branch Name:",
 			Self::Stash => "Stash:",
 			Self::Branch => "Branch:",
+			Self::Bookmark => "Bookmark:",
 			Self::LocalTag => "Local Tag:",
 			Self::Address => "URL:",
 			Self::PushAddress => "Push URL:",
@@ -309,6 +312,8 @@ impl Question {
 	const LABEL: f32 = 104.;
 	/// what the list of remotes has for a fetch from each of them
 	const EVERY_REMOTE: &'static str = "All Remotes";
+	/// what the list of bookmarks has for the current change
+	const CURRENT: &'static str = "@";
 
 	/// a question that a yes or a no is the whole answer to
 	pub(super) fn plain(
@@ -500,8 +505,26 @@ impl Question {
 		Self { about, ..self }
 	}
 
+	/// what the fields start with
+	#[cfg(test)]
+	pub fn holds(&self) -> Vec<&str> {
+		self.fields.iter().map(|(_, holds)| holds.as_str()).collect()
+	}
+
 	/// the question with the names to choose from, which also tell where the name of a remote ends
 	pub fn among(mut self, references: References) -> Self {
+		// most of the time a rebase in jj goes to the trunk
+		if let [(Field::Bookmark, holds)] = &mut self.fields[..]
+			&& holds.is_empty()
+		{
+			let stands = |trunk: &&str| {
+				let mut mine = references.branches.iter();
+				mine.any(|bookmark| bookmark.name == **trunk && bookmark.also_at.is_none())
+			};
+			let mine = references.trunk().filter(stands).map(String::from);
+			let theirs = || references.shown(&References::full("refs/remotes", references.defaults.first()?));
+			*holds = mine.or_else(theirs).unwrap_or_default();
+		}
 		if let Some(about) = &self.about
 			&& let Some(shown) = references.shown(about)
 		{
@@ -923,6 +946,16 @@ impl Question {
 				let theirs = theirs.filter_map(|theirs| references.shown(&theirs));
 				mine.chain(theirs.map(SharedString::from)).collect()
 			}
+			Field::Bookmark => {
+				// one in conflict stands at two places
+				let mine = references.branches.iter().filter(|bookmark| bookmark.also_at.is_none());
+				let mine = mine.map(|bookmark| References::full("refs/heads", &bookmark.name));
+				let theirs = references.remote_branches.iter();
+				let every = mine.chain(theirs.map(|theirs| References::full("refs/remotes", &theirs.name)));
+				let every = every.filter_map(|full| references.shown(&full)).map(SharedString::from);
+				let copies = matches!(self.action, vcs::Action::Jj(jj::Action::Duplicate { .. }));
+				copies.then_some(SharedString::from(Self::CURRENT)).into_iter().chain(every).collect()
+			}
 			Field::LocalTag => references.tags.iter().map(|tag| shown(&tag.name)).collect(),
 			Field::Remote => {
 				let every = matches!(&self.action, vcs::Action::Git(Action::Fetch(_)) | vcs::Action::Jj(jj::Action::Fetch(_)));
@@ -1115,8 +1148,22 @@ impl Question {
 				};
 				Some(jj::Action::Fetch(remotes).into())
 			}
+			vcs::Action::Jj(jj::Action::Rebase { moved, .. }) => {
+				Some(jj::Action::Rebase { moved: moved.clone(), onto: self.destination(texts)? }.into())
+			}
+			vcs::Action::Jj(jj::Action::Duplicate { target, .. }) => {
+				Some(jj::Action::Duplicate { target: target.clone(), onto: self.destination(texts)? }.into())
+			}
 			// no other question about jj has a box or a field
 			action @ vcs::Action::Jj(_) => Some(action.clone()),
+		}
+	}
+
+	/// the bookmark that was chosen
+	fn destination(&self, texts: &[&str]) -> Option<jj::Target> {
+		match self.written(Field::Bookmark, texts)? {
+			Self::CURRENT => Some(jj::Target::Current),
+			bookmark => jj::Target::named(&self.references.branch(bookmark)?, &self.references),
 		}
 	}
 
@@ -3214,6 +3261,43 @@ mod tests {
 			let expected = (!remotes.is_empty()).then(|| vcs::Action::from(expected));
 			assert_eq!(question.chosen(&[], &[chosen]), expected, "{chosen}");
 		}
+	}
+
+	#[test]
+	fn among_test_jj_offers_every_bookmark_that_stands_at_one_place_and_starts_with_the_trunk() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj(&folder, &["bookmark", "create", "mine"]);
+		let mut references = sandbox.jj_references(&folder);
+		let target = |bookmark: &str| jj::Target::Bookmark(OsString::from(bookmark));
+		let moved = jj::Moved::Branch(jj::Target::Current);
+		let rebase = Question::rebase_jj(moved.clone(), "it").among(references.clone());
+		assert_eq!(rebase.holds(), ["main"]);
+		let listed = rebase.choices(Field::Bookmark).expect("a list");
+		assert!(
+			["main", "mine", "origin/topic"].iter().all(|name| listed.iter().any(|listed| listed == name)),
+			"{listed:?}"
+		);
+		assert!(!listed.iter().any(|name| name == "@"));
+		let onto = |onto| Some(vcs::Action::from(jj::Action::Rebase { moved: moved.clone(), onto }));
+		assert_eq!(rebase.chosen(&[], &["mine"]), onto(target("mine")));
+		let topic = jj::Target::RemoteBookmark { remote: OsString::from("origin"), name: OsString::from("topic") };
+		assert_eq!(rebase.chosen(&[], &["origin/topic"]), onto(topic));
+		assert_eq!(rebase.chosen(&[], &["gone"]), None);
+		let copy = |is_below| Question::duplicate(target("mine"), "it", is_below).among(references.clone());
+		assert_eq!(copy(false).holds(), ["@"]);
+		// what is below the current change would be empty there, so the trunk is the better guess
+		assert_eq!(copy(true).holds(), ["main"]);
+		let here = jj::Action::Duplicate { target: target("mine"), onto: jj::Target::Current };
+		assert_eq!(copy(false).chosen(&[], &["@"]), Some(here.into()));
+		let mine = references.branches.iter_mut().find(|bookmark| bookmark.name == "mine").expect("mine");
+		mine.also_at = Some(vec![String::from("elsewhere")]);
+		let torn = Question::rebase_jj(moved.clone(), "it").among(references.clone());
+		assert!(!torn.choices(Field::Bookmark).expect("a list").iter().any(|name| name == "mine"));
+		// a trunk in conflict is no place either, but its remote is
+		let main = references.branches.iter_mut().find(|bookmark| bookmark.name == "main").expect("main");
+		main.also_at = Some(vec![String::from("elsewhere")]);
+		assert_eq!(Question::rebase_jj(moved.clone(), "it").among(references).holds(), ["origin/main"]);
 	}
 
 	#[test]

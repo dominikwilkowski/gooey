@@ -1,5 +1,5 @@
 use {
-	super::{Push, Repository, Step},
+	super::{Push, Repository, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -7,9 +7,11 @@ use {
 	},
 	smol::{channel::Receiver, future},
 	std::{
-		ffi::OsString,
+		borrow::Cow,
+		ffi::{OsStr, OsString},
 		fs::File,
-		path::PathBuf,
+		os::unix::ffi::OsStrExt,
+		path::{Path, PathBuf},
 		sync::{
 			Arc,
 			atomic::{AtomicBool, Ordering},
@@ -39,6 +41,21 @@ pub enum Action {
 	/// gets what is new on these remotes, each in an operation of its own
 	Fetch(Vec<OsString>),
 	Push(Push),
+	/// puts changes on top of another one
+	Rebase {
+		moved: Moved,
+		onto: Target,
+	},
+	/// begins a new change on top of the current one and of another one
+	Merge(Target),
+	Abandon(Target),
+	/// puts a change that does the opposite right below the current one
+	Revert(Target),
+	/// puts a copy on top of another change, or right below the current one, where its files get here
+	Duplicate {
+		target: Target,
+		onto: Target,
+	},
 	/// takes a file into the current change that jj leaves out because of its size
 	Track(PathBuf),
 	/// lets go of every operation before this one, which no undo brings back
@@ -58,22 +75,68 @@ pub enum Target {
 	Change(String),
 	/// one version of a change that has several, which the letters would name all of
 	Commit(String),
+	Bookmark(OsString),
+	RemoteBookmark {
+		remote: OsString,
+		name: OsString,
+	},
+	Tag(OsString),
+}
+
+/// what a rebase moves
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+	/// this and everything around it that the destination doesn't have yet
+	Branch(Target),
+	/// this and everything on top of it
+	Source(Target),
 }
 
 impl Target {
+	/// what a branch, a remote branch or a tag stands for that is named in full
+	pub fn named(full: &OsStr, references: &References) -> Option<Self> {
+		let short = |kind: &[u8]| full.as_bytes().strip_prefix(kind).map(OsStr::from_bytes);
+		if let Some(bookmark) = short(b"refs/heads/") {
+			return Some(Self::Bookmark(bookmark.to_owned()));
+		}
+		if let Some(tag) = short(b"refs/tags/") {
+			return Some(Self::Tag(tag.to_owned()));
+		}
+		let name = short(b"refs/remotes/")?;
+		let place = references.place_of(references.remote_branches.iter().find(|branch| branch.name == name)?)?;
+		let name = OsStr::from_bytes(place.branch.as_bytes().strip_prefix(b"refs/heads/")?);
+		Some(Self::RemoteBookmark { name: name.to_owned(), remote: place.remote })
+	}
+
+	/// the one commit that it stands for, where jj itself refuses a name that stands for two
 	pub(super) fn revset(&self) -> String {
+		match self {
+			Self::Current | Self::Change(_) | Self::Commit(_) => self.every(),
+			_ => format!("exactly({}, 1)", self.every()),
+		}
+	}
+
+	/// the same, where a name in conflict stands for all of its places and one that is gone for none
+	fn every(&self) -> String {
 		match self {
 			Self::Current => String::from("@"),
 			Self::Change(letters) => format!("change_id({letters})"),
 			Self::Commit(hash) => format!("commit_id({hash})"),
+			Self::Bookmark(name) => format!("bookmarks({})", Repository::exactly(name)),
+			Self::RemoteBookmark { remote, name } => {
+				format!("remote_bookmarks({}, remote={})", Repository::exactly(name), Repository::exactly(remote))
+			}
+			Self::Tag(name) => format!("tags({})", Repository::exactly(name)),
 		}
 	}
 
-	/// the start of its name, which is all that a line has room for
-	fn short(&self) -> &str {
+	/// its name, or the start of it, which is all that a line has room for
+	fn short(&self) -> Cow<'_, str> {
 		match self {
-			Self::Current => "@",
-			Self::Change(name) | Self::Commit(name) => Commit::short(name),
+			Self::Current => Cow::from("@"),
+			Self::Change(name) | Self::Commit(name) => Cow::from(Commit::short(name)),
+			Self::Bookmark(name) | Self::Tag(name) => name.to_string_lossy(),
+			Self::RemoteBookmark { remote, name } => Cow::from(format!("{}@{}", name.display(), remote.display())),
 		}
 	}
 }
@@ -81,38 +144,43 @@ impl Target {
 impl Action {
 	/// a change in words, as far as it can be told before jj is asked
 	pub fn described(&self) -> Described {
-		let place;
+		let named = |target: &Target| target.short().into_owned();
 		let (words, what) = match self {
 			Self::Push(push) => {
-				place =
-					Place { remote: push.remote.clone(), branch: References::full("refs/heads", &push.bookmark) }.to_string();
-				(["Pushing", "Pushed", "Push failed:"], &place[..])
+				let branch = References::full("refs/heads", &push.bookmark);
+				(["Pushing", "Pushed", "Push failed:"], Place { remote: push.remote.clone(), branch }.to_string())
 			}
 			Self::Fetch(remotes) => {
-				let words = ["Fetching", "Fetched", "Fetch failed:"];
-				match &remotes[..] {
-					[remote] => (words, &*remote.to_string_lossy()),
-					_ => (words, "all remotes"),
-				}
+				let what = match &remotes[..] {
+					[remote] => remote.to_string_lossy().into_owned(),
+					_ => String::from("all remotes"),
+				};
+				(["Fetching", "Fetched", "Fetch failed:"], what)
 			}
-			Self::New(_) => (["Creating a new change", "Created a new change", "New failed:"], ""),
-			Self::Edit(target) => (["Editing", "Edited", "Edit failed:"], target.short()),
-			Self::Describe { target, .. } => (["Describing", "Described", "Describe failed:"], target.short()),
-			Self::Commit { change, .. } => (["Committing", "Committed", "Commit failed:"], Commit::short(change)),
-			Self::Track(file) => {
-				place = file.to_string_lossy().into_owned();
-				(["Tracking", "Tracked", "Track failed:"], &place[..])
+			Self::New(_) => (["Creating a new change", "Created a new change", "New failed:"], String::new()),
+			Self::Edit(target) => (["Editing", "Edited", "Edit failed:"], named(target)),
+			Self::Describe { target, .. } => (["Describing", "Described", "Describe failed:"], named(target)),
+			Self::Commit { change, .. } => {
+				(["Committing", "Committed", "Commit failed:"], String::from(Commit::short(change)))
 			}
-			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], "older operations"),
-			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], &step.title[..]),
-			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], &step.title[..]),
+			Self::Rebase { moved: Moved::Branch(moved) | Moved::Source(moved), onto } => {
+				(["Rebasing", "Rebased", "Rebase failed:"], format!("{} onto {}", named(moved), named(onto)))
+			}
+			Self::Merge(target) => (["Merging", "Merged", "Merge failed:"], named(target)),
+			Self::Abandon(target) => (["Abandoning", "Abandoned", "Abandon failed:"], named(target)),
+			Self::Revert(target) => (["Reverting", "Reverted", "Revert failed:"], named(target)),
+			Self::Duplicate { target, .. } => (["Duplicating", "Duplicated", "Duplicate failed:"], named(target)),
+			Self::Track(file) => (["Tracking", "Tracked", "Track failed:"], file.to_string_lossy().into_owned()),
+			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], String::from("older operations")),
+			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], step.title.clone()),
+			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], step.title.clone()),
 		};
 		let reach = match self {
 			Self::Fetch(_) => Reach::Fetch,
 			Self::Push(_) => Reach::Push,
 			_ => Reach::Local,
 		};
-		Described { reach, words, what: String::from(what) }
+		Described { reach, words, what }
 	}
 
 	/// what it can bring with it
@@ -169,6 +237,65 @@ impl Repository {
 				failed.map_or(Ok(Done::Quietly), Err)
 			}
 			Action::Push(push) => self.push(&push, &alone, stopped).await.map(|()| Done::Pushed),
+			Action::Rebase { moved, onto } => {
+				let (what, moved) = match &moved {
+					Moved::Branch(moved) => ("--branch", moved),
+					Moved::Source(moved) => ("--source", moved),
+				};
+				self.check_that_it_is_one(moved).await?;
+				self.check_that_it_is_one(&onto).await?;
+				let rebase = Invocation::jj(Effect::Writes, self.folder(), &["rebase"]);
+				let rebase = rebase.option(what, moved.revset()).option("--onto", onto.revset());
+				self.run_as_a_step(rebase, String::new(), &alone).await
+			}
+			Action::Merge(target) => {
+				self.check_that_it_is_one(&target).await?;
+				// one that is below the current change already would be its parent twice
+				if !self.is_nowhere(format!("{} & ::{}", target.revset(), Self::CURRENT)).await? {
+					return Ok(Done::NothingChanged);
+				}
+				let new = Invocation::jj(Effect::Writes, self.folder(), &["new"]);
+				// one that stands on top has everything of the current change already
+				if !self.is_nowhere(format!("{} & {}::", target.revset(), Self::CURRENT)).await? {
+					let note = String::from(", which was on top already");
+					return self.run_as_a_step(new.operand(target.revset())?, note, &alone).await;
+				}
+				let merge = new.operand(Self::CURRENT)?.operand(target.revset())?;
+				self.run_as_a_step(merge, String::new(), &alone).await
+			}
+			Action::Abandon(target) => {
+				self.check_that_it_is_one(&target).await?;
+				let bookmarks = self
+					.ask_about(
+						&target,
+						"local_bookmarks.filter(|own| !own.conflict()).map(|own| stringify(own.name())).join(\"\\0\")",
+					)
+					.await?;
+				let bookmarks = String::from_utf8_lossy(&bookmarks);
+				let note = match bookmarks.matches('\0').count() {
+					_ if bookmarks.is_empty() => String::new(),
+					0 => format!(" and its bookmark {bookmarks}"),
+					_ => format!(" and its bookmarks {}", bookmarks.replace('\0', ", ")),
+				};
+				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["abandon"]).operand(target.revset())?;
+				self.run_as_a_step(abandon, note, &alone).await
+			}
+			Action::Revert(target) => {
+				self.check_that_it_is_one(&target).await?;
+				let (place, note) = self.beside_the_current().await?;
+				let revert = Invocation::jj(Effect::Writes, self.folder(), &["revert"]).option(place, "@");
+				self.run_as_a_step(revert.option("--revisions", target.revset()), note, &alone).await
+			}
+			Action::Duplicate { target, onto } => {
+				self.check_that_it_is_one(&target).await?;
+				self.check_that_it_is_one(&onto).await?;
+				let (place, note) = match onto {
+					Target::Current => self.beside_the_current().await?,
+					_ => ("--onto", String::new()),
+				};
+				let duplicate = Invocation::jj(Effect::Writes, self.folder(), &["duplicate"]).option(place, onto.revset());
+				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
+			}
 			Action::Track(file) => {
 				let track = Invocation::jj(Effect::Writes, self.folder(), &["file", "track", "--include-ignored"]);
 				self.run_quietly(track.operand(Self::fileset(&file))?, &alone).await?;
@@ -186,6 +313,15 @@ impl Repository {
 		}
 	}
 
+	/// where a copy comes in so that the files have it at once, and what the card says about it
+	/// below a merge it would take over both parents, and the merge would be none anymore
+	async fn beside_the_current(&self) -> Result<(&'static str, String), Failure> {
+		Ok(match self.is_nowhere(String::from("@ & merges()")).await? {
+			true => ("--insert-before", String::new()),
+			false => ("--insert-after", String::from(" on top of your merge")),
+		})
+	}
+
 	/// a command that is about one change
 	async fn run_on(&self, command: &'static str, target: &Target, alone: &Arc<File>) -> Result<Done, Failure> {
 		self.check_that_it_is_one(target).await?;
@@ -197,6 +333,17 @@ impl Repository {
 	pub(super) async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
+	}
+
+	/// a command that moves changes or names, which the card says with a way back
+	/// `note` stands behind what the card says by itself
+	async fn run_as_a_step(&self, asked: Invocation, note: String, alone: &Arc<File>) -> Result<Done, Failure> {
+		let before = self.latest_operation().await?;
+		self.run_quietly(asked, alone).await?;
+		let newest = self.operations("@", 1).await?.pop();
+		// an editor can save in between, and its edits are not what this did
+		let back = newest.filter(|newest| newest.id != before && !newest.is_save).and_then(Operation::taken_back);
+		Ok(back.map_or(Done::NothingChanged, |back| Done::Made { back, note }))
 	}
 
 	/// a command that reaches a remote, with the git that i chose instead of the first one that jj would find, which
@@ -256,7 +403,13 @@ impl Repository {
 			return Ok(());
 		}
 		let found = self.ask_about(target, "if(self.hidden(), \"-\", \"+\")").await?;
-		if found == b"+" { Ok(()) } else { Err(Failure::RewrittenSince) }
+		match (target, &found[..]) {
+			(Target::Change(_) | Target::Commit(_), b"+") => Ok(()),
+			(Target::Change(_) | Target::Commit(_), _) => Err(Failure::RewrittenSince),
+			(_, b"") => Err(Failure::NameGone),
+			// jj has its own words for a name that is in conflict
+			_ => Ok(()),
+		}
 	}
 
 	/// refuses to write over a description that nobody has seen here
@@ -266,15 +419,19 @@ impl Repository {
 	}
 
 	async fn ask_about(&self, target: &Target, template: &'static str) -> Result<Vec<u8>, Failure> {
-		let log = |folder: &_| Invocation::jj(Effect::Reads, folder, &["log", "--no-graph"]);
-		self.ask(|folder| log(folder).option("--template", template).option("--revisions", target.revset())).await
+		self.ask(|folder| Self::log_of(folder, template, target.every())).await
+	}
+
+	fn log_of(folder: &Path, template: &'static str, revset: String) -> Invocation {
+		let log = Invocation::jj(Effect::Reads, folder, &["log", "--no-graph"]);
+		log.option("--template", template).option("--revisions", revset)
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use {
-		super::{Action, Target},
+		super::{Action, Moved, Target},
 		crate::{
 			command::{Effect, Invocation},
 			jj::{HeldBack, Step},
@@ -283,7 +440,7 @@ mod tests {
 		},
 		smol::channel,
 		std::{
-			ffi::OsString,
+			ffi::{OsStr, OsString},
 			fs,
 			path::{Path, PathBuf},
 			process, thread,
@@ -411,6 +568,214 @@ mod tests {
 		let version = sandbox.jj_id(&folder, "@");
 		assert_eq!(sandbox.jj_apply(&folder, Action::New(Target::Commit(version.clone()))), Ok(Done::Quietly));
 		assert_eq!(sandbox.jj_id(&folder, "@-"), version);
+	}
+
+	impl Done {
+		/// the way back that a card of it has
+		fn back(self) -> Step {
+			match self {
+				Done::Made { back, .. } => back,
+				other => panic!("{other:?}"),
+			}
+		}
+	}
+
+	impl Sandbox {
+		/// what stands below a change
+		fn jj_parents(&self, folder: &Path, revset: &str) -> Vec<String> {
+			let log = ["log", "--no-graph", "--template", "parents.map(|parent| parent.commit_id()).join(\" \")"];
+			let log = Invocation::jj(Effect::Reads, folder, &log).option("--revisions", revset);
+			let parents = String::from_utf8(self.run(log).output).expect("text");
+			parents.split(' ').map(String::from).collect()
+		}
+
+		/// two lines of work that both begin at a base, where i am on top of the first one
+		fn jj_two_lines(&self, name: &str) -> (PathBuf, [Target; 3]) {
+			let folder = self.jj_repository(name);
+			for subject in ["base", "one"] {
+				self.jj_commit(&folder, subject);
+			}
+			self.jj(&folder, &["new", "subject(base)"]);
+			for subject in ["two", "three"] {
+				self.jj_commit(&folder, subject);
+			}
+			self.jj(&folder, &["new", "subject(one)"]);
+			let targets = ["subject(one)", "subject(two)", "subject(three)"];
+			let targets = targets.map(|revset| Target::Change(self.jj_change(&folder, revset)));
+			(folder, targets)
+		}
+	}
+
+	#[test]
+	fn apply_test_rebase_moves_what_was_asked_and_its_step_brings_it_back() {
+		let sandbox = Sandbox::new();
+		let (folder, [one, two, three]) = sandbox.jj_two_lines("rebased");
+		let id = |revset: &str| sandbox.jj_id(&folder, revset);
+		let before = id("subject(three)");
+		// everything around it goes along, and only what is on top of it
+		for (moved, lowest) in [(Moved::Branch(three.clone()), "two"), (Moved::Source(three), "three")] {
+			let words = format!("{moved:?}");
+			let done = sandbox.jj_apply(&folder, Action::Rebase { moved, onto: one.clone() }).expect("rebased");
+			assert_eq!(sandbox.jj_parents(&folder, &format!("subject({lowest})")), [id("subject(one)")], "{words}");
+			assert!(matches!(sandbox.jj_apply(&folder, Action::Undo(done.back())), Ok(Done::SteppedBack(_))), "{words}");
+			assert_eq!(id("subject(three)"), before, "{words}");
+		}
+		let again =
+			Action::Rebase { moved: Moved::Source(two), onto: Target::Change(sandbox.jj_change(&folder, "subject(base)")) };
+		let states = sandbox.jj_states(&folder);
+		assert_eq!(sandbox.jj_apply(&folder, again), Ok(Done::NothingChanged));
+		assert_eq!(sandbox.jj_states(&folder), states);
+	}
+
+	#[test]
+	fn apply_test_merge_brings_both_lines_together_and_leaves_out_an_empty_current_change() {
+		let sandbox = Sandbox::new();
+		let (folder, [one, _, three]) = sandbox.jj_two_lines("merged");
+		let id = |revset: &str| sandbox.jj_id(&folder, revset);
+		// what i have already is not merged once more
+		assert_eq!(sandbox.jj_apply(&folder, Action::Merge(one)), Ok(Done::NothingChanged));
+		let parents = [id("subject(one)"), id("subject(three)")];
+		sandbox.jj_apply(&folder, Action::Merge(three.clone())).expect("merged").back();
+		assert_eq!(sandbox.jj_parents(&folder, "@"), parents);
+		assert!(folder.join("one.txt").exists() && folder.join("three.txt").exists());
+		sandbox.jj(&folder, &["new", "subject(one)"]);
+		fs::write(folder.join("edit"), "1").expect("a file");
+		let current = sandbox.jj_change(&folder, "@");
+		sandbox.jj_apply(&folder, Action::Merge(three)).expect("merged").back();
+		assert_eq!(sandbox.jj_parents(&folder, "@"), [id(&current), id("subject(three)")]);
+		assert!(folder.join("edit").exists());
+	}
+
+	#[test]
+	fn apply_test_copies_leave_a_merge_whole_and_a_change_on_top_needs_none() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let parents = |revset: &str| sandbox.jj_parents(&folder, revset).len();
+		for name in ["one", "two"] {
+			sandbox.jj(&folder, &["new", "main", "--message", name]);
+			fs::write(folder.join(name), "1\n").expect("written");
+		}
+		sandbox.jj(&folder, &["new", "subject(one)", "subject(two)", "--message=merge"]);
+		let (one, merge) = (sandbox.jj_change(&folder, "subject(one)"), sandbox.jj_change(&folder, "@"));
+		let one = Target::Change(one);
+		for copies in [Action::Revert(one.clone()), Action::Duplicate { target: one, onto: Target::Current }] {
+			let Ok(Done::Made { note, .. }) = sandbox.jj_apply(&folder, copies) else { panic!("no step") };
+			assert_eq!(note, " on top of your merge");
+			assert_eq!((sandbox.jj_change(&folder, "@"), parents("@")), (merge.clone(), 2));
+		}
+		// the newest copy is on top of everything else
+		let top = Target::Change(sandbox.jj_change(&folder, "latest(heads(all()))"));
+		let Ok(Done::Made { note, .. }) = sandbox.jj_apply(&folder, Action::Merge(top.clone())) else { panic!("no step") };
+		assert_eq!(note, ", which was on top already");
+		assert_eq!(parents("@"), 1);
+		let Target::Change(top) = top else { unreachable!() };
+		assert_eq!(sandbox.jj_change(&folder, "@-"), top);
+	}
+
+	#[test]
+	fn apply_test_abandon_names_the_bookmarks_that_go_along_and_its_step_brings_all_of_it_back() {
+		let sandbox = Sandbox::new();
+		let (folder, [one, two, _]) = sandbox.jj_two_lines("abandoned");
+		sandbox.jj(&folder, &["bookmark", "create", "alone", "--revision", "subject(two)"]);
+		let id = || sandbox.jj_id(&folder, "subject(two)");
+		let before = id();
+		let done = sandbox.jj_apply(&folder, Action::Abandon(two.clone())).expect("abandoned");
+		let Done::Made { back, note } = done else { panic!("{done:?}") };
+		assert_eq!(note, " and its bookmark alone");
+		let commits = smol::block_on(sandbox.open_jj(&folder).history(0, 1000)).expect("a history");
+		assert!(!commits.iter().any(|commit| commit.subject == "two"));
+		sandbox.jj_apply(&folder, Action::Undo(back)).expect("undone");
+		assert_eq!((id(), sandbox.jj_id(&folder, "alone")), (before.clone(), before));
+		sandbox.jj(&folder, &["bookmark", "create", "beside", "--revision", "subject(two)"]);
+		// jj refuses to write the same commit twice, which the same change within one second would be
+		thread::sleep(Duration::from_secs(1));
+		let done = sandbox.jj_apply(&folder, Action::Abandon(two)).expect("abandoned");
+		assert!(matches!(&done, Done::Made { note, .. } if note == " and its bookmarks alone, beside"), "{done:?}");
+		let done = sandbox.jj_apply(&folder, Action::Abandon(one)).expect("abandoned");
+		assert!(matches!(&done, Done::Made { note, .. } if note.is_empty()), "{done:?}");
+	}
+
+	#[test]
+	fn apply_test_abandon_of_the_current_change_with_an_unsaved_edit_can_be_undone_with_the_edit() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("edited");
+		let edit = folder.join("edit");
+		fs::write(&edit, "1").expect("a file");
+		let back = sandbox.jj_apply(&folder, Action::Abandon(Target::Current)).expect("abandoned").back();
+		assert!(!edit.exists());
+		sandbox.jj_apply(&folder, Action::Undo(back)).expect("undone");
+		assert_eq!(fs::read_to_string(&edit).expect("the file"), "1");
+	}
+
+	#[test]
+	fn apply_test_revert_and_copy_stand_below_the_current_change_and_keep_its_edits() {
+		let sandbox = Sandbox::new();
+		let (folder, [one, two, _]) = sandbox.jj_two_lines("below");
+		fs::write(folder.join("edit"), "1").expect("a file");
+		let current = sandbox.jj_change(&folder, "@");
+		sandbox.jj_apply(&folder, Action::Revert(one.clone())).expect("reverted").back();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current);
+		assert!(!folder.join("one.txt").exists() && folder.join("edit").exists());
+		let copy = |onto| Action::Duplicate { target: two.clone(), onto };
+		sandbox.jj_apply(&folder, copy(Target::Current)).expect("a copy").back();
+		assert_eq!(sandbox.jj_change(&folder, "@"), current);
+		assert!(folder.join("two.txt").exists() && folder.join("edit").exists());
+		// one on top of another change leaves my files alone
+		sandbox.jj_apply(&folder, copy(one)).expect("a copy").back();
+		let copies = sandbox.jj_id(&folder, "children(subject(one)) & subject(two)");
+		assert_eq!(copies.len(), sandbox.jj_id(&folder, "@").len());
+	}
+
+	#[test]
+	fn apply_test_bookmarks_and_tags_are_found_by_their_names_and_by_nothing_else() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "mine");
+		let mine = sandbox.jj_id(&folder, "@-");
+		for command in [&["bookmark", "create", "to*", "--revision", "@-"][..], &["tag", "set", "v1", "--revision", "@-"]] {
+			sandbox.jj(&folder, command);
+		}
+		let new = |target| sandbox.jj_apply(&folder, Action::New(target)).map(|_| sandbox.jj_id(&folder, "@-"));
+		let named = |full: &str| Target::named(OsStr::new(full), &sandbox.jj_references(&folder)).expect("a target");
+		assert_eq!(new(named("refs/heads/to*")), Ok(mine.clone()));
+		assert_eq!(new(named("refs/tags/v1")), Ok(mine));
+		let topic = Target::RemoteBookmark { remote: OsString::from("origin"), name: OsString::from("topic") };
+		assert_eq!(named("refs/remotes/origin/topic"), topic);
+		assert_eq!(new(topic), Ok(sandbox.jj_id(&folder, "topic@origin")));
+		for gone in [Target::Bookmark(OsString::from("t")), Target::Tag(OsString::from("v"))] {
+			assert_eq!(new(gone), Err(Failure::NameGone));
+		}
+	}
+
+	#[test]
+	fn apply_test_pushed_bookmark_still_leads_to_its_commit_after_that_was_amended_here() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "mine");
+		sandbox.jj(&folder, &["bookmark", "create", "pushed", "--revision", "@-"]);
+		sandbox.jj(&folder, &["git", "push", "--bookmark", "pushed"]);
+		let there = sandbox.jj_id(&folder, "pushed@origin");
+		sandbox.jj(&folder, &["describe", "@-", "--message", "amended"]);
+		assert_ne!(sandbox.jj_id(&folder, "pushed"), there);
+		let target = Target::RemoteBookmark { remote: OsString::from("origin"), name: OsString::from("pushed") };
+		assert_eq!(sandbox.jj_apply(&folder, Action::New(target)), Ok(Done::Quietly));
+		assert_eq!(sandbox.jj_id(&folder, "@-"), there);
+	}
+
+	#[test]
+	fn apply_test_bookmark_in_conflict_is_refused_in_the_words_of_jj() {
+		let sandbox = Sandbox::new();
+		let (folder, [one, ..]) = sandbox.jj_two_lines("two places");
+		sandbox.jj(&folder, &["bookmark", "create", "torn", "--revision", "subject(one)"]);
+		sandbox.jj(&folder, &["bookmark", "set", "torn", "--revision", "subject(three)", "--allow-backwards"]);
+		sandbox.jj(
+			&folder,
+			&["--at-operation=@-", "bookmark", "set", "torn", "--revision", "subject(two)", "--allow-backwards"],
+		);
+		let torn = Target::Bookmark(OsString::from("torn"));
+		let rebase = Action::Rebase { moved: Moved::Source(one), onto: torn };
+		let refused = sandbox.jj_apply(&folder, rebase).expect_err("it stands at two changes");
+		assert!(refused.is_from_tool() && refused.to_string().contains("more than"), "{refused}");
 	}
 
 	#[test]

@@ -26,6 +26,10 @@ pub enum CommitMenu {
 	/// goes on with a change that is there, which only jj does
 	Edit,
 	Describe,
+	Rebase,
+	Merge,
+	Abandon,
+	Duplicate,
 	CheckOut,
 	Reset,
 	Revert,
@@ -78,8 +82,12 @@ impl CommitMenu {
 		&[Self::Reset, Self::Revert, Self::CherryPick],
 		&[Self::CreateBranch, Self::CreateTag],
 	];
-	const OF_JJ: [&'static [Self]; 2] =
-		[&[Self::CopyChange, Self::CopyHash, Self::CopyInfo], &[Self::New, Self::Edit, Self::Describe]];
+	const OF_JJ: [&'static [Self]; 4] = [
+		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
+		&[Self::New, Self::Edit],
+		&[Self::Describe, Self::Rebase, Self::Merge, Self::Abandon],
+		&[Self::Revert, Self::Duplicate],
+	];
 
 	fn groups(tool: Tool) -> &'static [&'static [Self]] {
 		match tool {
@@ -91,10 +99,7 @@ impl CommitMenu {
 	/// an entry that asks something first ends in three dots, as on a mac, and `head` is what is checked out
 	fn label(self, commit: &Commit, head: &str) -> String {
 		let named = |words: &str| format!("{words} \u{201c}{}\u{201d}", Commit::short(&commit.hash));
-		let of_change = |words: &str| {
-			let change = commit.revision.as_ref().map(|revision| revision.change.short().to_string());
-			format!("{words} \u{201c}{}\u{201d}", change.unwrap_or_default())
-		};
+		let of_change = |words: &str| format!("{words} \u{201c}{}\u{201d}", Self::short(commit));
 		match self {
 			Self::CopyChange => String::from("Copy Change ID"),
 			Self::CopyHash if commit.revision.is_some() => String::from("Copy Commit ID"),
@@ -103,8 +108,14 @@ impl CommitMenu {
 			Self::New => String::from("New Change on Top"),
 			Self::Edit => of_change("Edit"),
 			Self::Describe => format!("{}\u{2026}", of_change("Describe")),
+			Self::Rebase => format!("{}\u{2026}", of_change("Rebase")),
+			Self::Merge => format!("{} into the Current Change", of_change("Merge")),
+			Self::Abandon => of_change("Abandon"),
+			Self::Duplicate => format!("{}\u{2026}", of_change("Duplicate")),
 			Self::CheckOut => named("Check Out"),
 			Self::Reset => format!("{}\u{2026}", named(&format!("Reset {} to", BranchMenu::shortened(head)))),
+			// it is asked about in git alone, which can also leave it staged
+			Self::Revert if commit.revision.is_some() => of_change("Revert"),
 			Self::Revert => format!("{}\u{2026}", named("Revert")),
 			Self::CherryPick => format!("{}\u{2026}", named("Cherry-Pick")),
 			Self::CreateBranch => format!("{}\u{2026}", named("Create New Branch from")),
@@ -121,6 +132,17 @@ impl CommitMenu {
 			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
 			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
 			Self::Describe => Chosen::Describe(commit.hash.clone()),
+			Self::Rebase => {
+				let what = format!("\u{201c}{}\u{201d} and everything on top of it", Self::short(commit));
+				Chosen::Ask(Box::new(Question::rebase_jj(jj::Moved::Source(Self::target(commit)), &what)))
+			}
+			Self::Merge => Chosen::Act(jj::Action::Merge(Self::target(commit)).into()),
+			Self::Abandon => Chosen::Act(jj::Action::Abandon(Self::target(commit)).into()),
+			Self::Duplicate => {
+				let is_below = commit.revision.as_ref().is_some_and(|revision| revision.is_below);
+				Chosen::Ask(Box::new(Question::duplicate(Self::target(commit), &Self::short(commit), is_below)))
+			}
+			Self::Revert if commit.revision.is_some() => Chosen::Act(jj::Action::Revert(Self::target(commit)).into()),
 			Self::CheckOut => Chosen::Act(Action::CheckOut(OsString::from(&commit.hash)).into()),
 			Self::Reset => Chosen::Ask(Box::new(Question::reset(&commit.hash))),
 			Self::Revert => Chosen::Ask(Box::new(Question::revert(&commit.hash))),
@@ -133,6 +155,11 @@ impl CommitMenu {
 	/// the change id as jj takes it, also where the change has several versions
 	fn change(commit: &Commit) -> Option<String> {
 		commit.revision.as_ref().map(|revision| revision.change.to_string())
+	}
+
+	/// the start of the change id, as far as the lists show it
+	fn short(commit: &Commit) -> String {
+		commit.revision.as_ref().map(|revision| revision.change.short().to_string()).unwrap_or_default()
 	}
 
 	fn target(commit: &Commit) -> Target {
@@ -148,9 +175,16 @@ impl CommitMenu {
 		match self {
 			Self::Reset => moves_head,
 			Self::Edit => is_immutable() || is_head(),
-			Self::Describe => is_immutable(),
+			// nothing of it is missing there, and the opposite of the current change would be undone by that very change
+			Self::Merge => commit.revision.as_ref().is_some_and(|revision| revision.is_below),
+			Self::Revert => commit.revision.is_some() && is_head(),
+			Self::Describe | Self::Rebase | Self::Abandon => is_immutable(),
 			_ => false,
 		}
+	}
+
+	fn is_for_root(self) -> bool {
+		matches!(self, Self::CopyChange | Self::CopyHash | Self::CopyInfo | Self::New)
 	}
 
 	/// what the list shows of a commit, as text to paste somewhere
@@ -173,7 +207,7 @@ impl CommitMenu {
 		let open = session.read(cx);
 		let groups = Self::groups(open.repository.tool());
 		let (moves_head, checked_out) = (open.moves_head(), open.status.ready().map(|status| &status.head));
-		// nobody made the first change of all, and nobody can go on with it
+		// nobody made the first change of all, and nothing but a new one on top can come of it
 		let is_root = commit.revision.as_ref().is_some_and(|revision| revision.change.is_root());
 		let session = session.downgrade();
 		let head = Session::head_in_words(&session, cx);
@@ -181,7 +215,7 @@ impl CommitMenu {
 			if number > 0 {
 				menu = menu.separator();
 			}
-			for entry in group.iter().filter(|entry| !is_root || !matches!(entry, Self::Edit | Self::Describe)) {
+			for entry in group.iter().filter(|entry| !is_root || entry.is_for_root()) {
 				let (commit, session) = (commit.clone(), session.clone());
 				let is_off = entry.is_off(&commit, checked_out, moves_head);
 				let item = PopupMenuItem::new(entry.label(&commit, &head)).off(is_off);
@@ -252,7 +286,8 @@ mod tests {
 	#[test]
 	fn groups_test_jj_has_copies_and_what_goes_on_with_one_version_of_a_change() {
 		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: Some(1) };
-		let revision = Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let revision =
+			Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false, is_below: false };
 		let commit = Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
 		let entries = CommitMenu::groups(Tool::Jj).concat();
 		let labels = entries.iter().map(|entry| entry.label(&commit, "")).collect::<Vec<_>>();
@@ -260,7 +295,19 @@ mod tests {
 		let describe = "Describe \u{201c}kkkkkkkk/1\u{201d}\u{2026}";
 		assert_eq!(
 			labels,
-			["Copy Change ID", "Copy Commit ID", "Copy Commit Details", "New Change on Top", edit, describe]
+			[
+				"Copy Change ID",
+				"Copy Commit ID",
+				"Copy Commit Details",
+				"New Change on Top",
+				edit,
+				describe,
+				"Rebase \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+				"Merge \u{201c}kkkkkkkk/1\u{201d} into the Current Change",
+				"Abandon \u{201c}kkkkkkkk/1\u{201d}",
+				"Revert \u{201c}kkkkkkkk/1\u{201d}",
+				"Duplicate \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
+			]
 		);
 		let (copies, actions) = entries.split_at(3);
 		let version = || Target::Commit(commit.hash.clone());
@@ -282,7 +329,8 @@ mod tests {
 	#[test]
 	fn groups_test_menu_of_an_immutable_change_has_no_edit() {
 		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: None };
-		let revision = Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let revision =
+			Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false, is_below: false };
 		let of = |revision| Commit { revision: Some(Box::new(revision)), ..CommitMenu::odd() };
 		let mine = of(revision.clone());
 		let locked = of(Revision { immutable: Some(Immutable::InTrunk), ..revision });
@@ -297,6 +345,27 @@ mod tests {
 			CommitMenu::Edit.chosen(&mine, &TimeZone::UTC),
 			Chosen::Act(vcs::Action::Jj(jj::Action::Edit(Target::Change(letters)))) if letters == "k".repeat(32)
 		));
+	}
+
+	#[test]
+	fn is_off_test_change_below_the_current_one_is_not_merged_and_the_current_one_is_not_reverted() {
+		let change = ChangeId { letters: "k".repeat(32), unique: 2, offset: None };
+		let revision =
+			Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false, is_below: true };
+		let of =
+			|is_below| Commit { revision: Some(Box::new(Revision { is_below, ..revision.clone() })), ..CommitMenu::odd() };
+		let (below, beside) = (of(true), of(false));
+		let head = |commit: &str| Head::Change { commit: String::from(commit), change: "k".repeat(32), unique: 2 };
+		let (here, elsewhere) = (head(&below.hash), head("other"));
+		let is_off = |entry: CommitMenu, commit, head| entry.is_off(commit, Some(head), false);
+		assert!(is_off(CommitMenu::Merge, &below, &elsewhere) && !is_off(CommitMenu::Merge, &beside, &elsewhere));
+		assert!(is_off(CommitMenu::Revert, &below, &here) && !is_off(CommitMenu::Revert, &below, &elsewhere));
+		// in git both are there for every commit
+		assert!(!is_off(CommitMenu::Revert, &CommitMenu::odd(), &here));
+		for (commit, holds) in [(&below, ""), (&beside, "@")] {
+			let Chosen::Ask(question) = CommitMenu::Duplicate.chosen(commit, &TimeZone::UTC) else { panic!("a question") };
+			assert_eq!(question.holds(), [holds]);
+		}
 	}
 
 	#[test]

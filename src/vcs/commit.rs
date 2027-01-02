@@ -126,6 +126,7 @@ mod tests {
 				is_empty,
 				is_conflicted: false,
 				is_hidden: false,
+				is_below: false,
 			})),
 			..Commit::default()
 		};

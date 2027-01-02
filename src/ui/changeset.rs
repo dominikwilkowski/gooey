@@ -1745,8 +1745,14 @@ mod tests {
 	#[test]
 	fn details_test_change_and_commit_id_both_show() {
 		let change = |letter: &str, unique, offset| ChangeId { letters: letter.repeat(32), unique, offset };
-		let revision =
-			|change| Revision { change, immutable: None, is_empty: false, is_conflicted: false, is_hidden: false };
+		let revision = |change| Revision {
+			change,
+			immutable: None,
+			is_empty: false,
+			is_conflicted: false,
+			is_hidden: false,
+			is_below: false,
+		};
 		let parent = |change, words: &str| Parent { hash: "cd".repeat(20), change: Some((change, words.into())) };
 		let person = |when| Person { name: "Ada".into(), email: "ada@example.org".into(), when };
 		let mut details = Details {

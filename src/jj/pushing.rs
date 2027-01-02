@@ -63,6 +63,9 @@ impl Push {
 impl Repository {
 	/// how many changes of a push are listed, because the first one of a repository can bring all that there is
 	pub const LISTED: usize = 1000;
+	/// the current change, or the one below it while the current one is only there for the next edit
+	pub(super) const CURRENT: &'static str =
+		"coalesce(@ ~ (empty() & description(exact:\"\") & ~merges() & ~root()), @- ~ root(), @)";
 
 	/// a name as jj takes it where it would read a pattern
 	pub(super) fn exactly(name: &OsStr) -> String {
@@ -72,8 +75,7 @@ impl Repository {
 	/// what can be pushed of a change, and of the current one where none is named, or of the one below it while the
 	/// current one is only there for the next edit
 	pub async fn offer(&self, change: Option<&Target>) -> Result<Offer, Failure> {
-		let current = "coalesce(@ ~ (empty() & description(exact:\"\") & ~merges() & ~root()), @- ~ root(), @)";
-		let change = change.map_or_else(|| String::from(current), Target::revset);
+		let change = change.map_or_else(|| String::from(Self::CURRENT), Target::revset);
 		let change = self.changes(&change, 1).await?.pop().ok_or(Failure::RewrittenSince)?;
 		let here = format!("commit_id({})", change.hash);
 		let template = format!(
@@ -117,7 +119,7 @@ impl Repository {
 		Ok(Outgoing { changes, replaces })
 	}
 
-	async fn is_nowhere(&self, revset: String) -> Result<bool, Failure> {
+	pub(super) async fn is_nowhere(&self, revset: String) -> Result<bool, Failure> {
 		let log = |folder: &Path| Invocation::jj(Effect::Reads, folder, &["log", "--no-graph", "--template=commit_id"]);
 		Ok(self.ask(|folder| log(folder).option("--revisions", revset)).await?.is_empty())
 	}

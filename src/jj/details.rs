@@ -45,7 +45,9 @@ impl Details {
 	];
 
 	fn parse_shown(output: &[u8]) -> Option<Self> {
-		let fields = output.splitn(16, |byte| *byte == 0).collect::<Vec<_>>();
+		// the message is the last one and can hold anything
+		let count = Self::TEMPLATE.len() + Revision::TEMPLATE.len() + 1;
+		let fields = output.splitn(count, |byte| *byte == 0).collect::<Vec<_>>();
 		let [hash, parents, name, email, when, by, at, committed, ref revision @ .., message] = fields[..] else {
 			return None;
 		};

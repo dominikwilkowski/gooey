@@ -25,7 +25,7 @@ use {
 	},
 };
 pub use {
-	action::{Action, Target},
+	action::{Action, Moved, Target},
 	operations::{Operation, Step},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},

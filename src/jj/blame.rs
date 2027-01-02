@@ -49,7 +49,7 @@ impl Blame {
 				let hash = Field::hash(hash)?;
 				let author = Person::parse([next()?, next()?, next()?]);
 				let (summary, before) = (next()?, next()?);
-				let revision = [next()?, next()?, next()?, next()?, next()?, next()?, next()?];
+				let revision = Revision::TEMPLATE.iter().map(|_| next()).collect::<Option<Vec<_>>>()?;
 				commit = *places.entry(hash.clone()).or_insert(blame.commits.len());
 				if commit == blame.commits.len() {
 					// the first parent comes first, and a file that came from two of them began in neither

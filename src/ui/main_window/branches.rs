@@ -5,6 +5,7 @@ use {
 	},
 	crate::{
 		git::{Action, MergeCommit},
+		jj,
 		settings::Ticks,
 		ui::{
 			AddRemote, CreateNewTag, DeleteBranches, Merge, OpenInTerminal, PublishTag, QuickMerge, QuickRebase, Rebase,
@@ -194,7 +195,19 @@ impl MainWindow {
 	}
 
 	pub(super) fn rebase(&mut self, _: &Rebase, window: &mut Window, cx: &mut Context<Self>) {
-		self.ask_to_join(Question::rebase(""), window, cx);
+		match self.tool(cx) {
+			Tool::Git => self.ask_to_join(Question::rebase(""), window, cx),
+			Tool::Jj => {
+				// another window or a terminal can have gone elsewhere before there is an answer
+				let head = self.ready().and_then(|open| open.session.read(cx).status.ready()).map(|status| &status.head);
+				let current = match head {
+					Some(Head::Change { change, .. }) => jj::Target::Change(change.clone()),
+					_ => jj::Target::Current,
+				};
+				let moved = jj::Moved::Branch(current);
+				self.ask(Question::rebase_jj(moved, "the branch of your current change"), window, cx);
+			}
+		}
 	}
 
 	/// rebases onto what the checked-out branch follows, where a warning about others still comes first

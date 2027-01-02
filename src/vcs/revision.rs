@@ -93,6 +93,8 @@ pub struct Revision {
 	pub is_conflicted: bool,
 	/// whether it was replaced or abandoned, so that only its id still leads to it
 	pub is_hidden: bool,
+	/// whether the current change stands on top of it, or is it
+	pub is_below: bool,
 }
 
 impl Revision {

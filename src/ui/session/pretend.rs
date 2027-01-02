@@ -102,7 +102,12 @@ impl Session {
 				let activity = activity.find(|activity| activity.ticket == ticket);
 				// what leaves nothing to take back has no undo in its card either
 				let made = match done {
-					Done::Quietly | Done::Widened | Done::NothingStashed | Done::NothingToUndo | Done::PulledFirst => &[][..],
+					Done::Quietly
+					| Done::Widened
+					| Done::NothingStashed
+					| Done::NothingChanged
+					| Done::NothingToUndo
+					| Done::PulledFirst => &[][..],
 					Done::Undone(_) | Done::UndoneHereOnly(_) | Done::UndoneTo { .. } | Done::GitSays(_) => &[],
 					_ => &[Self::NO_ENTRY],
 				};

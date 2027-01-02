@@ -119,7 +119,7 @@ impl Activity {
 			Some(Ok(Done::Quietly | Done::Stashed(_))) if self.reach == Reach::Pull => {
 				return String::from("Already up to date");
 			}
-			Some(Ok(nothing @ Done::NothingStashed)) => return nothing.to_string(),
+			Some(Ok(nothing @ (Done::NothingStashed | Done::NothingChanged))) => return nothing.to_string(),
 			Some(Ok(_)) => done,
 			// what was asked for went through, and only what goes with it did not: a hook, some of my own changes that
 			// did not come back as they were, or the undo entry
@@ -229,13 +229,14 @@ impl Report {
 			| Done::NothingLeft { .. }
 			| Done::NothingToUndo => done.to_string(),
 			Done::WroteOver { .. } => format!("{}. {done}", activity.summary()),
+			Done::Made { note, .. } => activity.summary() + note,
 			_ => activity.summary(),
 		};
 		let undo = |entry: Option<&u64>| entry.map(|entry| Action::Undo(Some(*entry)).into());
 		let undo = match done {
 			Done::NothingLeft { next, .. } => undo(next.entries.first()),
 			Done::SteppedBack(step) => Some(jj::Action::Redo(step.clone()).into()),
-			Done::SteppedForward(step) => Some(jj::Action::Undo(step.clone()).into()),
+			Done::SteppedForward(step) | Done::Made { back: step, .. } => Some(jj::Action::Undo(step.clone()).into()),
 			_ => undo(made.first()),
 		};
 		Some(Self { words, undo })
@@ -915,6 +916,7 @@ impl Session {
 			Target::Current => true,
 			Target::Change(letters) => letters == change,
 			Target::Commit(hash) => hash == commit,
+			Target::Bookmark(_) | Target::RemoteBookmark { .. } | Target::Tag(_) => false,
 		}
 	}
 

@@ -1454,6 +1454,7 @@ impl MainWindow {
 					going("Push", IconName::ArrowUpFromLine, Box::new(Push)).enabled(self.can_push(cx)),
 				],
 				vec![new.enabled(self.ready().is_some())],
+				vec![going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx))],
 				vec![finder, terminal, activity, undo],
 			],
 		};
@@ -2065,9 +2066,9 @@ impl Render for MainWindow {
 				window
 					.on_action(cx.listener(Self::merge))
 					.on_action(cx.listener(Self::quick_merge))
-					.on_action(cx.listener(Self::rebase))
 					.on_action(cx.listener(Self::quick_rebase))
 			})
+			.when(self.can_join(cx), |window| window.on_action(cx.listener(Self::rebase)))
 			.when(self.can_push(cx), |window| window.on_action(cx.listener(Self::push)))
 			.when(is_git && self.ready().is_some(), |window| {
 				window
@@ -6433,7 +6434,7 @@ mod tests {
 				on.map(|(name, _)| name).collect::<Vec<_>>()
 			})
 		};
-		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Push Bookmark\u{2026}", "Describe\u{2026}"].map(String::from);
+		let of_jj = ["Fetch\u{2026}", "Quick Fetch", "Push Bookmark\u{2026}", "Rebase\u{2026}", "Describe\u{2026}"];
 		assert_eq!(on(&mut shown, &["Repository", "Working Copy"], Tool::Jj), of_jj);
 		let view = ["Show Repositories", "Show History", "Show Working Copy", "Show Settings", "Refresh"];
 		assert_eq!(on(&mut shown, &["View"], Tool::Jj), view);
@@ -6477,7 +6478,7 @@ mod tests {
 			let of_git = of_git.filter(|(_, action)| !window.is_action_available(&**action, cx));
 			of_git.filter_map(|(_, action)| Gooey::shortcut(&*action)).collect::<Vec<_>>()
 		});
-		assert!(keys.len() > 9, "{keys:?}");
+		assert!(keys.len() > 8, "{keys:?}");
 		for key in keys.iter().map(String::as_str).chain(["cmd-0"]) {
 			shown.cx.simulate_keystrokes(key);
 			shown.cx.run_until_parked();
@@ -6495,12 +6496,19 @@ mod tests {
 		let (folder, _) = sandbox.jj_clone();
 		let mut app = TestAppContext::single();
 		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
-		let of_both =
-			["toolbar Finder", "toolbar Terminal", "toolbar Activity", "toolbar Undo", "toolbar Fetch", "toolbar Push"];
+		let of_both = [
+			"toolbar Finder",
+			"toolbar Terminal",
+			"toolbar Activity",
+			"toolbar Undo",
+			"toolbar Fetch",
+			"toolbar Push",
+			"toolbar Rebase",
+		];
 		for name in of_both {
 			shown.place(name);
 		}
-		let of_git = ["toolbar Pull", "toolbar Merge", "toolbar Rebase"];
+		let of_git = ["toolbar Pull", "toolbar Merge"];
 		for name in of_git {
 			assert!(shown.cx.debug_bounds(name).is_none(), "{name}");
 		}
@@ -6588,6 +6596,35 @@ mod tests {
 			let label = shown.main.read_with(shown.cx, |main, cx| main.undo_button(cx));
 			label.filter(|label| *label != "Undo New empty commit")
 		});
+	}
+
+	#[test]
+	fn rebase_test_jj_moves_my_changes_onto_the_trunk_and_the_card_takes_it_back() {
+		let sandbox = Sandbox::new();
+		let (folder, elsewhere) = sandbox.jj_clone();
+		sandbox.jj_commit(&folder, "mine");
+		let before = sandbox.jj_id(&folder, "subject(mine)");
+		let newest = sandbox.pushed_from(&elsewhere, "theirs", "1\n");
+		sandbox.jj(&folder, &["git", "fetch"]);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		shown.click("toolbar Rebase", Modifiers::none());
+		assert!(shown.asks());
+		shown.cx.simulate_keystrokes("enter");
+		let words = |shown: &mut Shown| shown.session(|session| Some(session.report.clone()?.ok()?.words));
+		// by its id, because another change can be the current one by the time of the yes
+		let rebased = format!("Rebased {} onto main", &sandbox.jj_change(&folder, "@")[..8]);
+		shown.until("rebased", |shown| words(shown).filter(|words| *words == rebased));
+		assert_eq!(sandbox.jj_id(&folder, "subject(mine)-"), newest);
+		shown.click("undo reported", Modifiers::none());
+		shown.until("undone", |_| (sandbox.jj_id(&folder, "subject(mine)") == before).then_some(()));
+		// there is nothing to move a second time once it is there
+		for outcome in [&rebased[..], "Nothing changed"] {
+			shown.until("at rest", |shown| shown.main.update(shown.cx, |main, cx| main.can_join(cx)).then_some(()));
+			shown.click("toolbar Rebase", Modifiers::none());
+			shown.cx.simulate_keystrokes("enter");
+			shown.until(outcome, |shown| words(shown).filter(|words| words == outcome));
+		}
 	}
 
 	#[test]

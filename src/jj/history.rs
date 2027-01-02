@@ -55,7 +55,7 @@ impl ChangeId {
 }
 
 impl Revision {
-	pub(super) const TEMPLATE: [&'static str; 7] = [
+	pub(super) const TEMPLATE: [&'static str; 8] = [
 		ChangeId::TEMPLATE[0],
 		ChangeId::TEMPLATE[1],
 		ChangeId::TEMPLATE[2],
@@ -63,10 +63,11 @@ impl Revision {
 		"if(self.empty(), \"+\", \"-\")",
 		"if(self.conflict(), \"+\", \"-\")",
 		"if(self.hidden(), \"+\", \"-\")",
+		"if(self.contained_in(\"::@\"), \"+\", \"-\")",
 	];
 
 	pub(super) fn parse(fields: &[&[u8]]) -> Option<Self> {
-		let [letters, unique, offset, immutable, empty, conflict, hidden] = fields else {
+		let [letters, unique, offset, immutable, empty, conflict, hidden, below] = fields else {
 			return None;
 		};
 		let is = |flag: &[u8]| match flag {
@@ -80,6 +81,7 @@ impl Revision {
 			is_empty: is(empty)?,
 			is_conflicted: is(conflict)?,
 			is_hidden: is(hidden)?,
+			is_below: is(below)?,
 		})
 	}
 }
@@ -745,7 +747,7 @@ mod tests {
 
 	#[test]
 	fn parse_log_test_damaged_and_random_output_never_panics() {
-		let row = "\0abc123\0+def456 -789abc\0Name\0mail\0subject\x001700000000\0kxyz\x002\0\0trunk\0-\0-\0-";
+		let row = "\0abc123\0+def456 -789abc\0Name\0mail\0subject\x001700000000\0kxyz\x002\0\0trunk\0-\0-\0-\0+";
 		let good = format!("@    {row}\n|\\\n| ~  (elided revisions)\n");
 		let parsed = Commit::parse_log(good.as_bytes()).expect("a commit");
 		assert_eq!(parsed.len(), 1);

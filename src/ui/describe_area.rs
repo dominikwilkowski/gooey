@@ -154,6 +154,8 @@ impl DescribeArea {
 		match target {
 			Target::Current => "@",
 			Target::Change(name) | Target::Commit(name) => name,
+			// only a change itself has fields
+			Target::Bookmark(_) | Target::RemoteBookmark { .. } | Target::Tag(_) => "",
 		}
 	}
 
