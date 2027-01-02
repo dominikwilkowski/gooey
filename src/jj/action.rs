@@ -1,5 +1,5 @@
 use {
-	super::{Named, Naming, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
+	super::{Named, Naming, Parts, Push, Remoting, Repository, Restored, Seen, Step, operations::Operation},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
@@ -61,6 +61,12 @@ pub enum Action {
 	Squash {
 		from: Seen,
 		into: Seen,
+		message: String,
+	},
+	/// takes some of a change into one of its own below the rest, which keeps the description and the bookmarks
+	Split {
+		change: Seen,
+		parts: Parts,
 		message: String,
 	},
 	/// gives a change the files that it had in one of its versions, which is called by when that came to be
@@ -195,6 +201,7 @@ impl Action {
 			Self::Squash { from, into, .. } => {
 				(["Squashing", "Squashed", "Squash failed:"], format!("{} into {}", named(&from.target), named(&into.target)))
 			}
+			Self::Split { change, .. } => (["Splitting", "Split", "Split failed:"], named(&change.target)),
 			Self::RestoreVersion { target, when, .. } => {
 				(["Restoring", "Restored", "Restore failed:"], format!("{} as it was at {when}", named(target)))
 			}
@@ -346,6 +353,7 @@ impl Repository {
 				self.run_as_a_step(duplicate.operand(target.revset())?, note, &alone).await
 			}
 			Action::Squash { from, into, message } => self.squash(&from, &into, message, &alone).await,
+			Action::Split { change, parts, message } => self.split(&change, &parts, message, &alone).await,
 			Action::RestoreVersion { target, version, .. } => self.restore_version(&target, &version, &alone).await,
 			Action::Name(naming) => self.apply_to_names(naming, &alone, stopped).await,
 			Action::Remote(remoting) => self.apply_to_remotes(remoting, &alone).await,
@@ -512,7 +520,7 @@ impl Repository {
 
 	/// brings the state back that a step leads to, unless something was done since, and gives the step that leads here
 	/// again
-	async fn restore(&self, step: Step, alone: &Arc<File>) -> Result<Step, Failure> {
+	pub(super) async fn restore(&self, step: Step, alone: &Arc<File>) -> Result<Step, Failure> {
 		if self.latest_operation().await? != step.seen {
 			return Err(Failure::NotTheLastAction);
 		}

@@ -57,6 +57,8 @@ mod open_menu;
 mod openssh_choice;
 mod own_settings;
 mod palette;
+mod parts_picker;
+mod picks;
 mod preferences;
 mod push_view;
 mod question;

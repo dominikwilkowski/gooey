@@ -180,6 +180,7 @@ impl Samples {
 			Failure::RevsetSetElsewhere => [Failure::RevsetSetElsewhere],
 			Failure::MovedSince => [Failure::MovedSince],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
+			Failure::NotAsPicked(_) => [Failure::NotAsPicked(path())],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
 			Failure::NoSwitch(_) => [
 				NoSwitch::Changing,
@@ -654,6 +655,9 @@ impl Samples {
 			],
 			jj::Action::Squash { .. } => [
 				jj::Action::Squash { from: seen(), into: seen(), message: message() },
+			],
+			jj::Action::Split { .. } => [
+				jj::Action::Split { change: seen(), parts: jj::Parts::default(), message: message() },
 			],
 			jj::Action::RestoreVersion { .. } => [
 				jj::Action::RestoreVersion { target: change(), version: String::from(Self::HASH), when: String::from("noon") },

@@ -29,7 +29,7 @@ impl Repository {
 	/// how many operations are looked at to find an edit that was saved since a command was about to run
 	pub(super) const LOOKS_BACK: usize = 50;
 
-	fn filesets(asked: Invocation, files: &[PathBuf]) -> Result<Invocation, Failure> {
+	pub(super) fn filesets(asked: Invocation, files: &[PathBuf]) -> Result<Invocation, Failure> {
 		Ok(files.iter().try_fold(asked, |asked, file| asked.operand(Self::fileset(file)))?)
 	}
 

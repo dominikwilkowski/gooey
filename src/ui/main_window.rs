@@ -1473,12 +1473,15 @@ impl MainWindow {
 			}
 		});
 		let (rewritten, current) = (self.rewritten(cx), self.session().map(Entity::downgrade));
-		let has_target = rewritten.is_some();
-		let squash = ToolbarButton::new("Squash", IconName::Combine, move |_, window, cx| {
-			if let (Some(change), Some(session)) = (&rewritten, &current) {
-				Chosen::Show(Topic::Rewrite(Way::Squash, change.clone())).follow(session, window, cx);
-			}
-		});
+		let rewrites = |label, icon, way| {
+			let (rewritten, current) = (rewritten.clone(), current.clone());
+			let button = ToolbarButton::new(label, icon, move |_, window, cx| {
+				if let (Some(change), Some(session)) = (&rewritten, &current) {
+					Chosen::Show(Topic::Rewrite(way, change.clone())).follow(session, window, cx);
+				}
+			});
+			button.enabled(self.rewritten(cx).is_some())
+		};
 		let session = self.ready();
 		let session = session.map(|open| open.session.read(cx));
 		let has_badge =
@@ -1535,7 +1538,8 @@ impl MainWindow {
 				],
 				vec![
 					new.enabled(self.ready().is_some()),
-					squash.enabled(has_target),
+					rewrites("Split", IconName::Scissors, Way::Split),
+					rewrites("Squash", IconName::Combine, Way::Squash),
 					going("Rebase", IconName::Layers, Box::new(Rebase)).enabled(self.can_join(cx)),
 				],
 				vec![finder, terminal, activity, undo],
@@ -6616,7 +6620,7 @@ mod tests {
 			"toolbar Push",
 			"toolbar Rebase",
 		];
-		for name in of_both.into_iter().chain(["toolbar Squash"]) {
+		for name in of_both.into_iter().chain(["toolbar Split", "toolbar Squash"]) {
 			shown.place(name);
 		}
 		let of_git = ["toolbar Pull", "toolbar Merge"];

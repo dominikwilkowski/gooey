@@ -9,6 +9,7 @@ mod history;
 mod names;
 mod naming;
 mod operations;
+mod parts;
 mod pushing;
 mod reading;
 mod revsets;
@@ -36,10 +37,11 @@ pub use {
 	files::Restored,
 	naming::{Named, Naming, Remoting},
 	operations::{Operation, Step},
+	parts::{Part, Parts},
 	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
 	revsets::{Revset, Revsets},
-	rewriting::{Seen, Squashing},
+	rewriting::{Rewriting, Seen},
 };
 
 /// one repository of jj on disk and everything the app asks jj about it

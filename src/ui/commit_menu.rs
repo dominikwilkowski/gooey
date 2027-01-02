@@ -35,6 +35,7 @@ pub enum CommitMenu {
 	/// goes on with a change that is there, which only jj does
 	Edit,
 	Describe,
+	Split,
 	Squash,
 	Rebase,
 	Merge,
@@ -107,7 +108,7 @@ impl CommitMenu {
 	const OF_JJ: [&'static [Self]; 7] = [
 		&[Self::CopyChange, Self::CopyHash, Self::CopyInfo],
 		&[Self::New, Self::Edit],
-		&[Self::Describe, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
+		&[Self::Describe, Self::Split, Self::Squash, Self::Rebase, Self::Merge, Self::Abandon],
 		&[Self::Revert, Self::Duplicate],
 		&[Self::Evolution],
 		&[Self::CreateBranch, Self::CreateTag],
@@ -133,6 +134,7 @@ impl CommitMenu {
 			Self::New => String::from("New Change on Top"),
 			Self::Edit => of_change("Edit"),
 			Self::Describe => format!("{}\u{2026}", of_change("Describe")),
+			Self::Split => format!("{}\u{2026}", of_change("Split")),
 			Self::Squash => format!("{}\u{2026}", of_change("Squash")),
 			Self::Rebase => format!("{}\u{2026}", of_change("Rebase")),
 			Self::Merge => format!("{} into the Current Change", of_change("Merge")),
@@ -164,6 +166,7 @@ impl CommitMenu {
 			Self::New => Chosen::Act(jj::Action::New(Self::target(commit)).into()),
 			Self::Edit => Chosen::Act(jj::Action::Edit(Self::target(commit)).into()),
 			Self::Describe => Chosen::Describe(commit.hash.clone()),
+			Self::Split => Chosen::Show(Topic::Rewrite(Way::Split, Self::target(commit))),
 			Self::Squash => Chosen::Show(Topic::Rewrite(Way::Squash, Self::target(commit))),
 			Self::Evolution => Chosen::Show(Topic::Evolution(Self::target(commit))),
 			Self::Rebase => {
@@ -221,7 +224,7 @@ impl CommitMenu {
 			// nothing of it is missing there, and the opposite of the current change would be undone by that very change
 			Self::Merge => commit.revision.as_ref().is_some_and(|revision| revision.is_below),
 			Self::Revert => commit.revision.is_some() && is_head(),
-			Self::Describe | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
+			Self::Describe | Self::Split | Self::Squash | Self::Rebase | Self::Abandon => is_immutable(),
 			_ => false,
 		}
 	}
@@ -346,6 +349,7 @@ mod tests {
 				"New Change on Top",
 				edit,
 				describe,
+				"Split \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Squash \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Rebase \u{201c}kkkkkkkk/1\u{201d}\u{2026}",
 				"Merge \u{201c}kkkkkkkk/1\u{201d} into the Current Change",

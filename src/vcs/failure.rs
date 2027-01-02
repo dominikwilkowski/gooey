@@ -84,6 +84,8 @@ pub enum Failure {
 	RevsetChangedSince,
 	/// a revset was saved, but jj goes by what another place in its settings says
 	RevsetSetElsewhere,
+	/// jj made something else of a file than the lines that were picked, and that was taken back
+	NotAsPicked(PathBuf),
 	/// the bookmark or the tag that an action is about is not here anymore, which a push would delete on the remote too
 	NameGone,
 	/// the bookmark that was to be moved up does not stand below the change anymore, so its place would be lost
@@ -619,6 +621,11 @@ impl Display for Failure {
 			),
 			Self::NotCurrentAnymore => formatter.write_str(
 				"Another change is the current one by now, so nothing was done. Your text is still with its change",
+			),
+			Self::NotAsPicked(path) => write!(
+				formatter,
+				"jj can't take only these lines of \u{201c}{}\u{201d}, so nothing was done. Select the whole file instead",
+				path.display()
 			),
 			Self::RewrittenSince => formatter.write_str(
 				"This change was rewritten or abandoned since Gooey read it, so nothing was done. Try again",

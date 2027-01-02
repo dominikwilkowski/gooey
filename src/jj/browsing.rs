@@ -71,7 +71,7 @@ impl Repository {
 	}
 
 	/// a file as jj shows it, which writes both sides of a conflict into it
-	async fn text_of(&self, path: &Path, commit: Option<&str>) -> Result<Vec<u8>, Failure> {
+	pub(super) async fn text_of(&self, path: &Path, commit: Option<&str>) -> Result<Vec<u8>, Failure> {
 		let revset = Self::revset(commit.map(OsStr::new))?;
 		// my own settings can put a line above the content
 		let show = ["file", "show", "--template=\"\""];

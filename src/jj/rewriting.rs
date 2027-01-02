@@ -2,7 +2,7 @@ use {
 	super::{Repository, Target},
 	crate::{
 		command::{Effect, Invocation},
-		vcs::{Commit, Details, Done, Failure},
+		vcs::{Commit, Details, Done, Failure, FileDiff},
 	},
 	std::{ffi::OsStr, fs::File, sync::Arc},
 };
@@ -15,11 +15,13 @@ pub struct Seen {
 	pub commit: String,
 }
 
-/// a change that is about to go into another one, with what there is to say about it before
+/// a change that is about to become another one, with what there is to say about it before
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Squashing {
+pub struct Rewriting {
 	pub change: Details,
-	/// the changes below and on top of it that it can go into, the newest first
+	/// what it does to each file, where some of that can be picked
+	pub files: Vec<FileDiff>,
+	/// the changes below and on top of it that it can go into, the newest first, and none where it is split
 	pub others: Vec<Commit>,
 	/// the one of them that was asked for, or else its only parent, and nothing where it can't go there
 	pub into: Option<Details>,
@@ -36,7 +38,7 @@ impl Seen {
 }
 
 impl Repository {
-	pub async fn squashing(&self, change: &Target, into: Option<&Target>) -> Result<Squashing, Failure> {
+	pub async fn squashing(&self, change: &Target, into: Option<&Target>) -> Result<Rewriting, Failure> {
 		let change = self.details_of(change).await?;
 		let here = format!("commit_id({})", change.hash);
 		let others = format!("(::{here} | {here}::) & mutable() ~ {here}");
@@ -57,7 +59,14 @@ impl Repository {
 			}
 			None => 0,
 		};
-		Ok(Squashing { change, others, into, on_top })
+		Ok(Rewriting { change, files: Vec::new(), others, into, on_top })
+	}
+
+	pub async fn splitting(&self, change: &Target) -> Result<Rewriting, Failure> {
+		let change = self.details_of(change).await?;
+		let files = self.changes_of(OsStr::new(&change.hash), &[]).await?;
+		let on_top = self.changes(&format!("commit_id({0}):: ~ commit_id({0})", change.hash), Self::LISTED).await?.len();
+		Ok(Rewriting { change, files, others: Vec::new(), into: None, on_top })
 	}
 
 	/// everything about the one version that a target stands for now

@@ -61,25 +61,25 @@ use {
 };
 
 /// one file that a commit changed, with the rows of its diff ready to be drawn
-struct ChangedFile {
+pub(super) struct ChangedFile {
 	/// nothing where the path in the header of the diff could not be read
-	change: Option<Change>,
-	name: SharedString,
+	pub change: Option<Change>,
+	pub name: SharedString,
 	/// the name that the file has in the commit, and nothing where the commit deleted it
 	path: Option<PathBuf>,
 	/// the name before the commit, and nothing where the commit added the file
 	old_path: Option<PathBuf>,
 	/// the commit that holds the file, where that is another one than the one on screen
 	beside: Option<String>,
-	rows: ColoredRows,
+	pub rows: ColoredRows,
 	/// what the colors of the rows are made from, once they are in sight
-	colors_from: Option<DiffedFile>,
+	pub colors_from: Option<DiffedFile>,
 	/// shows in place of the first row, once the file turns out to be an image
 	image: Option<ImageChange>,
 }
 
 impl ChangedFile {
-	fn of(diff: &FileDiff) -> Self {
+	pub fn of(diff: &FileDiff) -> Self {
 		let lossy = |path: &PathBuf| path.to_string_lossy().into_owned();
 		let says = |words: &[u8]| {
 			let mut lines = diff.header.split(|byte| *byte == b'\n');

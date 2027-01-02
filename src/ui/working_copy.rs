@@ -1351,7 +1351,7 @@ impl WorkingCopy {
 	/// what the diff holds, in words: "2 hunks, 3 insertions, 1 deletion"
 	/// nothing where the rows show no lines that could be counted: an image, a conflict, a file that is too large, a
 	/// submodule, or a file that only got a new name or mode
-	fn summary(files: &[FileDiff]) -> String {
+	pub fn summary(files: &[FileDiff]) -> String {
 		let hunks = files.iter().map(|file| match &file.body {
 			Body::Text(hunks) => {
 				let hunks = hunks.iter();

@@ -6,18 +6,19 @@ use {
 		draft::Draft,
 		message_editor::MessageEditor,
 		off::Off,
+		parts_picker::PartsPicker,
 		push_view::Closed,
 		question::Choice,
 		screen::Screen,
 		session::{Finished, Loaded, Refreshed, Session},
 	},
 	crate::{
-		jj::{self, Seen, Squashing, Target},
+		jj::{self, Rewriting, Seen, Target},
 		vcs::{Details, DraftFile},
 	},
 	gpui::{
-		App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
-		Subscription, Task, Text, Window, div, prelude::*, px,
+		App, AppContext, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement, Render, SharedString,
+		Styled, Subscription, Task, Text, Window, div, prelude::*, px,
 	},
 	gpui_component::{
 		ActiveTheme, IndexPath, ResizableState, Sizable,
@@ -36,6 +37,8 @@ use {
 pub enum Way {
 	/// it goes into another one
 	Squash,
+	/// some of it gets a change of its own
+	Split,
 }
 
 /// a text that was typed for a change elsewhere, with the file that has it
@@ -44,7 +47,7 @@ type Waiting = (DraftFile, (String, String));
 /// a change before it is written anew, with the description that the result gets, in place of the other views until
 /// that is done or called off
 pub struct RewriteView {
-	session: Entity<Session>,
+	pub(super) session: Entity<Session>,
 	way: Way,
 	change: Target,
 	/// the one that it goes into, once i chose another one than its parent
@@ -52,7 +55,7 @@ pub struct RewriteView {
 	/// the state of the repository that all of this was read in
 	operation: Option<String>,
 	/// the last answer stays until the next one is there, so that nothing flickers
-	known: Loaded<Squashing>,
+	known: Loaded<Rewriting>,
 	/// whether it is of another choice than the one in the list
 	is_looking: bool,
 	others: Option<(Entity<SelectState<SearchableVec<Choice>>>, Subscription)>,
@@ -65,6 +68,7 @@ pub struct RewriteView {
 	/// those that went into the fields, which nobody needs anymore once it is done
 	used: [Option<Waiting>; 2],
 	changeset: Entity<Changeset>,
+	pub(super) picker: PartsPicker,
 	sending: Option<u64>,
 	/// whether something else is in its place, until i come back to it
 	is_left: bool,
@@ -94,6 +98,7 @@ impl RewriteView {
 		];
 		Self {
 			changeset: cx.new(|_| Changeset::new(session.clone())),
+			picker: PartsPicker::new(cx),
 			session,
 			way,
 			change,
@@ -118,6 +123,10 @@ impl RewriteView {
 	pub fn is_for(&self, way: Way, change: &Target, cx: &App) -> bool {
 		let is_current = *change == Target::Current && self.session.read(cx).is_current(&self.change);
 		self.way == way && (self.change == *change || is_current)
+	}
+
+	pub(super) fn is_known(&self) -> bool {
+		self.known.ready().is_some()
 	}
 
 	pub fn is_sending(&self) -> bool {
@@ -146,11 +155,14 @@ impl RewriteView {
 			return;
 		};
 		self.operation.clone_from(&session.operation);
-		let (change, into) = (self.change.clone(), self.into.clone());
+		let (way, change, into) = (self.way, self.change.clone(), self.into.clone());
 		self.is_looking = true;
 		cx.notify();
 		self._reading = Some(cx.spawn_in(window, async move |this, cx| {
-			let known = repository.squashing(&change, into.as_ref()).await;
+			let mut known = match way {
+				Way::Squash => repository.squashing(&change, into.as_ref()).await,
+				Way::Split => repository.splitting(&change).await,
+			};
 			let files = this.update(cx, |this, cx| {
 				let changes = known.iter().map(|known| [known.into.as_ref(), Some(&known.change)]);
 				changes.map(|changes| changes.map(|one| DescribeArea::file(this.session.read(cx), one?))).next()
@@ -159,13 +171,20 @@ impl RewriteView {
 				// the view was closed
 				return;
 			};
-			let read = async move { files.unwrap_or_default().map(|file| file.map(|file| (file.clone(), file.read()))) };
-			let kept = cx.background_spawn(read).await;
+			let diffs = known.as_mut().map(|known| mem::take(&mut known.files)).unwrap_or_default();
+			let read = async move {
+				let kept = files.unwrap_or_default().map(|file| file.map(|file| (file.clone(), file.read())));
+				(kept, PartsPicker::drawn(&diffs), diffs)
+			};
+			let (kept, drawn, diffs) = cx.background_spawn(read).await;
 			this
 				.update_in(cx, |this, window, cx| {
 					this.is_looking = false;
 					match known {
-						Ok(known) => this.take_in(known, kept, window, cx),
+						Ok(known) => {
+							this.take_files(diffs, drawn, false, cx);
+							this.take_in(known, kept, window, cx);
+						}
 						// what i wrote is still in the fields
 						Err(failure) => this.known = Loaded::Failed(failure),
 					}
@@ -176,7 +195,7 @@ impl RewriteView {
 	}
 
 	/// shows what jj said, where a text that was typed for one of the changes takes the place of what jj has
-	fn take_in(&mut self, known: Squashing, kept: [Option<Waiting>; 2], window: &mut Window, cx: &mut Context<Self>) {
+	fn take_in(&mut self, known: Rewriting, kept: [Option<Waiting>; 2], window: &mut Window, cx: &mut Context<Self>) {
 		// from here on it is this one, whichever is the current one
 		if let Some(seen) = Seen::of(&known.change).filter(|_| self.change == Target::Current) {
 			self.change = seen.target;
@@ -191,12 +210,14 @@ impl RewriteView {
 			let text = DescribeArea::waiting(&file, kept, cx)?;
 			Some((file, text))
 		});
+		// what gets a change of its own begins without words, while the rest keeps those that jj has
+		let change = (self.way == Way::Squash).then_some(&known.change);
 		let text = |details: Option<&Details>, waiting: &Option<Waiting>| match (waiting, details) {
 			(Some((_, (subject, body))), _) => MessageEditor::message(subject, body),
 			(None, Some(details)) => String::from_utf8_lossy(&details.message).into_owned(),
 			(None, None) => String::new(),
 		};
-		let [into, from] = [(known.into.as_ref(), &waiting[0]), (Some(&known.change), &waiting[1])];
+		let [into, from] = [(known.into.as_ref(), &waiting[0]), (change, &waiting[1])];
 		self.offered = Self::joined(&text(into.0, into.1), &text(from.0, from.1));
 		let is_edited = self.is_edited(cx);
 		self.waiting = waiting;
@@ -239,7 +260,7 @@ impl RewriteView {
 		}
 	}
 
-	fn fill_others(&mut self, known: &Squashing, window: &mut Window, cx: &mut Context<Self>) {
+	fn fill_others(&mut self, known: &Rewriting, window: &mut Window, cx: &mut Context<Self>) {
 		let others = known.others.iter().filter_map(|other| {
 			let change = &other.revision.as_ref()?.change;
 			let choice = Choice::new(format!("{} {}", change.short(), other.words()));
@@ -263,8 +284,19 @@ impl RewriteView {
 		self.others = Some((list, chosen));
 	}
 
+	fn label(&self) -> &'static str {
+		match self.way {
+			Way::Squash => "Squash",
+			Way::Split => "Split",
+		}
+	}
+
 	fn can_go(&self) -> bool {
-		let has_all = self.known.ready().is_some_and(|known| known.into.is_some());
+		let has_all = self.known.ready().is_some_and(|known| match self.way {
+			Way::Squash => known.into.is_some(),
+			// a half with nothing in it is what a new change is for
+			Way::Split => !self.picker.picks.is_empty() && !self.picker.picks.is_all(),
+		});
 		has_all && self.sending.is_none() && !self.is_looking
 	}
 
@@ -272,13 +304,17 @@ impl RewriteView {
 		let Some(known) = self.known.ready().filter(|_| self.can_go()) else {
 			return;
 		};
-		let (Some(from), Some(into)) = (Seen::of(&known.change), known.into.as_ref().and_then(Seen::of)) else {
+		let Some(change) = Seen::of(&known.change) else {
 			return;
 		};
 		let message = self.editor.read(cx).written(cx);
 		let message = if message.trim().is_empty() { String::new() } else { message };
-		let squash = jj::Action::Squash { from, into, message };
-		self.sending = Some(self.session.update(cx, |session, cx| session.act(squash, cx)));
+		let action = match (self.way, known.into.as_ref().and_then(Seen::of)) {
+			(Way::Squash, None) => return,
+			(Way::Squash, Some(into)) => jj::Action::Squash { from: change, into, message },
+			(Way::Split, _) => jj::Action::Split { change, parts: self.picker.picks.parts(), message },
+		};
+		self.sending = Some(self.session.update(cx, |session, cx| session.act(action, cx)));
 		cx.notify();
 	}
 
@@ -297,33 +333,51 @@ impl RewriteView {
 	}
 
 	/// what comes of it, in sentences
-	fn words(&self, known: &Squashing, cx: &App) -> String {
+	fn words(&self, known: &Rewriting, cx: &App) -> String {
 		let short = |details: &Details| {
 			let revision = details.revision.as_ref();
 			revision.map(|revision| revision.change.short().to_string()).unwrap_or_default()
 		};
-		let Some(into) = &known.into else {
-			return String::from(match known.others.is_empty() {
-				true => "There's no change below or on top that it can go into.",
-				false => "Choose the change that it goes into.",
-			});
-		};
-		let session = self.session.read(cx);
-		let branches = session.references.ready().into_iter().flat_map(|references| &references.branches);
-		let bookmarks = branches.filter(|branch| branch.commit == known.change.hash);
-		let bookmarks = bookmarks.map(|branch| branch.name.to_string_lossy()).collect::<Vec<_>>();
-		let bookmarks = match &bookmarks[..] {
+		let bookmarks = |goes: [&str; 2]| match &self.bookmarks(known, cx)[..] {
 			[] => String::new(),
-			[bookmark] => format!(" Its bookmark {bookmark} moves along."),
-			bookmarks => format!(" Its bookmarks {} move along.", bookmarks.join(", ")),
+			[bookmark] => format!(" Its bookmark {bookmark} {}.", goes[0]),
+			bookmarks => format!(" Its bookmarks {} {}.", bookmarks.join(", "), goes[1]),
 		};
-		let goes_on = if session.is_current(&self.change) { " You go on in a new, empty change." } else { "" };
 		let on_top = match known.on_top {
 			0 => String::new(),
 			1 => String::from(" The change on top is rebased."),
 			count => format!(" {} on top are rebased.", Changeset::counted(count, "change", "changes")),
 		};
-		format!("All of {} goes into {}.{bookmarks}{on_top}{goes_on}", short(&known.change), short(into))
+		match (self.way, &known.into) {
+			(Way::Squash, None) => String::from(match known.others.is_empty() {
+				true => "There's no change below or on top that it can go into.",
+				false => "Choose the change that it goes into.",
+			}),
+			(Way::Squash, Some(into)) => {
+				let bookmarks = bookmarks(["moves along", "move along"]);
+				let goes_on = match self.session.read(cx).is_current(&self.change) {
+					true => " You go on in a new, empty change.",
+					false => "",
+				};
+				format!("All of {} goes into {}.{bookmarks}{on_top}{goes_on}", short(&known.change), short(into))
+			}
+			(Way::Split, _) => {
+				let message = String::from_utf8_lossy(&known.change.message);
+				let keeps = match message.lines().next().filter(|first| !first.is_empty()) {
+					Some(first) => format!(" and keeps the description \u{201c}{first}\u{201d}"),
+					None => String::new(),
+				};
+				let bookmarks = bookmarks(["stays with the rest", "stay with the rest"]);
+				format!("The rest goes into a new change on top{keeps}.{bookmarks}{on_top}")
+			}
+		}
+	}
+
+	fn bookmarks(&self, known: &Rewriting, cx: &App) -> Vec<String> {
+		let references = self.session.read(cx).references.ready();
+		let branches = references.into_iter().flat_map(|references| &references.branches);
+		let here = branches.filter(|branch| branch.commit == known.change.hash);
+		here.map(|branch| branch.name.to_string_lossy().into_owned()).collect()
 	}
 
 	fn form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -336,6 +390,14 @@ impl RewriteView {
 			let list = Select::new(list).accessibility_label("Into:").off(is_sending);
 			h_flex().gap_2().child(div().flex_none().child("Into:")).child(div().flex_1().min_w_0().child(list))
 		});
+		let picked = (self.way == Way::Split).then(|| {
+			let words = format!("Selected: {}", self.picker.picks.counted());
+			div().debug_selector(|| words.clone()).font_weight(FontWeight::MEDIUM).child(words)
+		});
+		let lost = self
+			.picker
+			.has_lost
+			.then(|| quiet().child("Some files changed since you picked lines of them, so those aren't selected anymore."));
 		let words = self.known.ready().map(|known| self.words(known, cx));
 		let words = words.map(|words| {
 			let name = words.clone();
@@ -358,7 +420,7 @@ impl RewriteView {
 		});
 		let cancel = Button::new("cancel").debug_selector(|| String::from("cancel rewrite")).label("Cancel");
 		let cancel = cancel.off(is_sending).on_click(cx.listener(|_, _, _, cx| cx.emit(Closed)));
-		let go = Button::new("go").debug_selector(|| String::from("rewrite")).label("Squash").primary();
+		let go = Button::new("go").debug_selector(|| String::from("rewrite")).label(self.label()).primary();
 		let go = go.off(!self.can_go()).loading(is_sending).on_click(cx.listener(|this, _, _, cx| this.go(cx)));
 		v_flex()
 			.flex_none()
@@ -366,6 +428,8 @@ impl RewriteView {
 			.gap_3()
 			.on_action(cx.listener(|this, _: &Commit, _, cx| this.go(cx)))
 			.children(others)
+			.children(picked)
+			.children(lost)
 			.child(fields)
 			.children(told)
 			.children(words)
@@ -377,13 +441,21 @@ impl RewriteView {
 impl Render for RewriteView {
 	fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let change = self.known.ready().map(|known| &known.change);
-		let heading = Screen::heading(IconName::Combine, "Squashing", change, cx);
+		let (icon, title) = match self.way {
+			Way::Squash => (IconName::Combine, "Squashing"),
+			Way::Split => (IconName::Scissors, "Splitting"),
+		};
+		let heading = Screen::heading(icon, title, change, cx);
 		let left = v_flex().size_full().border_r_1().border_color(cx.theme().border).child(heading);
 		let left = left.child(self.form(cx));
+		let (left, right) = match self.way {
+			Way::Squash => (left, self.changeset.clone().into_any_element()),
+			Way::Split => (left.child(self.part_list(cx)), self.part_lines(cx).into_any_element()),
+		};
 		h_resizable("rewrite")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(460.)).size_range(px(300.)..px(900.)).child(left))
-			.child(resizable_panel().child(self.changeset.clone()))
+			.child(resizable_panel().child(right))
 	}
 }
 
@@ -516,6 +588,52 @@ mod tests {
 		shown.click("cancel rewrite", Modifiers::none());
 		let again = shown.rewrite("toolbar Squash");
 		assert!(again != view && shown.typed(&again) == Sandbox::draft("other", ""));
+	}
+
+	#[test]
+	fn go_test_lines_that_i_picked_get_a_change_of_their_own_and_picks_outlast_an_edit_elsewhere() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("clone");
+		for name in ["a", "b", "c"] {
+			fs::write(folder.join(name), "1\n2\n3\n").expect("written");
+		}
+		sandbox.jj(&folder, &["commit", "--message=before"]);
+		for name in ["a", "b"] {
+			fs::write(folder.join(name), "one\n2\nthree\n").expect("written");
+		}
+		sandbox.jj(&folder, &["describe", "--message=all of it"]);
+		let change = sandbox.jj_change(&folder, "@");
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::of_jj(&sandbox, &folder, &mut app);
+		let view = shown.rewrite("toolbar Split");
+		let can_go = |shown: &mut Shown| view.read_with(shown.cx, |view, _| view.can_go());
+		assert!(!can_go(&mut shown));
+		// the heading of the hunk, the line that is gone and the one in its place
+		shown.click("line 1", Modifiers::none());
+		shown.click("line 2", Modifiers::none());
+		shown.click("pick b", Modifiers::none());
+		shown.place("Selected: 1 file and 2 lines");
+		fs::write(folder.join("c"), "1\n").expect("written");
+		shown.known(&view);
+		shown.until("the edit", |shown| {
+			view.read_with(shown.cx, |view, _| (view.picker.picks.files().len() == 3).then_some(()))
+		});
+		shown.place("Selected: 1 file and 2 lines");
+		shown.write(&view, "picked", "");
+		shown.click("rewrite", Modifiers::none());
+		shown.until("closed", |shown| shown.rewrite_view().is_none().then_some(()));
+		assert_eq!(sandbox.jj_change(&folder, "@- & subject(picked)"), change);
+		let show = |name| sandbox.jj(&folder, &["file", "show", "--revision=@-", name]).output;
+		assert_eq!(["a", "b", "c"].map(show), [&b"one\n2\n3\n"[..], b"one\n2\nthree\n", b"1\n2\n3\n"]);
+		assert_eq!(sandbox.jj_id(&folder, "@ & subject(\"all of it\")").len(), 40);
+		assert_eq!(fs::read_to_string(folder.join("a")).expect("the file"), "one\n2\nthree\n");
+		// everything is no split
+		let view = shown.rewrite("toolbar Split");
+		for name in ["pick a", "pick c"] {
+			assert!(name == "pick a" || view.read_with(shown.cx, |view, _| view.can_go()));
+			shown.click(name, Modifiers::none());
+		}
+		view.read_with(shown.cx, |view, _| assert!(view.picker.picks.is_all() && !view.can_go()));
 	}
 
 	#[test]

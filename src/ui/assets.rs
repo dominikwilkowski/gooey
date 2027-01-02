@@ -36,6 +36,7 @@ gpui_kit_assets::icon_assets!(
 		Package,
 		Pencil,
 		RotateCcwClock,
+		Scissors,
 		ScrollText,
 		Server,
 		SquareFunction,

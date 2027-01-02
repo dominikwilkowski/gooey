@@ -371,7 +371,7 @@ mod tests {
 			changes.len()
 		}
 
-		fn jj_changes_of(&self, folder: &Path, revset: &str) -> Vec<FileDiff> {
+		pub fn jj_changes_of(&self, folder: &Path, revset: &str) -> Vec<FileDiff> {
 			let commit = self.jj_id(folder, revset);
 			smol::block_on(self.open_jj(folder).changes_of(OsStr::new(&commit), &[])).expect("changes")
 		}
