@@ -1,15 +1,20 @@
 use {
-	super::{copied::CopiedLine, off::Off, preferences::Preferences, repositories::FolderPicker},
+	super::{
+		copied::CopiedLine, off::Off, open_menu::DropdownMenu, preferences::Preferences, repositories::FolderPicker,
+	},
 	crate::{
 		command::{BinaryError, LogError, Release, RunError, Runner},
+		jj,
 		settings::Settings,
-		vcs::Tool,
+		vcs::{Failure, Tool},
 	},
 	gpui::{
-		App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Task, Text, WeakEntity,
-		Window, div, prelude::*,
+		AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Task, Text,
+		WeakEntity, Window, div, prelude::*,
 	},
-	gpui_component::{ActiveTheme, Sizable, button::Button, checkbox::Checkbox, radio::Radio, v_flex},
+	gpui_component::{
+		ActiveTheme, Sizable, button::Button, checkbox::Checkbox, h_flex, menu::PopupMenuItem, radio::Radio, v_flex,
+	},
 	std::{
 		io::ErrorKind,
 		mem,
@@ -38,11 +43,18 @@ pub struct ToolPreferences {
 	asking: Vec<Task<()>>,
 	/// the newest choice, which takes the place of one that is still being checked
 	choosing: Option<Task<()>>,
+	/// how large a new file may be in jj, in its own words, and nothing until it said so
+	new_files: Option<Result<String, Failure>>,
+	asking_jj: Option<Task<()>>,
 }
 
 impl ToolPreferences {
 	const SAVES: &'static str =
 		"Your edited files go into the current change as soon as they change. Turn it off to do that yourself with Refresh";
+
+	const NEW_FILES: &'static str = "Larger new files stay out of your change until you track them. This is jj's own setting, so it counts in Terminal too";
+	/// the sizes to choose from, as jj takes them
+	const SIZES: [&'static str; 5] = ["1MiB", "5MiB", "10MiB", "50MiB", "100MiB"];
 
 	/// what the choice reaches, because nothing in these tabs writes a setting of git or of jj
 	fn reach(&self) -> &'static str {
@@ -77,6 +89,8 @@ impl ToolPreferences {
 				refused: None,
 				asking: Vec::new(),
 				choosing: None,
+				new_files: None,
+				asking_jj: None,
 			};
 			tab.look(cx);
 			tab
@@ -88,6 +102,9 @@ impl ToolPreferences {
 		let Ok(runner) = self.runner.clone() else {
 			return;
 		};
+		if self.tool == Tool::Jj {
+			self.ask_jj(None, cx);
+		}
 		let (tool, looking) = (self.tool, Arc::clone(&runner));
 		let found = cx.background_spawn(async move { looking.candidates(tool) });
 		self.asking = vec![cx.spawn(async move |this, cx| {
@@ -111,6 +128,65 @@ impl ToolPreferences {
 				})
 				.ok();
 		})];
+	}
+
+	/// writes another size for new files where one was chosen, and asks jj which one counts now
+	fn ask_jj(&mut self, size: Option<&'static str>, cx: &mut Context<Self>) {
+		let Some(runner) = self.runner.clone().ok().filter(|runner| runner.used(Tool::Jj).is_absolute()) else {
+			return;
+		};
+		let asked = cx.background_spawn(async move {
+			if let Some(size) = size {
+				jj::Repository::set_new_file_size(&runner, size).await?;
+			}
+			jj::Repository::new_file_size(&runner).await
+		});
+		self.asking_jj = Some(cx.spawn(async move |this, cx| {
+			let size = asked.await;
+			// the tab may be closed by now
+			this
+				.update(cx, |this, cx| {
+					this.new_files = Some(size);
+					cx.notify();
+				})
+				.ok();
+		}));
+	}
+
+	/// a size in words, where one that is not on the list stays as jj has it
+	fn size(size: &str) -> String {
+		match size.strip_suffix("MiB") {
+			_ if size == "0" => String::from("Any Size"),
+			Some(count) => format!("Up to {count} MB"),
+			None => format!("Up to {size}"),
+		}
+	}
+
+	/// the sizes to choose from, with the one that counts now among them
+	fn sizes(&self, cx: &Context<Self>) -> Option<AnyElement> {
+		let now = match self.new_files.as_ref()? {
+			Ok(now) => now.clone(),
+			Err(failure) => {
+				let words = Text::new("new-files-error".into(), failure.to_string().into());
+				return Some(div().text_color(cx.theme().danger).child(words).into_any_element());
+			}
+		};
+		let this = cx.entity().downgrade();
+		let button = Button::new("new-files").debug_selector(|| String::from("new files")).label(Self::size(&now)).small();
+		let button = button.outline().dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+			let menu = match Self::SIZES.contains(&&now[..]) {
+				true => menu,
+				false => menu.item(PopupMenuItem::new(Self::size(&now)).checked(true)),
+			};
+			Self::SIZES.into_iter().fold(menu, |menu, size| {
+				let this = this.clone();
+				let item = PopupMenuItem::new(Self::size(size)).checked(size == now);
+				menu.item(item.on_click(move |_, _, cx| {
+					this.update(cx, |this, cx| this.ask_jj(Some(size), cx)).ok();
+				}))
+			})
+		});
+		Some(button.into_any_element())
 	}
 
 	/// adds one to the list, and its version as soon as it says it
@@ -245,6 +321,11 @@ impl Render for ToolPreferences {
 			let saves = Preferences::line(saves).debug_selector(|| String::from("save edits"));
 			Preferences::row("Refresh:", v_flex().gap_2().child(saves).child(explained(Self::SAVES)))
 		});
+		let sizes = self.sizes(cx).filter(|_| missing.is_none());
+		let sizes = sizes.map(|sizes| {
+			let sizes = h_flex().child(sizes);
+			Preferences::row("New Files:", v_flex().gap_2().child(Preferences::line(sizes)).child(explained(Self::NEW_FILES)))
+		});
 		let choice = v_flex()
 			.items_start()
 			.gap_3()
@@ -253,7 +334,7 @@ impl Render for ToolPreferences {
 			.children(refused)
 			.child(other)
 			.child(explained(self.reach()));
-		v_flex().gap_6().child(Preferences::row(label, choice)).children(saves)
+		v_flex().gap_6().child(Preferences::row(label, choice)).children(saves).children(sizes)
 	}
 }
 
@@ -433,5 +514,31 @@ mod tests {
 		let saved = || Settings::load(&sandbox.root().join("settings.json")).expect("settings");
 		Preferences::until(cx, |_| saved().jj.as_ref() == Some(&new));
 		assert_eq!(saved().git, None);
+	}
+
+	#[test]
+	fn new_files_test_only_a_choice_writes_the_config_and_a_value_of_mine_stays_listed() {
+		let sandbox = Sandbox::new();
+		sandbox.jj_repository("config");
+		let file = Sandbox::jj_config(sandbox.root());
+		let config = fs::read_to_string(&file).expect("a config") + "[snapshot]\nmax-new-file-size = \"3MB\" # mine\n";
+		fs::write(&file, &config).expect("written");
+		let mut app = TestAppContext::single();
+		let (tab, mut cx) = Preferences::tab_in_window::<ToolPreferences>(&sandbox, "Jujutsu", &mut app);
+		let says = |size: &str, cx: &mut VisualTestContext| {
+			Preferences::until(cx, |cx| tab.read_with(cx, |tab, _| matches!(&tab.new_files, Some(Ok(now)) if now == size)));
+		};
+		says("3MB", &mut cx);
+		assert_eq!(ToolPreferences::size("3MB"), "Up to 3MB");
+		assert_eq!(fs::read_to_string(&file).expect("a config"), config);
+		tab.update(&mut cx, |tab, cx| tab.ask_jj(Some("10MiB"), cx));
+		says("10MiB", &mut cx);
+		let now = fs::read_to_string(&file).expect("a config");
+		assert!(now.contains("10MiB") && now.contains("author@example.invalid"), "{now}");
+		// what counts is what the next save goes by
+		let folder = sandbox.root().join("config");
+		fs::write(folder.join("large"), vec![b'1'; 4 << 20]).expect("a file");
+		let saved = smol::block_on(sandbox.open_jj(&folder).reading(false)).saved.expect("saved");
+		assert!(saved.left_out.is_empty());
 	}
 }

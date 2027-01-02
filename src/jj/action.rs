@@ -9,6 +9,7 @@ use {
 	std::{
 		ffi::OsString,
 		fs::File,
+		path::PathBuf,
 		sync::{
 			Arc,
 			atomic::{AtomicBool, Ordering},
@@ -38,6 +39,10 @@ pub enum Action {
 	/// gets what is new on these remotes, each in an operation of its own
 	Fetch(Vec<OsString>),
 	Push(Push),
+	/// takes a file into the current change that jj leaves out because of its size
+	Track(PathBuf),
+	/// lets go of every operation before this one, which no undo brings back
+	AbandonOlder(String),
 	/// goes back to the state before a step
 	Undo(Step),
 	/// goes forward again to the state before an undo
@@ -94,6 +99,11 @@ impl Action {
 			Self::Edit(target) => (["Editing", "Edited", "Edit failed:"], target.short()),
 			Self::Describe { target, .. } => (["Describing", "Described", "Describe failed:"], target.short()),
 			Self::Commit { change, .. } => (["Committing", "Committed", "Commit failed:"], Commit::short(change)),
+			Self::Track(file) => {
+				place = file.to_string_lossy().into_owned();
+				(["Tracking", "Tracked", "Track failed:"], &place[..])
+			}
+			Self::AbandonOlder(_) => (["Abandoning", "Abandoned", "Abandon failed:"], "older operations"),
 			Self::Undo(step) => (["Undoing:", "Undone:", "Undo failed:"], &step.title[..]),
 			Self::Redo(step) => (["Redoing:", "Redone:", "Redo failed:"], &step.title[..]),
 		};
@@ -159,6 +169,17 @@ impl Repository {
 				failed.map_or(Ok(Done::Quietly), Err)
 			}
 			Action::Push(push) => self.push(&push, &alone, stopped).await.map(|()| Done::Pushed),
+			Action::Track(file) => {
+				let track = Invocation::jj(Effect::Writes, self.folder(), &["file", "track", "--include-ignored"]);
+				self.run_quietly(track.operand(Self::fileset(&file))?, &alone).await?;
+				// what is left out is only known from a save
+				self.save_alone(&alone).await?;
+				Ok(Done::Quietly)
+			}
+			Action::AbandonOlder(oldest) => {
+				let abandon = Invocation::jj(Effect::Writes, self.folder(), &["operation", "abandon"]);
+				self.run_quietly(abandon.operand(format!("..{oldest}-"))?, &alone).await
+			}
 			// the edits since then are saved by now, and are what the button names next
 			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
 			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
@@ -748,5 +769,60 @@ mod tests {
 		sandbox.git(&folder, &["config", "remote.origin.url", format!("http://{address}/repository").leak()]);
 		let refused = sandbox.jj_fetch(&folder, &["origin"]).expect_err("nobody can answer");
 		assert!(refused.is_from_tool() && refused.to_string().contains("could not read Username"), "{refused}");
+	}
+
+	#[test]
+	fn track_test_large_file_is_in_the_change_afterwards_and_every_other_one_stays_out() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("large");
+		sandbox.jj(&folder, &["config", "set", "--repo", "snapshot.max-new-file-size", "10"]);
+		let names = ["a*", "a\"b", "ab"];
+		for name in names {
+			fs::write(folder.join(name), "12345678901").expect("a file");
+		}
+		let repository = sandbox.open_jj(&folder);
+		let left_out = || {
+			let saved = smol::block_on(repository.reading(false)).saved.expect("saved");
+			saved.left_out.into_iter().map(|file| file.path).collect::<Vec<_>>()
+		};
+		assert_eq!(left_out().len(), 3);
+		let (_stop, stopped) = channel::bounded(1);
+		for (place, name) in names.into_iter().enumerate() {
+			let track = Action::Track(PathBuf::from(name));
+			assert_eq!(smol::block_on(repository.apply(track, &stopped)), Ok(Done::Quietly));
+			assert_eq!(left_out(), names[place + 1..].iter().map(PathBuf::from).collect::<Vec<_>>());
+			// also where nothing is saved without a click, which shows what the last save found
+			sandbox.runner().save_when_asked(true);
+			assert_eq!(left_out().len(), 2 - place);
+			sandbox.runner().save_when_asked(false);
+		}
+		// from then on an edit of it is saved like every other
+		fs::write(folder.join("ab"), "123456789012").expect("a file");
+		assert_eq!(left_out(), [""; 0].map(PathBuf::from));
+	}
+
+	#[test]
+	fn abandon_older_test_row_itself_can_still_be_undone_and_nothing_goes_past_it() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("older");
+		for name in ["one", "two", "three"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let repository = sandbox.open_jj(&folder);
+		let past = || smol::block_on(repository.past(200)).expect("a log").0;
+		let before = past();
+		let second = before.iter().filter(|past| past.title.starts_with("Commit")).nth(1).expect("a second one");
+		let (row, step) = (second.title.clone(), second.step.clone().expect("a step"));
+		assert_eq!(sandbox.jj_apply(&folder, Action::AbandonOlder(step.to)), Ok(Done::Quietly));
+		let after = past();
+		assert!(after.len() < before.len());
+		let known = after.iter().position(|past| past.title == row).expect("the row is there");
+		assert!(after[known].step.is_some() && after[known + 1..].iter().all(|past| past.step.is_none()), "{after:?}");
+		// one undo after the other ends before what is gone
+		let step = after[known].step.clone().expect("a step");
+		assert!(matches!(sandbox.jj_apply(&folder, Action::Undo(step)), Ok(Done::SteppedBack(_))));
+		assert_eq!(smol::block_on(repository.reading(false)).undoable.step, None);
+		let files = ["one.txt", "two.txt", "three.txt"].map(|name| folder.join(name).exists());
+		assert_eq!(files, [true, true, false]);
 	}
 }

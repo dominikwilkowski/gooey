@@ -25,15 +25,15 @@ use {
 	},
 	crate::{
 		git::{Action, NewPattern, PatternFile, Resolved, Side},
-		jj::HeldBack,
+		jj::{self, HeldBack},
 		settings::FileView,
 		vcs::{Body, Change, Conflict, Failure, FileDiff, FileState, FileStatus, Head, LineId, LineKind, Status, Tool},
 	},
 	gpui::{
 		Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
 		IntoElement, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Role, ScrollStrategy,
-		SharedString, Styled, Subscription, Task, Text, TextLayout, UniformListScrollHandle, WeakEntity, Window, div,
-		prelude::*, px, relative, rgb, uniform_list, white,
+		SharedString, Stateful, Styled, Subscription, Task, Text, TextLayout, UniformListScrollHandle, WeakEntity, Window,
+		div, prelude::*, px, relative, rgb, uniform_list, white,
 	},
 	gpui_base::{GlobalState, ScrollBounce},
 	gpui_component::{
@@ -412,11 +412,11 @@ impl WorkingCopy {
 		let is_open = |folder: &str| !closed.contains(folder);
 		self.rows = FileRow::of(self.view, &files, &self.tracked, is_open);
 		if let Some(Ok(saved)) = &session.saved {
-			let left_out = saved.left_out.iter();
-			self.rows.extend(
-				left_out
-					.map(|file| FileRow::LeftOut { label: file.path.to_string_lossy().into_owned(), reason: file.reason() }),
-			);
+			self.rows.extend(saved.left_out.iter().map(|file| FileRow::LeftOut {
+				path: file.path.clone(),
+				label: file.path.to_string_lossy().into_owned(),
+				reason: file.reason(),
+			}));
 		}
 		self.picked.keep(FileRow::shown(&self.rows));
 		let picked = &self.picked.keys;
@@ -897,7 +897,19 @@ impl WorkingCopy {
 		let (depth, label, change) = match row {
 			FileRow::Folder { depth, label, .. } => (*depth, label, None),
 			FileRow::File { depth, label, change } => (*depth, label, change.as_ref()),
-			FileRow::LeftOut { label, reason } => return Self::left_out_row(label, reason, index, cx),
+			FileRow::LeftOut { path, label, reason } => {
+				let (session, track) = (self.session.downgrade(), jj::Action::Track(path.clone()));
+				let about = format!("left out {label}");
+				let row = Self::left_out_row(label, reason, index, cx);
+				let row = RowMenu::new(row, about, Outline::Square, move |menu, _, _| {
+					let (session, track) = (session.clone(), track.clone());
+					let track = PopupMenuItem::new("Track This File").on_click(move |_, window, cx| {
+						Session::begin(&session, track.clone(), window, cx);
+					});
+					menu.item(track)
+				});
+				return row.into_any_element();
+			}
 		};
 		let is_git = self.tool(cx) == Tool::Git;
 		let shown = change.map(Shown::of);
@@ -1020,8 +1032,8 @@ impl WorkingCopy {
 		}
 	}
 
-	/// a file that is no part of the change, which can only be seen, and pointing at it says why
-	pub fn left_out_row(label: &str, reason: &str, index: usize, cx: &App) -> AnyElement {
+	/// a file that is no part of the change, and pointing at it says why
+	pub fn left_out_row(label: &str, reason: &str, index: usize, cx: &App) -> Stateful<Div> {
 		let theme = cx.theme();
 		let name = h_flex()
 			.size_full()
@@ -1047,8 +1059,7 @@ impl WorkingCopy {
 			.px_1()
 			.py_px()
 			.child(name)
-			.tooltip(OpenMenu::hint(String::from(reason)))
-			.into_any_element()
+			.tooltip(OpenMenu::hint(format!("{reason}. Right-click to track it anyway")))
 	}
 
 	/// the menu of a changed file, which offers for the files that its row means what would change something
@@ -2812,7 +2823,7 @@ mod tests {
 		let place = shown.place("left out a/large");
 		shown.cx.simulate_mouse_move(place, None, Modifiers::none());
 		shown.cx.executor().advance_clock(Duration::from_secs(1));
-		shown.place("hint Left out because it's larger than 10 bytes");
+		shown.place("hint Left out because it's larger than 10 bytes. Right-click to track it anyway");
 	}
 
 	#[test]

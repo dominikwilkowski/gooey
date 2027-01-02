@@ -51,6 +51,8 @@ pub struct Old {
 }
 
 impl Old {
+	const CLEAR: &'static str = "Clear Entries";
+
 	/// has the log let go of the days that are older than i keep it for, which it does with the first command of
 	/// each day and asks for the length then, so one that i choose in the preferences needs no telling
 	pub fn expire_by(log: &ActivityLog, file: SettingsFile) {
@@ -120,26 +122,7 @@ impl Old {
 	pub fn ask_to_keep_for(self, window: &mut Window, cx: &mut App, yes: impl Fn(Date, &mut Window, &mut App) + 'static) {
 		let before = self.before;
 		let yes = move |window: &mut Window, cx: &mut App| yes(before, window, cx);
-		Self::ask_plainly("Clear Old Entries", format!("{self:#}"), false, window, cx, yes);
-	}
-
-	/// asks in a sentence whether entries go for good
-	fn ask_plainly(
-		title: &'static str,
-		words: String,
-		is_empty: bool,
-		window: &mut Window,
-		cx: &mut App,
-		yes: impl Fn(&mut Window, &mut App) + 'static,
-	) {
-		let yes = Rc::new(yes);
-		window.open_alert_dialog(cx, move |alert, _, cx| {
-			let (yes, words) = (yes.clone(), words.clone());
-			let alert = alert.bg(Gooey::sheet(cx));
-			Self::sheet(alert, title, is_empty, move |window, cx| yes(window, cx)).child(
-				div().debug_selector(|| format!("question {words}")).child(Text::new("question".into(), words.clone().into())),
-			)
-		});
+		Gooey::ask_for_good("Clear Old Entries", Self::CLEAR, format!("{self:#}"), false, window, cx, yes);
 	}
 
 	/// asks how much of the log goes, and hands on the first day that stays once the red button is pressed
@@ -162,7 +145,7 @@ impl Old {
 			let (before, yes) = (old.before, yes.clone());
 			let is_empty = old.days.is_empty();
 			let alert = alert.bg(Gooey::sheet(cx));
-			Self::sheet(alert, "Clear Old Entries", is_empty, move |_, cx| yes(before, cx)).child(
+			Gooey::for_good(alert, "Clear Old Entries", Self::CLEAR, is_empty, move |_, cx| yes(before, cx)).child(
 				v_flex()
 					.gap_3()
 					.child(ages)
@@ -171,12 +154,35 @@ impl Old {
 			)
 		});
 	}
+}
 
-	/// the look of every question whether entries go for good, with a button that is red and does nothing where
+impl Gooey {
+	/// asks in a sentence whether something goes for good
+	pub fn ask_for_good(
+		title: &'static str,
+		button: &'static str,
+		words: String,
+		is_empty: bool,
+		window: &mut Window,
+		cx: &mut App,
+		yes: impl Fn(&mut Window, &mut App) + 'static,
+	) {
+		let yes = Rc::new(yes);
+		window.open_alert_dialog(cx, move |alert, _, cx| {
+			let (yes, words) = (yes.clone(), words.clone());
+			let alert = alert.bg(Gooey::sheet(cx));
+			Self::for_good(alert, title, button, is_empty, move |window, cx| yes(window, cx)).child(
+				div().debug_selector(|| format!("question {words}")).child(Text::new("question".into(), words.clone().into())),
+			)
+		});
+	}
+
+	/// the look of every question whether something goes for good, with a button that is red and does nothing where
 	/// nothing would go
-	fn sheet(
+	fn for_good(
 		alert: AlertDialog,
 		title: &'static str,
+		button: &'static str,
 		is_empty: bool,
 		yes: impl Fn(&mut Window, &mut App) + 'static,
 	) -> AlertDialog {
@@ -187,7 +193,7 @@ impl Old {
 				DialogFooter::new().child(Gooey::cancel().debug_selector(|| String::from("keep-entries"))).child(
 					Button::new("clear")
 						.debug_selector(|| String::from("clear-entries"))
-						.label("Clear Entries")
+						.label(button)
 						.danger()
 						.off(is_empty)
 						.on_click(move |_, window, cx| {
@@ -256,7 +262,7 @@ impl Older {
 	pub fn ask(self, window: &mut Window, cx: &mut App, yes: impl Fn(&mut App) + 'static) {
 		let (words, is_empty) = (self.to_string(), self.commands == 0);
 		let yes = move |_: &mut Window, cx: &mut App| yes(cx);
-		Old::ask_plainly("Clear Until Here", words, is_empty, window, cx, yes);
+		Gooey::ask_for_good("Clear Until Here", Old::CLEAR, words, is_empty, window, cx, yes);
 	}
 }
 

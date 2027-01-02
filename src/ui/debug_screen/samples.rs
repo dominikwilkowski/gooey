@@ -7,7 +7,7 @@ use {
 			Overwrite, OwnCommits, PatternFile, PullFrom, PushTo, Remote, Rewrite, Risk, SharedBranch, SignOff, Stash,
 			StashedFile, Stopped, TreeBranch, Undoable, Upto, Worktree,
 		},
-		jj::{HeldBack, Step},
+		jj::{self, HeldBack, Step},
 		undo::JournalError,
 		update::UpdateError,
 		vcs::{
@@ -306,12 +306,7 @@ impl Samples {
 		let title = || String::from("Commit");
 		let files = || vec![Self::path("src/main.rs"), Self::path("README.md")];
 		let next = || Undoable { entries: vec![Self::ENTRY], title: Some(title()), step: None };
-		let step = |title, leaves| Step {
-			title: String::from(title),
-			leaves,
-			seen: String::from(Self::HASH),
-			to: String::from(Self::OTHER),
-		};
+		let step = Self::step;
 		let entry = Self::ENTRY;
 		samples! {
 			Done::Quietly => [Done::Quietly],
@@ -583,6 +578,39 @@ impl Samples {
 		Self::HASH.into()
 	}
 
+	/// a step back to an operation that no repository has
+	fn step(title: &str, leaves: Option<&'static str>) -> Step {
+		Step { title: String::from(title), leaves, seen: String::from(Self::HASH), to: String::from(Self::OTHER) }
+	}
+
+	/// one of each that only jj can make
+	pub fn jj_actions() -> Vec<jj::Action> {
+		let change = || jj::Target::Change(String::from("kxqpwlmoyzrsntuvkxqpwlmoyzrsntuv"));
+		let push = |how| jj::Push { remote: "origin".into(), bookmark: "topic".into(), how };
+		let (was, message) = (|| String::from("The idea"), || String::from("A better idea"));
+		samples! {
+			jj::Action::New(_) => [jj::Action::New(jj::Target::Current), jj::Action::New(change())],
+			jj::Action::Edit(_) => [jj::Action::Edit(change())],
+			jj::Action::Describe { .. } => [
+				jj::Action::Describe { target: change(), was: was(), message: message() },
+			],
+			jj::Action::Commit { .. } => [
+				jj::Action::Commit { change: String::from(Self::HASH), was: was(), message: message() },
+			],
+			jj::Action::Fetch(_) => [
+				jj::Action::Fetch(vec!["origin".into()]),
+				jj::Action::Fetch(vec!["origin".into(), "backup".into()]),
+			],
+			jj::Action::Push(_) => [jj::How::AsItIs, jj::How::MoveTo(change()), jj::How::New(change())].map(|how| {
+				jj::Action::Push(push(how))
+			}),
+			jj::Action::Track(_) => [jj::Action::Track(Self::path("film.mov"))],
+			jj::Action::AbandonOlder(_) => [jj::Action::AbandonOlder(String::from(Self::HASH))],
+			jj::Action::Undo(_) => [jj::Action::Undo(Self::step("Push bookmark main to git remote origin", None))],
+			jj::Action::Redo(_) => [jj::Action::Redo(Self::step("New empty commit", None))],
+		}
+	}
+
 	/// one of each, but for the three that only git itself can make, which the practice repositories have for real
 	pub fn actions() -> Vec<Action> {
 		let topic = || OsString::from("refs/heads/topic");
@@ -726,6 +754,7 @@ mod tests {
 			assert!(actions.remove(made_by_git));
 		}
 		assert_eq!(names(&Samples::actions()), actions);
+		assert_eq!(names(&Samples::jj_actions()), variants(include_str!("../../jj/action.rs"), "pub enum Action {"));
 	}
 
 	#[test]

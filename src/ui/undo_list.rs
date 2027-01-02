@@ -7,6 +7,7 @@ use {
 		main_window::MainWindow,
 		off::Off,
 		open_menu::OpenMenu,
+		row_menu::{Outline, RowMenu},
 		session::{Finished, Refreshed, Session},
 		sticky::StickyHeading,
 	},
@@ -23,7 +24,14 @@ use {
 		prelude::*, px, rgb, size, uniform_list, white,
 	},
 	gpui_base::ScrollBounce,
-	gpui_component::{ActiveTheme, Icon, Sizable, button::Button, h_flex, scroll::ScrollableElement, v_flex},
+	gpui_component::{
+		ActiveTheme, Icon, Sizable,
+		button::Button,
+		h_flex,
+		menu::{PopupMenu, PopupMenuItem},
+		scroll::ScrollableElement,
+		v_flex,
+	},
 	gpui_kit_assets::IconName,
 	jiff::{Timestamp, civil::Date, tz::TimeZone},
 	std::{
@@ -418,6 +426,29 @@ impl UndoWindow {
 		}
 	}
 
+	/// what a click on the right brings up, which is only there for the log of jj
+	fn menu(menu: PopupMenu, this: &WeakEntity<Self>, id: u64, cx: &mut App) -> PopupMenu {
+		let Some(view) = this.upgrade() else {
+			return menu;
+		};
+		let view = view.read(cx);
+		let place = view.past().iter().position(|past| past.id == id);
+		let Some((place, step)) = place.and_then(|place| Some((place, view.past()[place].step.clone()?))) else {
+			return menu;
+		};
+		let has_older = view.has_more || place + 1 < view.past().len();
+		let (title, this) = (view.past()[place].title.clone(), this.clone());
+		let item = PopupMenuItem::new("Abandon Older Operations\u{2026}");
+		menu.item(item.off(!has_older || view.is_busy(cx)).on_click(move |_, window, cx| {
+			let (this, step) = (this.clone(), step.clone());
+			let words = format!("You can't undo this, and you can't go back to anything before \u{201c}{title}\u{201d}.");
+			Gooey::ask_for_good("Abandon Older Operations", "Abandon", words, false, window, cx, move |_, cx| {
+				let abandon = jj::Action::AbandonOlder(step.to.clone());
+				this.update(cx, |this, cx| this.act(|session, cx| Some(session.act(abandon, cx)), cx)).ok();
+			});
+		}))
+	}
+
 	fn action_row(&self, place: usize, past: &Past, cx: &mut Context<Self>) -> AnyElement {
 		let theme = cx.theme();
 		let id = past.id;
@@ -447,7 +478,8 @@ impl UndoWindow {
 					this.undo_to(id, cx);
 				}))
 		});
-		h_flex()
+		let this = cx.weak_entity();
+		let row = h_flex()
 			.id(("action", id))
 			.debug_selector(|| format!("action {}", past.title))
 			.role(Role::ListItem)
@@ -474,8 +506,14 @@ impl UndoWindow {
 					.when(!past.has_ended, |title| title.text_color(quiet))
 					.child(Line::drawn(past.title.as_bytes())),
 			)
-			.children(button.map(|button| div().flex_none().child(button)))
-			.into_any_element()
+			.children(button.map(|button| div().flex_none().child(button)));
+		match self.tool(cx) {
+			Tool::Git => row.into_any_element(),
+			Tool::Jj => {
+				RowMenu::new(row, ("about action", id), Outline::Square, move |menu, _, cx| Self::menu(menu, &this, id, cx))
+					.into_any_element()
+			}
+		}
 	}
 
 	fn back_row(row: usize, back: &Back, cx: &App) -> AnyElement {
@@ -671,10 +709,10 @@ mod tests {
 			vcs::{self, Back, Past},
 		},
 		gpui::{
-			AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, Task, TestAppContext, TouchPhase,
-			VisualTestContext, point, px, size,
+			AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, ScrollDelta, ScrollEvent, Task,
+			TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 		},
-		gpui_component::Root,
+		gpui_component::{Root, menu::PopupMenu},
 		jiff::{Timestamp, tz::TimeZone},
 		std::{
 			ffi::OsString,
@@ -798,6 +836,46 @@ mod tests {
 		UndoWindow::until(&view, cx, count(4));
 		assert!(!folder.join("edit").exists());
 		assert!(cx.debug_bounds("outcome Undone: File edits").is_some());
+	}
+
+	#[test]
+	fn menu_test_older_operations_go_only_after_a_yes_and_never_from_the_oldest_row() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("older");
+		for name in ["one", "two"] {
+			sandbox.jj_commit(&folder, name);
+		}
+		let mut app = TestAppContext::single();
+		let (view, _session, mut cx) = UndoWindow::shown(&sandbox, &folder, &mut app);
+		let cx = &mut cx;
+		UndoWindow::until(&view, cx, |view| view.titles().len() > 3);
+		let states = sandbox.jj_states(&folder);
+		let (newest, oldest) = view.read_with(cx, |view, _| {
+			let past = view.past();
+			let known = past.iter().rposition(|past| past.step.is_some()).expect("a step");
+			(past[0].id, past[known].id)
+		});
+		let items = |id: u64, cx: &mut VisualTestContext| {
+			let this = view.downgrade();
+			cx.update(|window, cx| PopupMenu::build(window, cx, |menu, _, cx| UndoWindow::menu(menu, &this, id, cx)))
+		};
+		assert!(!items(newest, cx).read_with(cx, |menu, _| menu.is_empty()));
+		assert!(!items(oldest, cx).read_with(cx, |menu, _| menu.is_empty()));
+		let open = |cx: &mut VisualTestContext| {
+			let title = view.read_with(cx, |view, _| format!("action {}", view.past()[0].title));
+			let place = cx.debug_bounds(title.leak()).expect("a row").center();
+			cx.simulate_mouse_down(place, MouseButton::Right, Modifiers::none());
+			cx.simulate_mouse_up(place, MouseButton::Right, Modifiers::none());
+			cx.run_until_parked();
+			cx.simulate_keystrokes("down enter");
+			cx.run_until_parked();
+		};
+		open(cx);
+		UndoWindow::click(cx, "keep-entries");
+		assert_eq!(sandbox.jj_states(&folder), states);
+		open(cx);
+		UndoWindow::click(cx, "clear-entries");
+		UndoWindow::until(&view, cx, |view| view.past().len() == 2);
 	}
 
 	#[test]

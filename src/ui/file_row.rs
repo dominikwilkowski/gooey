@@ -46,6 +46,7 @@ pub enum FileRow {
 	},
 	/// a file that jj leaves out of the change, which is only there to be seen
 	LeftOut {
+		path: PathBuf,
 		label: String,
 		/// why it does
 		reason: String,

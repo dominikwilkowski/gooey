@@ -43,6 +43,9 @@ pub struct Repository {
 }
 
 impl Repository {
+	/// the setting for how large a new file may be
+	const NEW_FILES: &'static str = "snapshot.max-new-file-size";
+
 	/// finds the repository that holds a folder, and refuses one that git can't be asked about too
 	pub async fn open(folder: &Path, runner: Arc<Runner>, allowed: &[Allowed]) -> Result<Self, Failure> {
 		let jj = runner.jj();
@@ -122,6 +125,18 @@ impl Repository {
 	/// whether this is the first commit of all, which every repository of jj has and which git has never heard of
 	fn is_root(commit: &str) -> bool {
 		commit.bytes().all(|digit| digit == b'0')
+	}
+
+	/// how large a new file may be to get into a change by itself, as the config of jj says it
+	pub async fn new_file_size(runner: &Runner) -> Result<String, Failure> {
+		let size = Invocation::jj(Effect::Reads, runner.log().folder(), &["config", "get", Self::NEW_FILES]);
+		Ok(String::from(String::from_utf8_lossy(&Self::read(runner, size).await?).trim()))
+	}
+
+	/// writes another size into my own config of jj, which counts for every repository and in the terminal too
+	pub async fn set_new_file_size(runner: &Runner, size: &'static str) -> Result<(), Failure> {
+		let set = ["config", "set", "--user", Self::NEW_FILES, size];
+		Self::read(runner, Invocation::jj(Effect::Writes, runner.log().folder(), &set)).await.map(drop)
 	}
 
 	/// one file as it is named from the top of the repository, in the language of jj for files

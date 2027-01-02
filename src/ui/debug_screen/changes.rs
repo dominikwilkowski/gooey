@@ -2,7 +2,7 @@ use {
 	super::{DebugWindow, Picker, samples::Samples},
 	crate::{
 		git::{Action, Done, FetchFrom, PullFrom},
-		vcs::Failure,
+		vcs::{self, Failure},
 	},
 	gpui::{App, Context, IntoElement, ParentElement, Render, Styled, Window, div, px},
 	gpui_component::{h_flex, select::Select, v_flex},
@@ -23,7 +23,7 @@ impl ChangesPage {
 	const BEHIND: usize = 3;
 
 	pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-		let actions = Samples::actions().iter().map(Samples::name).collect::<Vec<_>>();
+		let actions = Self::actions().map(|action| Self::name(&action)).collect::<Vec<_>>();
 		let done = Samples::done().into_iter().map(|done| format!("Done: {}", Samples::titled(&done)));
 		let failed = Samples::errors().into_iter().map(|error| format!("Failed: {}", Samples::titled(&error)));
 		let ends = [String::from("Never, until it's stopped")].into_iter().chain(done).chain(failed);
@@ -38,6 +38,19 @@ impl ChangesPage {
 		}
 	}
 
+	/// the ones of both tools, because what an open repository shows of them is the same code
+	fn actions() -> impl Iterator<Item = vcs::Action> {
+		let of_git = Samples::actions().into_iter().map(vcs::Action::Git);
+		of_git.chain(Samples::jj_actions().into_iter().map(vcs::Action::Jj))
+	}
+
+	fn name(action: &vcs::Action) -> String {
+		match action {
+			vcs::Action::Git(action) => Samples::name(action),
+			vcs::Action::Jj(action) => format!("jj: {}", Samples::name(action)),
+		}
+	}
+
 	/// the end at this place of the list
 	pub fn end(place: usize) -> Option<Result<Done, Failure>> {
 		let done = Samples::done().into_iter().map(Ok);
@@ -45,8 +58,9 @@ impl ChangesPage {
 		ends.nth(place.checked_sub(1)?)
 	}
 
-	fn fire(action: Action, after: Duration, end: Option<Result<Done, Failure>>, cx: &mut App) {
-		let words = Samples::name(&action);
+	fn fire(action: impl Into<vcs::Action>, after: Duration, end: Option<Result<Done, Failure>>, cx: &mut App) {
+		let action = action.into();
+		let words = Self::name(&action);
 		DebugWindow::in_repository(cx, |session, _, cx| {
 			let ends = end.map(|end| (after, end));
 			session.update(cx, |session, cx| session.pretend(action, ends, cx));
@@ -73,7 +87,7 @@ impl Render for ChangesPage {
 			h_flex().gap_3().child(label).child(div().flex_1().min_w_0().child(select))
 		};
 		let picked = |this: &Self, cx: &App| {
-			let action = Samples::actions().into_iter().nth(DebugWindow::picked(&this.action, cx));
+			let action = Self::actions().nth(DebugWindow::picked(&this.action, cx));
 			let after = Self::AFTER[DebugWindow::picked(&this.after, cx)];
 			action.map(|action| (action, after, Self::end(DebugWindow::picked(&this.end, cx))))
 		};
@@ -108,7 +122,7 @@ impl Render for ChangesPage {
 			.child(
 				DebugWindow::section(
 					"Any Action, Any End",
-					"The open repository shows it like a real one, but Git never runs and nothing changes. Some pairs can't happen for real.",
+					"The open repository shows it like a real one, but neither Git nor jj runs and nothing changes. Some pairs can't happen for real.",
 					cx,
 				)
 				.child(row("Action:", &self.action))
