@@ -1,13 +1,13 @@
 use {
-	super::{Repository, Step},
+	super::{Push, Repository, Step},
 	crate::{
 		activities::Stops,
 		command::{Effect, Invocation, Runner},
-		vcs::{Commit, Consequences, Described, Done, Failure, Reach},
+		vcs::{Commit, Consequences, Described, Done, Failure, Place, Reach, References},
 	},
 	smol::{channel::Receiver, future},
 	std::{
-		ffi::{OsStr, OsString},
+		ffi::OsString,
 		fs::File,
 		sync::{
 			Arc,
@@ -24,11 +24,20 @@ pub enum Action {
 	/// makes another change the current one
 	Edit(Target),
 	/// gives a change another description, which takes the place of the one that it was written over
-	Describe { target: Target, was: String, message: String },
+	Describe {
+		target: Target,
+		was: String,
+		message: String,
+	},
 	/// gives the current change a description and begins a new one on top of it
-	Commit { change: String, was: String, message: String },
+	Commit {
+		change: String,
+		was: String,
+		message: String,
+	},
 	/// gets what is new on these remotes, each in an operation of its own
 	Fetch(Vec<OsString>),
+	Push(Push),
 	/// goes back to the state before a step
 	Undo(Step),
 	/// goes forward again to the state before an undo
@@ -47,7 +56,7 @@ pub enum Target {
 }
 
 impl Target {
-	fn revset(&self) -> String {
+	pub(super) fn revset(&self) -> String {
 		match self {
 			Self::Current => String::from("@"),
 			Self::Change(letters) => format!("change_id({letters})"),
@@ -67,7 +76,13 @@ impl Target {
 impl Action {
 	/// a change in words, as far as it can be told before jj is asked
 	pub fn described(&self) -> Described {
+		let place;
 		let (words, what) = match self {
+			Self::Push(push) => {
+				place =
+					Place { remote: push.remote.clone(), branch: References::full("refs/heads", &push.bookmark) }.to_string();
+				(["Pushing", "Pushed", "Push failed:"], &place[..])
+			}
 			Self::Fetch(remotes) => {
 				let words = ["Fetching", "Fetched", "Fetch failed:"];
 				match &remotes[..] {
@@ -84,6 +99,7 @@ impl Action {
 		};
 		let reach = match self {
 			Self::Fetch(_) => Reach::Fetch,
+			Self::Push(_) => Reach::Push,
 			_ => Reach::Local,
 		};
 		Described { reach, words, what: String::from(what) }
@@ -93,7 +109,7 @@ impl Action {
 	pub fn consequences(&self) -> Consequences {
 		// each of them can make another change the current one, and only what waits for a remote can be stopped
 		let stops = match self {
-			Self::Fetch(_) => Stops::ByItself,
+			Self::Fetch(_) | Self::Push(_) => Stops::ByItself,
 			_ => Stops::Never,
 		};
 		Consequences { moves_head: true, stops, ..Consequences::default() }
@@ -142,6 +158,7 @@ impl Repository {
 				}
 				failed.map_or(Ok(Done::Quietly), Err)
 			}
+			Action::Push(push) => self.push(&push, &alone, stopped).await.map(|()| Done::Pushed),
 			// the edits since then are saved by now, and are what the button names next
 			Action::Undo(step) => self.restore(step, &alone).await.map(Done::SteppedBack),
 			Action::Redo(step) => self.restore(step, &alone).await.map(Done::SteppedForward),
@@ -156,19 +173,19 @@ impl Repository {
 	}
 
 	/// a command that says all that there is to say by what shows afterwards
-	async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
+	pub(super) async fn run_quietly(&self, asked: Invocation, alone: &Arc<File>) -> Result<Done, Failure> {
 		let outcome = Self::run_to_the_end(self.git.runner(), asked, future::pending(), Arc::clone(alone)).await?;
 		if outcome.succeeded() { Ok(Done::Quietly) } else { Err(Failure::Refused(outcome)) }
 	}
 
-	/// a name as jj takes it where it would read a pattern
-	fn exactly(name: &OsStr) -> String {
-		format!("exact:{}", Invocation::quoted(&name.to_string_lossy()))
-	}
-
 	/// a command that reaches a remote, with the git that i chose instead of the first one that jj would find, which
 	/// a stop ends before anything else can begin here
-	async fn on_a_remote(&self, asked: Invocation, alone: &Arc<File>, stopped: &Receiver<()>) -> Result<(), Failure> {
+	pub(super) async fn on_a_remote(
+		&self,
+		asked: Invocation,
+		alone: &Arc<File>,
+		stopped: &Receiver<()>,
+	) -> Result<(), Failure> {
 		// a path is never a value of toml, which jj takes as it is then
 		let git = self.git.runner().git();
 		let asked = asked.option("--config", format!("git.executable-path={}", git.display()));
@@ -213,7 +230,7 @@ impl Repository {
 	/// refuses what is no longer the one thing that i clicked
 	/// jj would bring back a version that was replaced, and make a merge on top of both versions of a change that has
 	/// come to have two
-	async fn check_that_it_is_one(&self, target: &Target) -> Result<(), Failure> {
+	pub(super) async fn check_that_it_is_one(&self, target: &Target) -> Result<(), Failure> {
 		if *target == Target::Current {
 			return Ok(());
 		}
@@ -255,7 +272,7 @@ mod tests {
 
 	impl Sandbox {
 		/// carries out an action of jj as another window would, which knows nothing of this one
-		fn jj_apply(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
+		pub fn jj_apply(&self, folder: &Path, action: Action) -> Result<Done, Failure> {
 			let (_stop, stopped) = channel::bounded(1);
 			smol::block_on(self.open_jj(folder).apply(action, &stopped))
 		}

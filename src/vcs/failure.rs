@@ -78,6 +78,10 @@ pub enum Failure {
 	NotCurrentAnymore,
 	/// the change of jj that was clicked has another version by now, several of them or none
 	RewrittenSince,
+	/// the bookmark or the tag that an action is about is not here anymore, which a push would delete on the remote too
+	NameGone,
+	/// the bookmark that was to be moved up does not stand below the change anymore, so its place would be lost
+	MovedSince,
 	/// what kept the files from being saved, without which nothing else may change
 	HeldBack(Box<HeldBack>),
 	/// the change has no lines that could go into the index one by one
@@ -596,6 +600,10 @@ impl Display for Failure {
 			Self::RewrittenSince => formatter.write_str(
 				"This change was rewritten or abandoned since Gooey read it, so nothing was done. Try again",
 			),
+			Self::NameGone => formatter.write_str("This bookmark or tag isn't here anymore, so nothing was done"),
+			Self::MovedSince => {
+				formatter.write_str("The bookmark was moved since Gooey read it, so nothing was done. Look at it again")
+			}
 			Self::HeldBack(reason) => reason.fmt(formatter),
 			Self::OnlyAsAWhole => formatter.write_str(
 				"This change can only be staged, unstaged or discarded as a whole file, not line by line",

@@ -216,7 +216,7 @@ mod tests {
 	};
 
 	impl Sandbox {
-		fn jj_references(&self, folder: &Path) -> References {
+		pub fn jj_references(&self, folder: &Path) -> References {
 			let repository = self.open_jj(folder);
 			let operation = smol::block_on(repository.latest_operation()).expect("a state");
 			smol::block_on(repository.references(&operation)).expect("names")

@@ -5,6 +5,7 @@ mod details;
 mod history;
 mod names;
 mod operations;
+mod pushing;
 mod reading;
 
 use {
@@ -26,6 +27,7 @@ use {
 pub use {
 	action::{Action, Target},
 	operations::{Operation, Step},
+	pushing::{How, Offer, Outgoing, Push},
 	reading::{HeldBack, LeftOut, Reading, Saved},
 };
 

@@ -339,9 +339,12 @@ impl Repository {
 		self.rows(revset, &Commit::template("\"\""), skip, count, false).await
 	}
 
+	/// the first commits that a revset stands for, which are no list that goes on
+	pub(super) async fn changes(&self, revset: &str, count: usize) -> Result<Vec<Commit>, Failure> {
+		self.rows_at(self.latest_operation().await?, revset, &Commit::template("\"\""), 0, count, false).await
+	}
+
 	/// a part of a list
-	/// jj can't leave out the first ones, and is fast enough to read them again
-	/// where the template picks some of the commits, jj counts all of them, and can't be told how many are enough
 	async fn rows(
 		&self,
 		revset: &str,
@@ -350,7 +353,20 @@ impl Repository {
 		count: usize,
 		picks: bool,
 	) -> Result<Vec<Commit>, Failure> {
-		let operation = self.operation(revset, skip == 0).await?;
+		self.rows_at(self.operation(revset, skip == 0).await?, revset, template, skip, count, picks).await
+	}
+
+	/// jj can't leave out the first ones, and is fast enough to read them again
+	/// where the template picks some of the commits, jj counts all of them, and can't be told how many are enough
+	async fn rows_at(
+		&self,
+		operation: String,
+		revset: &str,
+		template: &str,
+		skip: usize,
+		count: usize,
+		picks: bool,
+	) -> Result<Vec<Commit>, Failure> {
 		let limit = if picks { usize::MAX } else { skip.saturating_add(count) };
 		let log = |folder: &Path| {
 			// drawn with the graph, because only then jj keeps the commits of a branch together

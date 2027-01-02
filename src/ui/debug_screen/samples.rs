@@ -154,6 +154,8 @@ impl Samples {
 			Failure::ChangedSince => [Failure::ChangedSince],
 			Failure::DescribedSince => [Failure::DescribedSince],
 			Failure::NotCurrentAnymore => [Failure::NotCurrentAnymore],
+			Failure::NameGone => [Failure::NameGone],
+			Failure::MovedSince => [Failure::MovedSince],
 			Failure::RewrittenSince => [Failure::RewrittenSince],
 			Failure::HeldBack(_) => [HeldBack::Stale, HeldBack::GitHalfway(Operation::Patches)].map(Failure::from),
 			Failure::OnlyAsAWhole => [Failure::OnlyAsAWhole],
