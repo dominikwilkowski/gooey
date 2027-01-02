@@ -24,6 +24,9 @@ pub struct OpenMenu {
 }
 
 impl OpenMenu {
+	/// how far a menu stays away from the edges of the window
+	const MARGIN: Pixels = px(8.);
+
 	/// says whether there is anything in the menu
 	fn open(
 		open: &Entity<Option<Self>>,
@@ -35,6 +38,8 @@ impl OpenMenu {
 		let before = window.focused(cx);
 		let menu = PopupMenu::build(window, cx, |menu, window, cx| {
 			let menu = menu.when_some(before, PopupMenu::action_context);
+			// the library scrolls one with many entries at half of the window, and this one can use all of it
+			let menu = menu.when(place.is_some(), |menu| menu.max_h(window.viewport_size().height - Self::MARGIN * 2.));
 			fill(menu, window, cx)
 		});
 		if menu.read(cx).is_empty() {
@@ -66,7 +71,7 @@ impl OpenMenu {
 				BoxShadow::new(px(0.), px(0.), theme.foreground.opacity(0.25)).spread_radius(px(0.5)),
 			])
 			.child(self.menu.clone());
-		let menu = anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(framed);
+		let menu = anchored().anchor(anchor).snap_to_window_with_margin(Self::MARGIN).child(framed);
 		let menu = match self.place {
 			Some(place) => menu.position(place),
 			None => menu,
@@ -362,6 +367,25 @@ mod tests {
 			assert_eq!(menu.intersect(&window), menu, "{row}");
 			shown.cx.simulate_keystrokes("escape");
 		}
+	}
+
+	#[test]
+	fn open_test_long_menu_uses_the_whole_window_before_it_scrolls() {
+		let sandbox = Sandbox::new();
+		let (folder, _) = sandbox.jj_clone();
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let mut height = |window: f32| {
+			shown.cx.simulate_resize(size(px(1200.), px(window)));
+			shown.open_menu("commit 0");
+			let menu = shown.cx.debug_bounds("menu").expect("a menu");
+			shown.cx.simulate_keystrokes("escape");
+			f32::from(menu.size.height)
+		};
+		let whole = height(3000.);
+		assert!(whole > 300., "{whole}");
+		assert_eq!(height(whole + 20.), whole);
+		assert!(height(500.) <= 500. - 16.);
 	}
 
 	#[test]
