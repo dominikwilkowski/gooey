@@ -633,17 +633,6 @@ impl PushView {
 			quiet("The description you typed isn't in jj yet, so it doesn't go along.")
 				.debug_selector(|| String::from("text stays"))
 		});
-		let replaced = self.replaced(cx);
-		let push = Button::new("push").debug_selector(|| String::from("push bookmark"));
-		let push = match &replaced {
-			Some(name) => {
-				push.danger().label(format!("Replace {} on {}", name.to_string_lossy(), self.remote.to_string_lossy()))
-			}
-			None => push.primary().label("Push Bookmark"),
-		};
-		let push = push.off(!self.can_push(cx)).loading(is_sending).on_click(cx.listener(|this, _, _, cx| this.push(cx)));
-		let cancel = Button::new("cancel").debug_selector(|| String::from("cancel push")).label("Cancel");
-		let cancel = cancel.on_click(cx.listener(|this, _, _, cx| this.close(cx)));
 		Preferences::form(Self::press, Self::close, cx)
 			.track_focus(&self.focus)
 			.flex_none()
@@ -658,7 +647,24 @@ impl PushView {
 			.children(typed)
 			.children(self.warning(cx))
 			.children(failure)
-			.child(h_flex().justify_end().gap_2().child(cancel).child(push))
+	}
+
+	/// they stand below everything else, where they stay while jj is asked and the form above grows
+	fn buttons(&self, cx: &Context<Self>) -> Div {
+		let is_sending = self.sending.is_some();
+		let replaced = self.replaced(cx);
+		let push = Button::new("push").debug_selector(|| String::from("push bookmark"));
+		let push = match &replaced {
+			Some(name) => {
+				push.danger().label(format!("Replace {} on {}", name.to_string_lossy(), self.remote.to_string_lossy()))
+			}
+			None => push.primary().label("Push Bookmark"),
+		};
+		let push = push.off(!self.can_push(cx)).loading(is_sending).on_click(cx.listener(|this, _, _, cx| this.push(cx)));
+		let cancel = Button::new("cancel").debug_selector(|| String::from("cancel push")).label("Cancel");
+		let cancel = cancel.on_click(cx.listener(|this, _, _, cx| this.close(cx)));
+		let buttons = h_flex().flex_none().p_3().gap_2().justify_end().border_t_1().border_color(cx.theme().border);
+		buttons.child(cancel).child(push)
 	}
 
 	fn row(&self, place: usize, change: &Commit, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -734,7 +740,7 @@ impl Render for PushView {
 			.font_weight(FontWeight::MEDIUM)
 			.child("What gets pushed");
 		let left = v_flex().size_full().border_r_1().border_color(theme.border).child(self.heading(cx));
-		let left = left.child(self.form(cx)).child(title).child(self.list(cx));
+		let left = left.child(self.form(cx)).child(title).child(self.list(cx)).child(self.buttons(cx));
 		h_resizable("push")
 			.with_state(&self.split)
 			.child(resizable_panel().size(px(460.)).size_range(Gooey::LIST).child(left))
