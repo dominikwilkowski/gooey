@@ -1481,17 +1481,18 @@ impl WorkingCopy {
 		selected: Option<&SelectedRows>,
 		cx: &Context<Self>,
 	) -> (TextLayout, AnyElement) {
-		let picked = row.place().is_some_and(|place| selection.picked.keys.contains(&place));
+		let is_git = self.current.is_none();
+		// jj has no lines for a link or anything else that only goes as a whole
+		let has_lines = |file: usize| is_git || diff.files.get(file).is_some_and(|file| !jj::Parts::hunks(file).is_empty());
+		let place = row.place().filter(|place| !diff.untracked && has_lines(place.file));
+		let picked = place.map(|place| selection.picked.keys.contains(&place));
 		let part = selected.map(|selected| selected.within(index, DiffRow::in_sight(row.words()).len()));
 		let words = ColoredRows::words(row.words(), diff.rows.shades(index), part, cx.theme());
 		let layout = words.layout().clone();
 		let drawn = row.render(index, picked, words, &selection.sideways, cx.theme()).cursor_text();
 		let drawn = drawn.debug_selector(|| format!("diff {index}"));
-		let is_git = self.current.is_none();
-		// jj has no lines for a link or anything else that only goes as a whole
-		let has_lines = |file: usize| is_git || diff.files.get(file).is_some_and(|file| !jj::Parts::hunks(file).is_empty());
-		let drawn = match *row {
-			DiffRow::Line { place: Some(place), .. } if has_lines(place.file) && !diff.untracked => drawn
+		let drawn = match (row, place) {
+			(_, Some(place)) => drawn
 				// shift picks all lines from the one clicked last, and would select their words as well
 				.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, _, cx| {
 					if event.modifiers.shift {
@@ -1503,7 +1504,7 @@ impl WorkingCopy {
 						this.pick(place, event.modifiers(), cx);
 					}
 				})),
-			DiffRow::Hunk { file, hunk, .. } if !is_git && has_lines(file) => {
+			(&DiffRow::Hunk { file, hunk, .. }, _) if !is_git && has_lines(file) => {
 				let some_picked = selection.picked.has_some_in(file, hunk);
 				let restore = Button::new(("restore-hunk", index))
 					.debug_selector(move || format!("restore hunk {hunk}"))
@@ -1516,7 +1517,7 @@ impl WorkingCopy {
 					restore.on_click(cx.listener(move |this, _, window, cx| this.discard_chunk(file, hunk, window, cx)));
 				drawn.child(restore)
 			}
-			DiffRow::Hunk { file, hunk, .. } if is_git => {
+			(&DiffRow::Hunk { file, hunk, .. }, _) if is_git => {
 				let some_picked = selection.picked.has_some_in(file, hunk);
 				let (discard, change) = Self::chunk_buttons(diff.side, diff.untracked, some_picked);
 				// as tall as its row, which is all the room a line of the diff has

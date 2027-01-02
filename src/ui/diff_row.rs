@@ -229,7 +229,7 @@ impl DiffRow {
 	pub fn render(
 		&self,
 		index: usize,
-		picked: bool,
+		picked: Option<bool>,
 		words: StyledText,
 		sideways: &Sideways,
 		theme: &Theme,
@@ -265,7 +265,9 @@ impl DiffRow {
 					.border_r_1()
 					.border_color(theme.border)
 					.text_color(theme.muted_foreground)
-					.when(picked, |numbers| {
+					// the words beside them can be selected, so only here the mouse says that a click picks the line
+					.when(picked.is_some(), Styled::cursor_pointer)
+					.when(picked == Some(true), |numbers| {
 						numbers
 							// the blue of a picked line
 							.bg(rgb(Gooey::SELECTED))

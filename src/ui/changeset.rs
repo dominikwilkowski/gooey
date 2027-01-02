@@ -1082,7 +1082,7 @@ impl Changeset {
 					}
 				}
 				let drawn = line
-					.render(index, false, words, &shown.sideways, theme)
+					.render(index, None, words, &shown.sideways, theme)
 					.debug_selector(|| format!("line {file}:{row}"))
 					.cursor_text()
 					.font_family(theme.mono_font_family.clone())

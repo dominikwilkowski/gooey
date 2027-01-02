@@ -192,7 +192,7 @@ impl RewriteView {
 		let picks = &self.picker.picks;
 		// every file is drawn as if it was the only one
 		let place = row.place().map(|place| Place { file, ..place }).filter(|_| picks.has_lines(file));
-		let is_picked = place.is_some_and(|place| picks.has(&place));
+		let is_picked = place.map(|place| picks.has(&place));
 		let words = ColoredRows::words(row.words(), rows.shades(index), None, cx.theme());
 		let drawn = row.render(index, is_picked, words, &self.picker.sideways, cx.theme());
 		let drawn = drawn.debug_selector(|| format!("line {index}"));

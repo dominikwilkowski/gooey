@@ -422,7 +422,7 @@ impl Render for Drawings {
 		let theme = cx.theme().clone();
 		let rows = self.rows.iter().enumerate().map(|(place, row)| {
 			let words = StyledText::new(DiffRow::in_sight(row.words()));
-			row.render(place, self.picked == Some(place), words, &self.sideways, &theme).on_click(cx.listener(
+			row.render(place, Some(self.picked == Some(place)), words, &self.sideways, &theme).on_click(cx.listener(
 				move |this, _, _, cx| {
 					this.picked = (this.picked != Some(place)).then_some(place);
 					cx.notify();
