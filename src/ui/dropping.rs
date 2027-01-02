@@ -429,7 +429,10 @@ mod tests {
 				main_window::Shown,
 			},
 		},
-		gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, point, px, size},
+		gpui::{
+			Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+			TestAppContext, point, px, size,
+		},
 		std::path::PathBuf,
 	};
 
@@ -727,5 +730,29 @@ mod tests {
 		goes_on.try_send(Ok(())).expect("it waits");
 		shown.settle();
 		assert_eq!(id("subject(one)-"), before);
+	}
+
+	#[test]
+	fn drop_on_test_key_that_goes_down_with_the_drop_makes_nothing_that_no_words_told_of() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_lines();
+		let id = |revset: &str| sandbox.jj_id(&folder, revset);
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let [from, to] = ["subject(two)", "subject(side)"].map(|revset| shown.row_of(&id(revset)));
+		let current = id("@");
+		shown.carry(from, to, NONE);
+		shown.until("the answer", |shown| shown.cx.debug_bounds("hint Hold Option to merge them instead"));
+		let position = shown.place(to);
+		// both come before the next picture
+		shown.cx.update(|window, cx| {
+			let keys = ModifiersChangedEvent { modifiers: OPTION, ..ModifiersChangedEvent::default() };
+			window.dispatch_event(PlatformInput::ModifiersChanged(keys), cx);
+			let up = MouseUpEvent { position, button: MouseButton::Left, click_count: 1, modifiers: OPTION };
+			window.dispatch_event(PlatformInput::MouseUp(up), cx);
+		});
+		shown.settle();
+		shown.settle();
+		assert_eq!(id("@"), current);
 	}
 }

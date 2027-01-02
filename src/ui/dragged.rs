@@ -114,6 +114,8 @@ struct Drag {
 	over: Option<Rc<DropPlace>>,
 	/// the place that would take it
 	lit: Option<Rc<DropPlace>>,
+	/// the keys that were held when the words beside the pointer were drawn
+	said_with: Modifiers,
 	/// whether jj is still asked about that place, which is lit by its last answer and takes nothing until the next one
 	waits: bool,
 	/// the keys that are held, by the last word of them
@@ -195,6 +197,7 @@ impl DropPlace {
 	pub fn light(lit: Option<Rc<Self>>, window: &Window, cx: &mut App) {
 		let drag = cx.default_global::<Drag>();
 		drag.waits = false;
+		drag.said_with = drag.keys;
 		if drag.lit != lit {
 			drag.lit = lit;
 			window.defer(cx, |window, _| window.refresh());
@@ -208,9 +211,10 @@ impl DropPlace {
 		cx.default_global::<Drag>().waits = true;
 	}
 
-	/// whether a drop does here what the words beside the pointer say
+	/// whether a drop does here what the words beside the pointer say, which a key can have changed since they were drawn
 	pub fn takes(&self, cx: &App) -> bool {
-		self.was_lit(cx) && !cx.global::<Drag>().waits
+		let drag = cx.global::<Drag>();
+		self.was_lit(cx) && !drag.waits && drag.said_with == drag.keys
 	}
 
 	pub fn is_lit(&self, cx: &App) -> bool {
