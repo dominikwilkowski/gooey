@@ -195,6 +195,15 @@ impl Names {
 		}
 	}
 
+	/// a path inside of a pattern, where each sign stands for itself
+	fn literal(path: &str) -> String {
+		let signs = path.chars().map(|sign| match sign {
+			'*' | '?' | '[' | '{' | '}' | '\\' => format!("[{sign}]"),
+			_ => String::from(sign),
+		});
+		signs.collect()
+	}
+
 	/// the changes that an id can be finished to, or that have the words where only an id fits
 	fn ids(&self, place: &Place, typed: &str) -> Vec<Name> {
 		let takes = |kind: Kind| place.kinds.contains(&kind);
@@ -207,6 +216,8 @@ impl Names {
 		let names = self.changes.iter().filter_map(|change| {
 			let (whole, short) = match by_commit {
 				true => (&*change.hash, String::from(change.hash.get(..12)?)),
+				// jj takes the number of a version only outside of the function
+				false if by_change => (change.change()?, change.revision.as_ref()?.change.short().letters),
 				false => (change.change()?, change.revision.as_ref()?.change.short().to_string()),
 			};
 			let has_words = (by_change || by_commit) && query.is_in(&change.words());
@@ -232,11 +243,17 @@ impl Names {
 			is_open,
 		};
 		// the terminal can use the revset from any folder, so the path says where it begins
-		let path = |path: &str| match kind {
+		// behind the name of a pattern the path has to be one, which says of a folder that everything in it is meant
+		let is_in_pattern = kind.is_some_and(|kind| kind.ends_with("glob") || kind.ends_with("glob-i"));
+		let path = |path: &str, inside: &str| match kind {
+			Some(_) if is_in_pattern => Invocation::quoted(&format!("{}{inside}", Self::literal(path))),
 			Some(_) => Invocation::quoted(path),
 			None => format!("root:{}", Invocation::quoted(path)),
 		};
-		let is_glob = typed.contains(['*', '?', '[', '{']);
+		let is_closed = [['[', ']'], ['{', '}']].map(|signs| signs.map(|sign| typed.matches(sign).count()));
+		let is_closed = is_closed.iter().all(|[open, closed]| open == closed);
+		// brackets are also in the names of files
+		let is_glob = typed.contains(['*', '?']) || (is_closed && typed.contains('{') && typed.contains(','));
 		let mut patterns = Vec::new();
 		if kind.is_none() {
 			// a short word can begin too much
@@ -245,10 +262,11 @@ impl Names {
 			patterns.extend(
 				fixed.map(|(pattern, about)| name(What::Pattern, String::from(pattern), String::from(pattern), about, true)),
 			);
-			if !typed.is_empty() {
+			// jj refuses one that isn't closed yet
+			if !typed.is_empty() && (is_closed || !is_glob) {
 				let (inside, about) = match is_glob {
 					true => (String::from(typed), "every path like that"),
-					false => (format!("**/*{typed}*"), "every file with it in its name"),
+					false => (format!("**/*{}*", Self::literal(typed)), "every file with it in its name"),
 				};
 				let pattern = format!("root-glob:{}", Invocation::quoted(&inside));
 				patterns.push(name(What::Pattern, pattern.clone(), pattern, about, false));
@@ -267,16 +285,14 @@ impl Names {
 				true => (0..all.len()).filter(|place| !all[*place].contains('/')).collect::<Vec<_>>(),
 				false => query.closest_files(all.iter().copied()),
 			};
-			folders.extend(
-				found.into_iter().take(Self::FOLDERS).map(|place| {
-					name(What::Folder, format!("{}/", all[place]), path(all[place]), "with everything in it", false)
-				}),
-			);
+			folders.extend(found.into_iter().take(Self::FOLDERS).map(|place| {
+				name(What::Folder, format!("{}/", all[place]), path(all[place], "/**"), "with everything in it", false)
+			}));
 		}
 		let room = Self::OFFERED.saturating_sub(folders.len() + patterns.len());
 		let found = query.closest_files(files).into_iter().take(room);
 		let found = found.map(|place| &self.files[place]);
-		folders.extend(found.map(|file| name(What::File, file.clone(), path(file), "", false)));
+		folders.extend(found.map(|file| name(What::File, file.clone(), path(file, ""), "", false)));
 		folders.extend(patterns);
 		folders
 	}
@@ -331,7 +347,9 @@ impl Names {
 			}
 		}
 		if takes(Kind::Bookmark) {
-			for name in self.bookmarks.iter().chain(self.remote_bookmarks.iter().map(|(name, _)| name)) {
+			let is_remote = place.function_name.is_some_and(|name| name.contains("remote_bookmarks"));
+			let on_remotes = self.remote_bookmarks.iter().map(|(name, _)| name).filter(|_| is_remote);
+			for name in self.bookmarks.iter().filter(|_| !is_remote).chain(on_remotes) {
 				add(What::Bookmark, name, self.pattern(name, has_kind));
 			}
 		}
@@ -341,9 +359,10 @@ impl Names {
 		if takes(Kind::Remote) {
 			self.remotes.iter().for_each(|name| add(What::Remote, name, self.pattern(name, has_kind)));
 		}
-		let people = [Kind::AuthorName, Kind::AuthorEmail, Kind::CommitterName, Kind::CommitterEmail];
-		if people.into_iter().any(takes) {
-			self.people.iter().for_each(|name| add(What::Person, name, self.pattern(name, has_kind)));
+		let names = takes(Kind::AuthorName) || takes(Kind::CommitterName);
+		let emails = takes(Kind::AuthorEmail) || takes(Kind::CommitterEmail);
+		for name in self.people.iter().filter(|name| if name.contains('@') { emails } else { names }) {
+			add(What::Person, name, self.pattern(name, has_kind));
 		}
 		if takes(Kind::Date) && !has_kind {
 			for (text, about) in Self::DATES {
@@ -377,15 +396,30 @@ impl Names {
 		} else {
 			offer.names.extend(self.ids(&place, &place.typed));
 		}
-		if place.kinds.iter().copied().any(Help::is_pattern) && !has_kind {
-			let mut patterns = Self::PATTERNS.map(|(kind, about)| {
+		// behind the name of a bookmark comes its remote and nothing else
+		let is_remote = text[..place.word.start].ends_with('@');
+		if place.kinds.iter().copied().any(Help::is_pattern) && !has_kind && !is_remote {
+			let is_description = place.function_name == Some("description");
+			let patterns = Self::PATTERNS.into_iter().map(|(kind, about)| {
 				// the word is what to look for, or the start of one of these
 				let is_kind = place.typed.len() > 2 && kind.starts_with(&*place.typed);
 				let inside = if is_kind { "" } else { &*place.typed };
-				let text = format!("{kind}:{}", Invocation::quoted(inside));
+				let mut text = format!("{kind}:{}", Invocation::quoted(inside));
+				// jj ends each description with a line break, which has to be in there too
+				if is_description && !inside.is_empty() && !inside.ends_with('*') {
+					text.insert_str(
+						text.len() - 1,
+						match kind {
+							"exact" => "\\n",
+							"glob" => "*",
+							_ => "",
+						},
+					);
+				}
 				let (label, about) = (text.clone().into(), about.into());
 				Name { what: What::Pattern, label, text, about, is_open: inside.is_empty() }
 			});
+			let mut patterns = patterns.collect::<Vec<_>>();
 			patterns.sort_by_key(|name| !name.is_open);
 			offer.names.extend(patterns);
 		}
@@ -674,7 +708,7 @@ mod tests {
 				functions: table.functions.iter().map(Names::function).collect(),
 				revsets: text(&["team", "taken"]),
 				bookmarks: text(&["main", "feature/x-1", "odd name", "taken", "a{b}"]),
-				remote_bookmarks: vec![(String::from("main"), String::from("origin"))],
+				remote_bookmarks: ["main", "theirs"].map(|name| (String::from(name), String::from("origin"))).to_vec(),
 				tags: text(&["v1.0"]),
 				remotes: text(&["origin", "fork"]),
 				people: text(&["Ann \"A\" Lee", "ann@example.invalid", "bot[bot]"]),
@@ -765,7 +799,7 @@ mod tests {
 	fn filesets_test_jj_finds_with_each_of_them_what_the_list_says() {
 		let sandbox = Sandbox::new();
 		let folder = sandbox.jj_repository("filesets");
-		let files = ["foo/bar/baz", "foobar", "odd \"name\".rs", "src/a.rs", "src/foo", "src/inner/b.rs"];
+		let files = ["[id]/x{y", "foo/bar/baz", "foobar", "odd \"name\".rs", "src/a.rs", "src/foo", "src/inner/b.rs"];
 		for file in files {
 			fs::create_dir_all(folder.join(file).parent().expect("a folder")).expect("made");
 			fs::write(folder.join(file), file).expect("written");
@@ -780,6 +814,11 @@ mod tests {
 			("odd", "odd \"name\".rs", &["odd \"name\".rs"]),
 			("**/*.rs", "root-glob:\"**/*.rs\"", &["odd \"name\".rs", "src/a.rs", "src/inner/b.rs"]),
 			("src ~ inner", "src/inner/", &["src/a.rs", "src/foo"]),
+			("root-glob:\"src/inn", "src/inner/", &["src/inner/b.rs"]),
+			("root-glob:\"[id", "[id]/", &["[id]/x{y"]),
+			("root-glob:\"x{", "[id]/x{y", &["[id]/x{y"]),
+			("[id", "[id]/", &["[id]/x{y"]),
+			("x{", "[id]/x{y", &["[id]/x{y"]),
 		] {
 			let text = format!("files({typed}");
 			let offer = names.offer(&text, text.len());
@@ -815,5 +854,42 @@ mod tests {
 		assert_eq!(labels("remote_bookmarks(remote=")[..2], remotes);
 		assert_eq!(labels("change_id(").len(), Names::LATEST);
 		assert_eq!(Names::default().offer("mai", 3).names.len(), 0);
+	}
+
+	#[test]
+	fn offer_test_names_are_only_of_the_kind_that_fits_there() {
+		let mut names = Names::sample();
+		let revision = Arc::make_mut(&mut names.changes)[0].revision.as_mut().expect("of jj");
+		// one of two versions, which jj takes with its number everywhere but in the function
+		revision.change.offset = Some(0);
+		for (text, fits, does_not) in [
+			("bookmarks(", "main", "theirs"),
+			("remote_bookmarks(", "theirs", "feature/x-1"),
+			("author_name(", "Ann \"A\" Lee", "ann@example.invalid"),
+			("author_email(", "ann@example.invalid", "Ann \"A\" Lee"),
+			("change_id(kwab", "kwabkwab", "kwabkwab/0"),
+			("kwab", "kwabkwab/0", "kwabkwab"),
+		] {
+			let labels = names.offer(text, text.len()).names.into_iter().map(|name| name.label).collect::<Vec<_>>();
+			assert!(labels.iter().any(|label| *label == fits), "{text} {labels:?}");
+			assert!(labels.iter().all(|label| *label != does_not), "{text} {labels:?}");
+		}
+		let behind_a_name = names.offer("main@or", 7).names;
+		assert!(behind_a_name.iter().all(|name| name.what == What::Remote), "{behind_a_name:?}");
+	}
+
+	#[test]
+	fn offer_test_each_pattern_for_a_whole_description_finds_it() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_repository("described");
+		sandbox.jj_commit(&folder, "fix bug");
+		let text = "description(\"fix bug";
+		let offer = Names::sample().offer(text, text.len());
+		let patterns = offer.names.iter().filter(|name| name.what == What::Pattern).collect::<Vec<_>>();
+		assert!(patterns.len() > 2, "{patterns:?}");
+		for name in patterns {
+			let revset = [&text[..offer.word.start], &name.text, ")"].concat();
+			assert_eq!(sandbox.jj_id(&folder, &revset), sandbox.jj_id(&folder, "@-"), "{revset}");
+		}
 	}
 }

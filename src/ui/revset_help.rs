@@ -51,9 +51,12 @@ impl Help {
 		})
 	}
 
-	fn about(argument: &Argument) -> Option<String> {
+	fn about(function: &Function, argument: &Argument) -> Option<String> {
 		let mut words = vec![Self::called(&argument.kinds)?];
 		if argument.kinds.iter().copied().any(Self::is_pattern) {
+			if function.name == "description" {
+				words.push("jj ends each one with a line break.");
+			}
 			words.push("It has to be the whole text. For a part of it put a * on both sides, like *part*. It's no regex.");
 		}
 		if argument.optional {
@@ -83,7 +86,7 @@ impl Help {
 		let has_room = text[cursor..].chars().next().is_none_or(|next| next.is_whitespace() || ")|&~,".contains(next));
 		let begins = place.as_ref().is_some_and(|place| has_room && place.word.is_empty() && !place.kinds.is_empty());
 		let inside = place.and_then(|place| place.function.zip(place.argument));
-		let inside = inside.and_then(|(function, argument)| Some((function, argument, Self::about(argument)?)));
+		let inside = inside.and_then(|(function, argument)| Some((function, argument, Self::about(function, argument)?)));
 		match inside {
 			Some((function, argument, words)) => {
 				Self { signature: Some((function.signature, Self::place(function, argument))), words, begins }
