@@ -14,7 +14,7 @@ use {
 	},
 	gpui::{App, Context, Modifiers, SharedString, Task, WeakEntity, Window},
 	gpui_kit_assets::IconName,
-	std::ffi::OsString,
+	std::{ffi::OsString, time::Duration},
 };
 
 /// a change or a bookmark of jj as its row stands for it, which stays the same while the list is read anew
@@ -132,8 +132,15 @@ pub struct Look {
 	/// the state of the repository that was asked about
 	operation: Option<String>,
 	landing: Option<Result<Landing, Failure>>,
+	/// whether that takes so long that the words have to say so
+	is_slow: bool,
 	/// jj is stopped once the pointer is over something else
-	_asking: Task<()>,
+	_asking: [Task<()>; 2],
+}
+
+impl Look {
+	/// how long the last words stay while jj is asked
+	const PATIENCE: Duration = Duration::from_millis(400);
 }
 
 impl Carried {
@@ -186,6 +193,10 @@ impl Carried {
 			Meant::Push(..) | Meant::Do { .. } if is_busy => Meant::Not(String::from("Something is still running")),
 			meant => meant,
 		}
+	}
+
+	fn icon(&self) -> IconName {
+		if self.spot.is_bookmark() { IconName::Bookmark } else { IconName::Layers }
 	}
 
 	fn does(way: Way) -> &'static str {
@@ -254,7 +265,7 @@ impl Carried {
 	/// does what the words said, after another look at the repository, because that can have changed since the last one
 	pub fn drop_on(&self, place: &DropPlace, window: &mut Window, cx: &mut App) {
 		// a slip that was faster than the words would do what nobody has read
-		if !place.was_lit(cx) {
+		if !place.takes(cx) {
 			return;
 		}
 		let (dropped, forces) = match self.meant_at(place, cx) {
@@ -335,8 +346,7 @@ impl Held {
 		let icon = match &meant {
 			Meant::Do { dropped: Dropped { way: Way::Merge, .. }, .. } => IconName::GitMerge,
 			Meant::Push(..) => IconName::ArrowUpFromLine,
-			_ if carried.spot.is_bookmark() => IconName::Bookmark,
-			_ => IconName::Layers,
+			_ => carried.icon(),
 		};
 		let name = &carried.spot.name;
 		let words = match meant {
@@ -354,12 +364,20 @@ impl Held {
 					_ => "",
 				};
 				self.look_at(carried, &dropped, window, cx);
-				let landing = self.look.as_ref().and_then(|look| look.landing.as_ref());
-				carried.words(&dropped, onto, forces, landing)
+				let look = self.look.as_ref();
+				if look.is_some_and(|look| look.landing.is_none() && !look.is_slow) {
+					DropPlace::wait(over, window, cx);
+					let nothing = HeldLabel { icon: carried.icon(), does: None, name: name.into(), hint: None };
+					return self.said.clone().unwrap_or(nothing);
+				}
+				carried.words(&dropped, onto, forces, look.and_then(|look| look.landing.as_ref()))
 			}
 		};
 		DropPlace::light(over.filter(|_| words.fits), window, cx);
-		HeldLabel { icon, does: words.does, name: words.title.into(), hint: words.hint.map(SharedString::from) }
+		let label =
+			HeldLabel { icon, does: words.does, name: words.title.into(), hint: words.hint.map(SharedString::from) };
+		self.said = Some(label.clone());
+		label
 	}
 
 	fn look_at(&mut self, carried: &Carried, dropped: &Dropped, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,7 +402,19 @@ impl Held {
 				})
 				.ok();
 		});
-		self.look = Some(Look { dropped: dropped.clone(), operation, landing: None, _asking: asking });
+		let waiting = cx.spawn_in(window, async move |this, cx| {
+			cx.background_executor().timer(Look::PATIENCE).await;
+			this
+				.update_in(cx, |this, window, _| {
+					if let Some(look) = &mut this.look {
+						look.is_slow = true;
+					}
+					window.refresh();
+				})
+				.ok();
+		});
+		let asked = [asking, waiting];
+		self.look = Some(Look { dropped: dropped.clone(), operation, landing: None, is_slow: false, _asking: asked });
 	}
 }
 
@@ -394,7 +424,10 @@ mod tests {
 		crate::{
 			jj::{Action, Target},
 			sandbox::Sandbox,
-			ui::{dragged::EdgeScroll, main_window::Shown},
+			ui::{
+				dragged::{DropPlace, EdgeScroll},
+				main_window::Shown,
+			},
 		},
 		gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, point, px, size},
 		std::path::PathBuf,
@@ -439,6 +472,40 @@ mod tests {
 		fn card_says(&mut self) -> String {
 			self.until("a card", |shown| shown.session(|session| Some(session.report.clone()?.ok()?.words)))
 		}
+	}
+
+	#[test]
+	fn words_in_jj_test_last_ones_and_the_light_stay_until_jj_has_answered() {
+		let sandbox = Sandbox::new();
+		let folder = sandbox.jj_lines();
+		let id = |revset: &str| sandbox.jj_id(&folder, revset);
+		let short = |revset: &str| String::from(&sandbox.jj_change(&folder, revset)[..8]);
+		let (one, two, side) = (short("subject(one)"), short("subject(two)"), short("subject(side)"));
+		let mut app = TestAppContext::single();
+		let mut shown = Shown::with_jj(&sandbox, &folder, &mut app);
+		let rows = ["subject(one)", "subject(two)", "subject(side)"].map(|revset| shown.row_of(&id(revset)));
+		let [one_row, two_row, side_row] = rows;
+		let leak = |words: String| &*words.leak();
+		// one that is further up has it already, whatever the keys are
+		shown.carry(one_row, two_row, NONE);
+		shown.says(&one, &format!("{two} is on top of it"));
+		shown.cx.simulate_modifiers_change(OPTION);
+		let too_early = leak(format!("held Merge {one} and {two}"));
+		shown.until("the answer", |shown| {
+			assert!(shown.cx.debug_bounds(too_early).is_none());
+			shown.cx.debug_bounds("hint One of them has the other already")
+		});
+		shown.drop(two_row, OPTION);
+		shown.carry(one_row, side_row, NONE);
+		shown.says(&format!("Rebase {one} and 1 more onto {side}"), "Hold Option to merge them instead");
+		shown.cx.simulate_modifiers_change(OPTION);
+		let before = leak(format!("held Rebase {one} and 1 more onto {side}"));
+		shown.until("the other answer", |shown| {
+			assert!(shown.cx.update(|_, cx| DropPlace::is_any_lit(cx)));
+			let now = shown.cx.debug_bounds("hint In a new change on top of both");
+			assert!(now.is_some() || shown.cx.debug_bounds(before).is_some());
+			now
+		});
 	}
 
 	#[test]

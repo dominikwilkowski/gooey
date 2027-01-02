@@ -90,7 +90,7 @@ impl Dragged {
 	pub fn held_at(&self, place: Point<Pixels>, window: &Window, cx: &mut App) -> Held {
 		DropPlace::begin(window, cx);
 		cx.default_global::<Drag>().held = Some(self.clone());
-		Held { dragged: self.clone(), place, look: None }
+		Held { dragged: self.clone(), place, look: None, said: None }
 	}
 }
 
@@ -114,6 +114,8 @@ struct Drag {
 	over: Option<Rc<DropPlace>>,
 	/// the place that would take it
 	lit: Option<Rc<DropPlace>>,
+	/// whether jj is still asked about that place, which is lit by its last answer and takes nothing until the next one
+	waits: bool,
 	/// the keys that are held, by the last word of them
 	/// while the pointer rests, gpui repeats its last move all the time with the keys that were held back then, and
 	/// the keys that the window knows are those of the last event
@@ -191,10 +193,23 @@ impl DropPlace {
 	/// the rows are made before anybody knows what the pointer is over, so a change shows in one more picture
 	pub fn light(lit: Option<Rc<Self>>, window: &Window, cx: &mut App) {
 		let drag = cx.default_global::<Drag>();
+		drag.waits = false;
 		if drag.lit != lit {
 			drag.lit = lit;
 			window.defer(cx, |window, _| window.refresh());
 		}
+	}
+
+	/// jj is asked about the place under the pointer, which stays lit for that long if it was
+	pub fn wait(over: Option<Rc<Self>>, window: &Window, cx: &mut App) {
+		let was_lit = over.filter(|over| over.was_lit(cx));
+		Self::light(was_lit, window, cx);
+		cx.default_global::<Drag>().waits = true;
+	}
+
+	/// whether a drop does here what the words beside the pointer say
+	pub fn takes(&self, cx: &App) -> bool {
+		self.was_lit(cx) && !cx.global::<Drag>().waits
 	}
 
 	pub fn is_lit(&self, cx: &App) -> bool {
@@ -340,6 +355,8 @@ pub struct Held {
 	dragged: Dragged,
 	place: Point<Pixels>,
 	pub(super) look: Option<Look>,
+	/// the last words, which stay while jj is asked for the next ones
+	pub(super) said: Option<HeldLabel>,
 }
 
 impl Held {
@@ -436,8 +453,11 @@ mod tests {
 			},
 			vcs::{Commit, References, Waiting},
 		},
-		gpui::App,
-		std::ffi::{OsStr, OsString},
+		gpui::{App, Empty, TestAppContext, WeakEntity},
+		std::{
+			ffi::{OsStr, OsString},
+			rc::Rc,
+		},
 	};
 
 	impl DropPlace {
@@ -490,6 +510,32 @@ mod tests {
 			});
 			taken.collect()
 		}
+	}
+
+	#[test]
+	fn wait_test_only_the_place_that_was_lit_stays_so_and_takes_nothing_before_the_answer() {
+		let mut app = TestAppContext::single();
+		let window = app.add_window(|_, _| Empty);
+		let place = |target| {
+			let (outline, session) = (None, WeakEntity::new_invalid());
+			Some(Rc::new(DropPlace { target, outline, rebase_waits: false, session }))
+		};
+		let (here, there) = (place(Target::Tags), place(Target::Branches));
+		window
+			.update(&mut app, |_, window, cx| {
+				let now = |cx: &App| here.as_ref().map(|here| (here.was_lit(cx), here.takes(cx)));
+				DropPlace::begin(window, cx);
+				DropPlace::light(here.clone(), window, cx);
+				assert_eq!(now(cx), Some((true, true)));
+				DropPlace::wait(here.clone(), window, cx);
+				assert_eq!(now(cx), Some((true, false)));
+				DropPlace::light(here.clone(), window, cx);
+				assert_eq!(now(cx), Some((true, true)));
+				DropPlace::wait(there, window, cx);
+				assert_eq!(now(cx), Some((false, false)));
+				assert!(!DropPlace::is_any_lit(cx));
+			})
+			.expect("still open");
 	}
 
 	#[test]
