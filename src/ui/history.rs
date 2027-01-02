@@ -1042,7 +1042,7 @@ impl History {
 			)
 			.child(div().debug_selector(|| format!("subject {index}")).flex_1().truncate().child(commit.words()));
 		let node = Node::of(commit, self.seen.as_ref().and_then(Seen::current));
-		let graph = listed.graph.clone().map(|graph| GraphCell::render(graph, node, tool, cx));
+		let graph = listed.graph.clone().map(|graph| GraphCell::render(graph, node, selected, tool, cx));
 		let (in_menu, session) = (commit.clone(), self.session.clone());
 		let references = self.seen.as_ref().and_then(|seen| seen.references.as_ref());
 		let spot = Spot::of_commit(commit, references);

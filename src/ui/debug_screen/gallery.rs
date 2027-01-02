@@ -476,7 +476,7 @@ impl Render for Drawings {
 				"d" | "h" | "i" => Node::Immutable,
 				_ => Node::Plain,
 			};
-			let cell = GraphCell::render(graph.row(&commit), node, tool, cx);
+			let cell = GraphCell::render(graph.row(&commit), node, false, tool, cx);
 			h_flex().h(px(28.)).gap_2().child(cell).child(format!("Commit {hash}"))
 		});
 		let about = match tool {

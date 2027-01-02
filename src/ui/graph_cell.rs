@@ -3,7 +3,7 @@ use {
 	crate::vcs::{Commit, GraphRow, NamedRow, Segment, Stroke, Tool},
 	gpui::{
 		App, BorderStyle, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas, div,
-		linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size,
+		linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size, white,
 	},
 	gpui_component::{ActiveTheme, Icon, h_flex},
 	gpui_kit_assets::IconName,
@@ -87,10 +87,12 @@ impl GraphCell {
 	}
 
 	/// one color for each lane, so that a line is told from the ones beside it
-	fn color(lane: usize, cx: &App) -> Hsla {
+	/// the selected row is as blue as the first lane in the light look, so all of them are paler there
+	fn color(lane: usize, is_selected: bool, cx: &App) -> Hsla {
 		let theme = cx.theme();
 		let colors = [theme.blue, theme.green, theme.yellow, theme.red, theme.magenta, theme.cyan];
-		colors[lane % colors.len()]
+		let color = colors[lane % colors.len()];
+		if is_selected { color.blend(white().opacity(0.65)) } else { color }
 	}
 
 	/// what the lines are called in the upper half of each lane, or in the lower one
@@ -137,7 +139,7 @@ impl GraphCell {
 		spots.filter(|spot| !spot.words.is_empty()).collect()
 	}
 
-	pub fn render(named: NamedRow, node: Node, tool: Tool, cx: &App) -> impl IntoElement + use<> {
+	pub fn render(named: NamedRow, node: Node, is_selected: bool, tool: Tool, cx: &App) -> impl IntoElement + use<> {
 		let spots = Self::spots(&named, tool).into_iter().map(|Spot { lane, from, to, words }| {
 			div()
 				.id(("line", lane * 2 + from))
@@ -161,7 +163,7 @@ impl GraphCell {
 					.size(px(Self::DISC))
 					.justify_center()
 					.rounded_full()
-					.bg(Self::color(row.lane, cx))
+					.bg(Self::color(row.lane, is_selected, cx))
 					.child(div().debug_selector(|| String::from("current sign")).size(px(Self::SIGN)).child(sign)),
 			)
 		});
@@ -177,11 +179,11 @@ impl GraphCell {
 					Segment::Out(lane) => (lane, dot, point(across(lane), bounds.bottom())),
 				};
 				let width = Self::thickness(name.as_ref().is_some_and(|name| name.is_main()), tool);
-				Self::line([from, point(across(lane), middle), to], width, lane, *stroke, window, cx);
+				Self::line([from, point(across(lane), middle), to], width, Self::color(lane, is_selected, cx), *stroke, window);
 			}
 			match node {
 				Node::Plain => {}
-				Node::Immutable => return Self::diamond(dot, row.lane, window, cx),
+				Node::Immutable => return Self::diamond(dot, Self::color(row.lane, is_selected, cx), window),
 				Node::Current => return,
 			}
 			let circle = Bounds::centered_at(dot, size(px(Self::DOT * 2.), px(Self::DOT * 2.)));
@@ -190,7 +192,7 @@ impl GraphCell {
 				px(Self::DOT),
 				cx.theme().background,
 				px(1.5),
-				Self::color(row.lane, cx),
+				Self::color(row.lane, is_selected, cx),
 				BorderStyle::default(),
 			));
 		};
@@ -205,7 +207,7 @@ impl GraphCell {
 			.children(spots)
 	}
 
-	fn diamond(middle: Point<Pixels>, lane: usize, window: &mut Window, cx: &App) {
+	fn diamond(middle: Point<Pixels>, color: Hsla, window: &mut Window) {
 		let corner = |across: f32, down: f32| middle + point(px(across * Self::DIAMOND), px(down * Self::DIAMOND));
 		let mut diamond = PathBuilder::fill();
 		diamond.move_to(corner(0., -1.));
@@ -214,20 +216,12 @@ impl GraphCell {
 		}
 		diamond.close();
 		if let Ok(diamond) = diamond.build() {
-			window.paint_path(diamond, Self::color(lane, cx));
+			window.paint_path(diamond, color);
 		}
 	}
 
 	/// a line from one place to another, which bends towards the one between them
-	fn line(
-		[from, bend, to]: [Point<Pixels>; 3],
-		width: Pixels,
-		lane: usize,
-		stroke: Stroke,
-		window: &mut Window,
-		cx: &mut App,
-	) {
-		let color = Self::color(lane, cx);
+	fn line([from, bend, to]: [Point<Pixels>; 3], width: Pixels, color: Hsla, stroke: Stroke, window: &mut Window) {
 		let (mut line, paint) = match stroke {
 			Stroke::Whole => (PathBuilder::stroke(width), color.into()),
 			Stroke::Dashed => (PathBuilder::stroke(width).dash_array(&[px(3.), px(3.)]), color.into()),
